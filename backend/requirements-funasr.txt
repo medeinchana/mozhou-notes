@@ -1,0 +1,8 @@
+# Local speech recognition and keyframe scoring. Install the matching CUDA build
+# of torch and torchaudio first for GPU inference (tested with 2.6.0+cu124).
+-r requirements.txt
+funasr==1.4.29
+transformers==5.27.0
+torch==2.6.0
+torchaudio==2.6.0
+opencv-python-headless==5.1.0.95

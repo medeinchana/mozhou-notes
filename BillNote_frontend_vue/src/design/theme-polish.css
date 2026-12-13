@@ -1,0 +1,276 @@
+/* Theme gallery mini-previews & subtle per-theme surface refinements.
+   All theme-specific accents are strictly scoped to their own data-theme value. */
+
+.theme-choice {
+  overflow: hidden;
+  transition: border-color 160ms ease, background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.theme-choice:hover {
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--color-ink) 5%, transparent);
+}
+
+.theme-choice-preview {
+  display: flex;
+  height: 120px;
+  margin: -12px -12px 14px;
+  background: var(--preview-paper);
+  border-bottom: 1px solid var(--preview-line);
+  overflow: hidden;
+}
+
+.preview-rail {
+  width: 24%;
+  background: var(--preview-rail);
+  padding: 14px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  border-right: 1px solid var(--preview-line);
+}
+
+.preview-rail i {
+  display: block;
+  height: 5px;
+  border-radius: 3px;
+  background: var(--preview-accent);
+  opacity: 0.24;
+}
+
+.preview-rail i:first-child {
+  opacity: 0.95;
+  height: 7px;
+  width: 72%;
+}
+
+.preview-body {
+  flex: 1;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.preview-hero {
+  position: relative;
+  display: block;
+  height: 30px;
+  flex-shrink: 0;
+  background: color-mix(in srgb, var(--preview-accent) 10%, var(--preview-paper));
+  border: 1px solid var(--preview-line);
+  border-left: 3px solid var(--preview-accent);
+  border-radius: 6px;
+}
+
+.preview-hero::before {
+  content: '';
+  position: absolute;
+  width: 42%;
+  height: 4px;
+  left: 9px;
+  top: 8px;
+  background: var(--preview-accent);
+  opacity: 0.85;
+  border-radius: 2px;
+}
+
+.preview-hero::after {
+  content: '';
+  position: absolute;
+  width: 28%;
+  height: 3px;
+  left: 9px;
+  top: 17px;
+  background: var(--preview-accent);
+  opacity: 0.35;
+  border-radius: 2px;
+}
+
+.preview-hero img {
+  position: absolute;
+  right: 4px;
+  bottom: -6px;
+  width: 74px;
+  height: 54px;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.preview-stats,
+.preview-panels {
+  display: flex;
+  gap: 6px;
+}
+
+.preview-stats i {
+  display: block;
+  flex: 1;
+  height: 14px;
+  background: #ffffffd9;
+  border: 1px solid var(--preview-line);
+  border-radius: 4px;
+}
+
+.preview-panels i {
+  display: block;
+  height: 22px;
+  flex: 2;
+  background: #ffffffd9;
+  border: 1px solid var(--preview-line);
+  border-radius: 5px;
+}
+
+.preview-panels i + i {
+  flex: 1;
+  background: color-mix(in srgb, var(--preview-accent) 6%, #ffffff);
+}
+
+.preview-list {
+  display: block;
+  height: 14px;
+  border-radius: 3px;
+  background: repeating-linear-gradient(0deg, var(--preview-line) 0 1px, transparent 1px 6px);
+}
+
+.theme-choice[aria-pressed='true'] .theme-choice-preview {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--preview-accent) 45%, transparent);
+}
+
+@media (max-width: 560px) {
+  .theme-gallery {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Subtle, strictly scoped per-theme character refinements */
+html[data-theme='study'] .study-welcome {
+  border-bottom: 1px solid var(--color-line-soft);
+  padding-bottom: 22px;
+}
+
+html[data-theme='guofeng'] .study-welcome {
+  border-bottom: 1px solid color-mix(in srgb, var(--color-accent) 20%, var(--color-line));
+  padding-bottom: 22px;
+}
+
+html[data-theme='guofeng'] .study-brand-icon {
+  border-radius: 6px;
+}
+
+html[data-theme='claude'] .study-brand-icon {
+  border-radius: 50%;
+}
+
+html[data-theme='cobalt'] .study-sidebar {
+  background: linear-gradient(180deg, #17243b, #1d2d4a);
+}
+
+html[data-theme='ghibli'] .study-sidebar {
+  background: linear-gradient(180deg, #293e30, #324a38);
+}
+
+html[data-theme='ghibli'] .study-brand-icon {
+  background: #e4d5a2;
+  color: #2f432b;
+}
+
+/* Dark mode clean overrides for theme-specific hardcoded surfaces (cobalt / ghibli / shinchan) */
+html[data-theme][data-color-mode='dark'] .study-sidebar {
+  background: var(--color-rail);
+  border-right-color: var(--color-line);
+}
+
+html[data-theme][data-color-mode='dark'] .study-brand-icon {
+  background: #3a7759;
+  color: #f4f8f5;
+}
+
+html[data-theme][data-color-mode='dark'] .app-content {
+  background: var(--color-paper);
+}
+
+html[data-theme][data-color-mode='dark'] .study-topbar {
+  background: rgba(20, 22, 21, 0.86);
+  border-bottom-color: var(--color-line);
+}
+
+html[data-theme][data-color-mode='dark'] .topbar-crumb {
+  color: var(--color-muted);
+}
+
+html[data-theme][data-color-mode='dark'] .sidebar-note {
+  background: rgba(255, 255, 255, 0.03);
+  border-color: var(--color-line);
+}
+
+html[data-theme][data-color-mode='dark'] .sidebar-note > svg,
+html[data-theme][data-color-mode='dark'] .sidebar-note a {
+  color: var(--color-accent);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .study-welcome {
+  background: var(--color-surface);
+  border-color: var(--color-line);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .study-nav-link.active {
+  background: #1f3329;
+  border-color: rgba(107, 175, 141, 0.35);
+  color: #6baf8d;
+  box-shadow: none;
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-utility-bar {
+  background: var(--color-surface-2);
+  border-color: var(--color-line);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .study-encouragement {
+  background: var(--color-surface);
+  border-color: var(--color-line);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .study-encouragement p {
+  color: var(--color-muted);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-filters > button.selected {
+  background: #1f3329;
+  border-color: rgba(107, 175, 141, 0.35);
+  color: #6baf8d;
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-stat .stat-icon,
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-stat .stat-icon-warm,
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-stat .stat-icon-neutral {
+  background: var(--color-surface-2);
+  border-color: var(--color-line);
+  color: var(--color-accent);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .import-badge {
+  border-color: var(--color-line);
+  background: var(--color-surface-2);
+  color: var(--color-muted);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .study-url-field,
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-options .workspace-control {
+  background: var(--color-paper);
+  border-color: var(--color-line);
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .workspace-generate:not(:disabled) {
+  background: #3a7759;
+  box-shadow: none;
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .note-subject-icon {
+  background: #1f3329;
+  color: #6baf8d;
+}
+
+html[data-theme='shinchan'][data-color-mode='dark'] .sidebar-note {
+  background: transparent;
+  border: 0;
+}

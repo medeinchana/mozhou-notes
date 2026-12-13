@@ -1,0 +1,36 @@
+{
+  "name": "shike-frontend",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --port 3017",
+    "build": "vue-tsc -b && vite build",
+    "build:android": "vue-tsc --noEmit -p mobile/tsconfig.json && vite build --config vite.android.config.ts",
+    "preview": "vite preview --port 3017",
+    "typecheck": "vue-tsc --noEmit"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.6",
+    "fflate": "^0.8.3",
+    "katex": "^0.19.1",
+    "lucide-vue-next": "^0.487.0",
+    "markdown-it": "^14.1.0",
+    "markmap-lib": "^0.18.12",
+    "markmap-toolbar": "^0.18.12",
+    "markmap-view": "^0.18.12",
+    "pinia": "^3.0.3",
+    "vue": "^3.5.18",
+    "vue-router": "^4.5.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.11",
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^26.6.6",
+    "@vitejs/plugin-vue": "^5.2.4",
+    "tailwindcss": "^4.1.11",
+    "typescript": "~5.8.3",
+    "vite": "^6.4.2",
+    "vue-tsc": "^2.2.10"
+  }
+}

@@ -1,0 +1,13 @@
+Offline speech recognition in Mozhou Notes
+
+Vosk Android 0.3.75 and vosk-model-small-cn-0.22
+Alpha Cephei Inc.
+https://github.com/alphacep/vosk-api
+https://alphacephei.com/vosk/models
+
+Java Native Access (JNA) 5.18.1
+JNA contributors
+https://github.com/java-native-access/jna
+
+These libraries and the Chinese acoustic model are distributed under the
+Apache License, Version 2.0. See LICENSE-2.0.txt in this directory.

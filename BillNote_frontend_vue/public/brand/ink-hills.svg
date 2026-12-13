@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 200" fill="#204f45">
+  <defs>
+    <linearGradient id="distance" x2="0" y2="1">
+      <stop stop-color="#82a79a" stop-opacity=".55"/>
+      <stop offset="1" stop-color="#aec6b6" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="slope" x2=".08" y2="1">
+      <stop stop-color="#286455"/>
+      <stop offset=".65" stop-color="#5e9181" stop-opacity=".56"/>
+      <stop offset="1" stop-color="#96b7a1" stop-opacity=".06"/>
+    </linearGradient>
+    <linearGradient id="shore" x2="0" y2="1">
+      <stop stop-color="#164839"/>
+      <stop offset="1" stop-color="#447969" stop-opacity=".22"/>
+    </linearGradient>
+    <filter id="wash" x="-5%" y="-10%" width="110%" height="120%">
+      <feTurbulence type="fractalNoise" baseFrequency=".06 .12" numOctaves="3" result="noise"/>
+      <feDisplacementMap in="SourceGraphic" in2="noise" scale="11" xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+    <path id="fir" d="M0 0l1.3 6 1.6 1.3-2-.2 3 4.6-2.8-1.1 2.1 3.8 2.5 1.5-4.3-.9 3.3 4.6 2.9.9-3.2.8-3.7-1.2.4 7h-2l.4-7-5.9 1.1 3.4-3.1-3.4.7L-1 14l-4 1.2 3.9-5.1-2.5.9 2.5-4.4-1.3.2z"/>
+    <g id="grove">
+      <use href="#fir" transform="translate(1 12) scale(.61)"/>
+      <use href="#fir" transform="translate(7 5) scale(.84)"/>
+      <use href="#fir" transform="translate(14 13) scale(.5)"/>
+      <use href="#fir" transform="translate(20 -2)"/>
+      <use href="#fir" transform="translate(25 8) scale(.7)"/>
+      <use href="#fir" transform="translate(30 10) scale(.54)"/>
+      <use href="#fir" transform="translate(37 4) scale(.73)"/>
+    </g>
+  </defs>
+
+  <circle cx="557" cy="57" r="24" fill="#cf934f" opacity=".76"/>
+  <g filter="url(#wash)">
+    <path fill="url(#distance)" d="M0 140L85 108l44 3 58-36 21 9 39-23 44 13 54-31 23 11 18-4 21 17 30-8 14 13 40 2 27-9 39 11 38-33 15 1 25-17 25 13 22-11 44 27 82-41 30 5 20-9 55 27v86H0Z"/>
+    <path fill="url(#distance)" d="M20 133l109-30 34 2 68-32 21 19 35 4 22 11 21-2 30-9 30-19 35 10 34-2 12 8 73 7 40-4 46-19 33-38 14 1 21 20 34-7 39 31 62-17 77-6v81H20Z"/>
+    <path fill="url(#slope)" opacity=".66" d="M190 144l62-38 51-13 19-17 9 1 28-16 14 2 12 10 11 2 26 23 25 5 35 15 59 15 28 12Z"/>
+    <path fill="url(#slope)" opacity=".85" d="M442 134l82-18 32-15 18-2 21-16 22-6 28-17 18 1 23-20 9-2 15 8 13 19 41 19 23-4 48 16 74-40v81Z"/>
+    <path fill="url(#slope)" d="M548 153l39-15 27-18 27-6 36-29 33-11 18-16 15-4 14-13 15 2 15 20 24 9 30 31 34-9 34-5v61Z"/>
+    <path fill="url(#slope)" opacity=".83" d="M0 155l122-31 31-2 80-24 18 6 45-15 36 7 15 12 36 8 25 15 65 16Z"/>
+    <path fill="url(#shore)" opacity=".66" d="M634 157l74-37 32-10 36-31 19-6 21-23 15-4 13-10 33 22 30-11v121Z"/>
+    <path fill="url(#shore)" d="M677 171l38-14 45-6 44-21 15-1 18-15 24-8 40-22v104Z"/>
+    <path fill="url(#shore)" opacity=".75" d="M187 159l55-13 36-12 39 2 16 8 43 6 27 10Z"/>
+  </g>
+  <g opacity=".77">
+    <use href="#grove" transform="translate(258 127) scale(.52)"/>
+    <use href="#grove" transform="translate(278 113) scale(.95)"/>
+    <use href="#grove" transform="translate(309 125) scale(.58)"/>
+    <use href="#grove" transform="translate(332 136) scale(.42)"/>
+    <use href="#grove" transform="translate(718 141) scale(.55)"/>
+    <use href="#grove" transform="translate(742 132) scale(.75)"/>
+    <use href="#grove" transform="translate(768 110) scale(1.15)"/>
+    <use href="#grove" transform="translate(792 113) scale(.81)"/>
+    <use href="#grove" transform="translate(810 92) scale(1.25)"/>
+    <use href="#grove" transform="translate(839 74) scale(1.64)"/>
+  </g>
+  <g opacity=".52" fill="none" stroke="#729d8d" stroke-linecap="round">
+    <path d="M258 162h158m-72 4h36m21-16h75m-25-6h98m-66-5h25m96 22h111m-52 3h14m-98 8h43m-229 4h121m15 0h54m-95 4h55m-30 5h33m123-7h86m-32-4h94"/>
+  </g>
+  <path d="M475 164q19 6 51-1l-7 6h-36zm6 1q4-10 17-7l5 8zm26-1 2-7 3-3 2 4-1 6zm2-11 4-3 3 3z"/>
+  <path stroke="#204f45" d="M512 157l17 13"/>
+  <path d="M424 49q6-1 9 3 3-6 12-6-7 2-11 9zm-34 13q4-1 8 1 2-4 8-4l-8 7zm58 0 7 1q3-5 9-5l-9 8z"/>
+</svg>

@@ -1,0 +1,618 @@
+/* Shinchan (拾知小屋 · 蜡笔日常) — strictly scoped to html[data-theme='shinchan'].
+   Zero rules may use bare html[data-theme] so other themes never inherit Shinchan styles. */
+
+.shinchan-hero,
+.shinchan-shiro,
+.study-encouragement,
+.note-subject-icon,
+.note-source-label,
+.workspace-table-heading {
+  display: none;
+}
+
+html[data-theme='shinchan'] {
+  --color-paper: #fffaf0;
+  --color-surface: #fffdf8;
+  --color-surface-2: #fff3d8;
+  --color-ink: #382c25;
+  --color-ink-2: #514136;
+  --color-muted: #776557;
+  --color-faint: #847361;
+  --color-line: #e9d5b8;
+  --color-line-soft: #f2e6d4;
+  --color-accent: #d92d3e;
+  --color-accent-hover: #be2232;
+  --color-accent-soft: #ffebdf;
+  --color-success: #377b43;
+  --color-warning: #926117;
+  --color-rail: #fff1bb;
+  --color-rail-2: #ffe7a0;
+  --color-rail-ink: #382c25;
+  --color-rail-muted: #6e5940;
+  --font-serif: 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  --panel-radius: 19px;
+  --ui-shadow: 0 3px 0 #7051290b, 0 8px 22px #70512905;
+  --nav-active-bg: #e73545;
+  --nav-active-ink: #fff;
+  --theme-welcome: #fff4df;
+  --theme-encouragement: #e4f3ff;
+  --theme-marker: #ef6560;
+}
+
+html[data-theme='shinchan'] .app-content {
+  background: radial-gradient(ellipse at 90% 8%, #ffe4a338, transparent 45%), var(--color-paper);
+}
+
+html[data-theme='shinchan'] .study-sidebar {
+  width: 244px;
+  padding: 28px 18px 20px;
+  background: radial-gradient(ellipse at 20% 20%, #fff9dd, transparent 65%), #fff0bc;
+  border-right-color: #e9d5b8;
+}
+
+html[data-theme='shinchan'] .study-brand {
+  gap: 8px;
+  margin: 0 4px 40px;
+  align-items: flex-start;
+}
+
+html[data-theme='shinchan'] .study-brand-icon {
+  background: none;
+  border: 0;
+  box-shadow: none;
+  width: 40px;
+  height: 44px;
+  color: #e7a32f;
+  transform: rotate(-10deg);
+}
+
+html[data-theme='shinchan'] .study-brand strong {
+  font-family: 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  font-size: 24px;
+  font-weight: 900;
+  letter-spacing: -0.5px;
+  white-space: nowrap;
+  color: var(--color-rail-ink);
+}
+
+html[data-theme='shinchan'] .study-brand small {
+  font-size: 11px;
+  line-height: 1.65;
+  letter-spacing: 0;
+  color: var(--color-rail-muted);
+}
+
+html[data-theme='shinchan'] .sidebar-caption,
+html[data-theme='shinchan'] .sidebar-profile {
+  display: none;
+}
+
+html[data-theme='shinchan'] .study-nav {
+  gap: 12px;
+}
+
+html[data-theme='shinchan'] .study-nav-link {
+  border-radius: 14px;
+  font-size: 16px;
+  font-weight: 600;
+  gap: 14px;
+  padding: 12px 15px;
+  min-height: 48px;
+  color: var(--color-rail-ink);
+}
+
+html[data-theme='shinchan'] .study-nav-link svg {
+  width: 21px;
+  height: 21px;
+}
+
+html[data-theme='shinchan'] .study-nav-link.active {
+  color: #fff;
+  background: linear-gradient(#f03d47, #e62538);
+  border-color: #f65b5e;
+  box-shadow: 0 4px 0 #bd243826;
+}
+
+html[data-theme='shinchan'] .nav-dot {
+  display: none;
+}
+
+html[data-theme='shinchan'] .sidebar-note {
+  position: relative;
+  padding: 0;
+  border: 0;
+  margin: 12px 0 18px;
+  background: transparent;
+  filter: drop-shadow(0 2px 0 #00000007);
+}
+
+html[data-theme='shinchan'] .sidebar-note > svg,
+html[data-theme='shinchan'] .sidebar-note :is(p, a) {
+  display: none;
+}
+
+html[data-theme='shinchan'] .shinchan-shiro {
+  display: block;
+  width: 100%;
+  height: 168px;
+  object-fit: contain;
+}
+
+html[data-theme='shinchan'] .sidebar-bottom > .study-nav-link {
+  border-top: 1px solid var(--color-line);
+  border-radius: 0;
+  padding-top: 18px;
+}
+
+html[data-theme='shinchan'] .study-topbar {
+  height: 56px;
+  padding-inline: 28px;
+  background: #fffdf5e8;
+  border-bottom-color: #ebdcc6;
+}
+
+html[data-theme='shinchan'] .topbar-crumb {
+  font-size: 14px;
+  color: #5a4a40;
+  font-weight: 600;
+}
+
+html[data-theme='shinchan'] .topbar-search {
+  border-radius: 25px;
+  background: var(--color-paper);
+}
+
+html[data-theme='shinchan'] .study-workspace {
+  width: min(1320px, 100%);
+  padding: 18px 26px 28px;
+}
+
+html[data-theme='shinchan'] .study-welcome {
+  position: relative;
+  isolation: isolate;
+  min-height: 162px;
+  padding: 24px 32px;
+  border: 1px solid var(--color-line);
+  border-radius: 24px;
+  overflow: visible;
+  background:
+    url('/illustrations/welcome-doodles.svg') right center / auto 145px no-repeat,
+    repeating-linear-gradient(125deg, #f0cb7b0a 0 1px, transparent 1px 4px),
+    var(--theme-welcome);
+}
+
+html[data-theme='shinchan'] .study-welcome::after {
+  content: '';
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  top: 20px;
+  right: 37%;
+  background: var(--theme-marker);
+  clip-path: polygon(50% 0, 61% 36%, 100% 40%, 70% 63%, 80% 100%, 50% 77%, 20% 100%, 30% 63%, 0 40%, 39% 36%);
+  opacity: 0.75;
+  transform: rotate(-12deg);
+  pointer-events: none;
+}
+
+html[data-theme='shinchan'] .study-welcome > div {
+  position: relative;
+  z-index: 1;
+  max-width: 65%;
+}
+
+html[data-theme='shinchan'] .study-eyebrow,
+html[data-theme='shinchan'] .workspace-date {
+  display: none;
+}
+
+html[data-theme='shinchan'] .study-welcome h1 {
+  font-family: 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+  font-size: clamp(27px, 2.8vw, 38px);
+  font-weight: 900;
+  letter-spacing: -0.04em;
+  line-height: 1.45;
+  color: var(--color-ink);
+  margin: 0;
+}
+
+html[data-theme='shinchan'] .study-intro {
+  font-size: 16px;
+  font-weight: 500;
+  margin-top: 6px;
+  color: var(--color-muted);
+}
+
+html[data-theme='shinchan'] .study-intro::after {
+  content: '';
+  display: block;
+  width: 92px;
+  height: 4px;
+  margin: 10px 0 0 4px;
+  background: var(--theme-marker);
+  border-radius: 50%;
+  transform: rotate(-4deg);
+}
+
+html[data-theme='shinchan'] .shinchan-hero {
+  display: block;
+  position: absolute;
+  width: 340px;
+  max-width: 36%;
+  height: 190px;
+  object-fit: contain;
+  right: 6%;
+  bottom: -26px;
+  z-index: 0;
+  pointer-events: none;
+}
+
+html[data-theme='shinchan'] .workspace-stats {
+  width: 66%;
+  margin-top: 16px;
+  gap: 14px;
+}
+
+html[data-theme='shinchan'] .workspace-stat {
+  padding: 14px 18px;
+  min-height: 80px;
+  gap: 14px;
+  border-radius: 18px;
+  background: var(--color-surface);
+  box-shadow: none;
+}
+
+html[data-theme='shinchan'] .workspace-stat > svg {
+  display: none;
+}
+
+html[data-theme='shinchan'] .workspace-stat strong {
+  font-size: 27px;
+  font-weight: 800;
+  margin-top: 4px;
+}
+
+html[data-theme='shinchan'] .workspace-stat > div > span {
+  font-size: 12px;
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+html[data-theme='shinchan'] .workspace-stat .stat-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: #ffe5e0;
+  border: 1px solid #efaaa0;
+  color: var(--color-accent);
+  transform: rotate(-6deg);
+}
+
+html[data-theme='shinchan'] .workspace-stat .stat-icon-warm {
+  background: #e6f5fc;
+  border-color: #99cce5;
+  color: #237fa9;
+  transform: rotate(5deg);
+}
+
+html[data-theme='shinchan'] .workspace-stat .stat-icon-neutral {
+  background: #eef5de;
+  border-color: #b4d29d;
+  color: #5b843e;
+  transform: none;
+}
+
+html[data-theme='shinchan'] .study-content-grid {
+  grid-template-columns: minmax(0, 1fr) 292px;
+  gap: 18px;
+  margin-top: 18px;
+}
+
+html[data-theme='shinchan'] .study-import {
+  padding: 20px 22px 18px;
+  border: 1px solid var(--color-line);
+  border-radius: 20px;
+  box-shadow: 0 3px 2px #67451e12;
+}
+
+html[data-theme='shinchan'] .import-heading h2 {
+  font-weight: 800;
+  font-size: 21px;
+  letter-spacing: -0.5px;
+  color: var(--color-ink);
+}
+
+html[data-theme='shinchan'] .import-icon {
+  background: var(--color-accent);
+  color: #fff;
+  border-radius: 10px 12px 9px 11px;
+  transform: rotate(-5deg);
+}
+
+html[data-theme='shinchan'] .import-badge {
+  border-color: #f1b6af;
+  color: var(--color-accent);
+  background: var(--color-accent-soft);
+  border-radius: 30px;
+}
+
+html[data-theme='shinchan'] .study-url-field {
+  background: var(--color-surface);
+  border-color: #d5c5b2;
+  border-radius: 13px;
+}
+
+html[data-theme='shinchan'] .workspace-generate:not(:disabled) {
+  background: linear-gradient(170deg, #f24b58, var(--color-accent));
+  box-shadow: 0 3px 0 #b523312b;
+  border-radius: 10px;
+}
+
+html[data-theme='shinchan'] .workspace-options .workspace-control {
+  background: var(--color-paper);
+  border-color: #dfd0bc;
+  border-radius: 10px;
+}
+
+html[data-theme='shinchan'] .workspace-utility-bar {
+  background: linear-gradient(100deg, #fff3cc, #fff9e5);
+  border-color: #edcc63;
+  border-radius: 14px;
+}
+
+html[data-theme='shinchan'] .visual-toggle {
+  font-weight: 700;
+  color: var(--color-ink);
+}
+
+html[data-theme='shinchan'] .workspace-input-hint svg {
+  background: #6eb542;
+  color: #fff;
+  border-radius: 50%;
+  padding: 1px;
+}
+
+html[data-theme='shinchan'] .workspace-setup {
+  background: var(--color-surface);
+  border-radius: 20px;
+}
+
+html[data-theme='shinchan'] .study-encouragement {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 112px;
+  padding: 8px 14px;
+  margin-top: 14px;
+  background: repeating-linear-gradient(130deg, #ffffff30 0 1px, transparent 1px 5px), var(--theme-encouragement);
+  border: 1px solid #c6dfee;
+  border-radius: 18px;
+  gap: 8px;
+}
+
+html[data-theme='shinchan'] .study-encouragement img {
+  width: 96px;
+  height: 96px;
+  object-fit: contain;
+}
+
+html[data-theme='shinchan'] .study-encouragement h3 {
+  font-family: 'KaiTi', 'Microsoft YaHei', sans-serif;
+  font-size: 18px;
+  font-weight: 800;
+  letter-spacing: 1.5px;
+  white-space: nowrap;
+}
+
+html[data-theme='shinchan'] .study-encouragement p {
+  font-size: 12px;
+  margin-top: 6px;
+  color: #596570;
+}
+
+html[data-theme='shinchan'] .study-guide,
+html[data-theme='shinchan'] .workspace-task-link {
+  display: none;
+}
+
+html[data-theme='shinchan'] .study-recent {
+  background: var(--color-surface);
+  border: 1px solid var(--color-line);
+  border-radius: 20px;
+  padding: 18px 20px;
+}
+
+html[data-theme='shinchan'] .workspace-section-heading h2 {
+  font-size: 20px;
+  font-weight: 800;
+  color: var(--color-ink);
+}
+
+html[data-theme='shinchan'] .workspace-section-heading h2 svg {
+  color: #ee6036;
+}
+
+html[data-theme='shinchan'] .workspace-filters > button {
+  border: 1px solid var(--color-line);
+  background: var(--color-paper);
+  padding: 5px 14px;
+  border-radius: 30px;
+}
+
+html[data-theme='shinchan'] .workspace-filters > button.selected {
+  background: linear-gradient(#ff7971, #eb3c46);
+  border-color: #f5877b;
+  color: #fff;
+}
+
+html[data-theme='shinchan'] .workspace-note-search {
+  border-radius: 25px;
+  background: var(--color-surface);
+}
+
+html[data-theme='shinchan'] .workspace-table-heading {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 210px 88px;
+  padding: 8px 13px;
+  background: var(--color-surface-2);
+  border: 1px solid var(--color-line);
+  border-radius: 10px 10px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+html[data-theme='shinchan'] .workspace-note-group {
+  border: 1px solid var(--color-line-soft);
+  overflow: hidden;
+  border-radius: 12px;
+}
+
+html[data-theme='shinchan'] .workspace-note-group > div:first-child,
+html[data-theme='shinchan'] .workspace-note-group > button:first-child {
+  padding: 9px 12px;
+  background: var(--color-surface-2);
+  border-radius: 0;
+}
+
+html[data-theme='shinchan'] .workspace-note-group li {
+  min-height: 44px;
+  padding: 8px 12px;
+  gap: 12px;
+  border-radius: 0;
+}
+
+html[data-theme='shinchan'] .workspace-note-group li > span:first-child,
+html[data-theme='shinchan'] .workspace-note-group li > button p + p {
+  display: none;
+}
+
+html[data-theme='shinchan'] .workspace-note-group li > button p:first-child {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+html[data-theme='shinchan'] .note-subject-icon {
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 28px;
+  color: #e64d59;
+  background: #ffe4e4;
+  border-radius: 7px;
+}
+
+html[data-theme='shinchan'] .workspace-note-group li:nth-child(3n + 2) .note-subject-icon {
+  color: #3679c7;
+  background: #e4f0ff;
+}
+
+html[data-theme='shinchan'] .workspace-note-group li:nth-child(3n) .note-subject-icon {
+  color: #987121;
+  background: #fff0c5;
+}
+
+html[data-theme='shinchan'] .note-source-label {
+  display: inline;
+  font-size: 11px;
+  color: var(--color-muted);
+  min-width: 48px;
+  white-space: nowrap;
+}
+
+html[data-theme='shinchan'] .settings-panel,
+html[data-theme='shinchan'] .library-group {
+  border-radius: 18px;
+}
+
+@media (max-width: 1200px) and (min-width: 701px) {
+  html[data-theme='shinchan'] .study-sidebar {
+    width: 210px;
+  }
+  html[data-theme='shinchan'] .study-brand strong {
+    font-size: 21px;
+  }
+  html[data-theme='shinchan'] .study-nav-link {
+    font-size: 15px;
+  }
+  html[data-theme='shinchan'] .study-welcome h1 {
+    font-size: 28px;
+  }
+  html[data-theme='shinchan'] .workspace-stats {
+    width: 100%;
+  }
+  html[data-theme='shinchan'] .shinchan-hero {
+    max-width: 34%;
+    right: 2%;
+  }
+}
+
+@media (max-width: 1000px) {
+  html[data-theme='shinchan'] .study-content-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-height: 780px) and (min-width: 701px) {
+  html[data-theme='shinchan'] .shinchan-shiro {
+    height: 92px;
+  }
+  html[data-theme='shinchan'] .sidebar-note {
+    margin: 8px 0 10px;
+  }
+}
+
+@media (max-width: 700px) {
+  html[data-theme='shinchan'] .study-sidebar {
+    width: 60px;
+    padding: 20px 7px;
+  }
+  html[data-theme='shinchan'] .study-brand {
+    margin: 0 0 24px;
+  }
+  html[data-theme='shinchan'] .study-nav {
+    gap: 10px;
+  }
+  html[data-theme='shinchan'] .study-nav-link {
+    padding: 10px;
+  }
+  html[data-theme='shinchan'] .study-workspace {
+    padding: 14px 12px 20px;
+  }
+  html[data-theme='shinchan'] .study-welcome {
+    min-height: 220px;
+    padding: 18px;
+    background-size: auto 100px, auto;
+  }
+  html[data-theme='shinchan'] .study-welcome > div {
+    max-width: 100%;
+  }
+  html[data-theme='shinchan'] .study-welcome h1 {
+    font-size: 23px;
+  }
+  html[data-theme='shinchan'] .study-intro {
+    font-size: 12px;
+    max-width: 170px;
+  }
+  html[data-theme='shinchan'] .shinchan-hero {
+    height: 115px;
+    width: 170px;
+    max-width: none;
+    right: -3px;
+    bottom: -12px;
+  }
+  html[data-theme='shinchan'] .study-welcome::after {
+    right: 14%;
+    top: 96px;
+    width: 18px;
+    height: 18px;
+  }
+  html[data-theme='shinchan'] .workspace-stats {
+    width: 100%;
+    gap: 6px;
+  }
+  html[data-theme='shinchan'] .workspace-table-heading {
+    display: none;
+  }
+}

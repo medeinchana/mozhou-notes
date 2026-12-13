@@ -20,8 +20,9 @@ def update_status(
     status: Union[str, TaskStatus],
     message: Optional[str] = None,
     output_dir: Optional[Union[str, Path]] = None,
+    content_kind: Optional[str] = None,
 ) -> None:
-    """原子写入 `{task_id}.status.json`，并保留真实阶段日志。"""
+    """原子写入 `{task_id}.status.json`，并保留真实阶段日志与内容形态（video/audio/gallery/article）。"""
     if not task_id:
         return
 
@@ -38,24 +39,36 @@ def update_status(
         except Exception:
             existing = {}
 
+    resolved_kind = content_kind or existing.get("content_kind")
     logs = list(existing.get("logs") or [])
     entry = {
         "time": datetime.now().strftime("%H:%M:%S"),
         "status": status_value,
         "message": message or "",
     }
+    if resolved_kind:
+        entry["content_kind"] = resolved_kind
+
     if not logs or logs[-1].get("status") != status_value or (
         message and logs[-1].get("message") != message
     ):
         logs.append(entry)
+    elif resolved_kind and not logs[-1].get("content_kind"):
+        logs[-1]["content_kind"] = resolved_kind
+
+    effective_message = message
+    if not effective_message and existing.get("status") == status_value and existing.get("message"):
+        effective_message = existing.get("message")
 
     payload = {
         "status": status_value,
         "logs": logs[-200:],
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
-    if message:
-        payload["message"] = message
+    if resolved_kind:
+        payload["content_kind"] = resolved_kind
+    if effective_message:
+        payload["message"] = effective_message
 
     temp_file = status_file.with_suffix(".tmp")
     temp_file.write_text(

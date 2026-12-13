@@ -171,6 +171,8 @@ export interface ApiMediaDownloadJob {
   hint?: string
   file_path?: string
   media_url?: string
+  media_kind?: 'video' | 'audio' | 'gallery' | 'article'
+  file_count?: number
   audio_only: boolean
   section?: string | null
   created_at: string
@@ -206,7 +208,13 @@ export interface ApiNote {
     duration?: number
     cover_url?: string
     video_id?: string
-    raw_info?: { uploader?: string }
+    raw_info?: {
+      uploader?: string
+      is_image_post?: boolean
+      media_kind?: string
+      gallery_images?: string[]
+      published_at?: string
+    }
   }
 }
 
@@ -232,7 +240,11 @@ export interface ApiModel {
 export interface TaskStatus {
   status: string
   message?: string
-  logs?: Array<{ time: string; status: string; message: string }>
+  content_kind?: 'article' | 'gallery' | 'video' | 'audio' | null
+  is_image_post?: boolean
+  platform?: string | null
+  source_url?: string | null
+  logs?: Array<{ time: string; status: string; message: string; content_kind?: string }>
   result?: {
     markdown?: string
     transcript?: unknown
@@ -241,6 +253,11 @@ export interface TaskStatus {
       duration?: number
       cover_url?: string
       video_id?: string
+      raw_info?: {
+        is_image_post?: boolean
+        media_kind?: 'article' | 'gallery' | string
+        is_audio_only?: boolean
+      }
     }
   }
 }
@@ -283,6 +300,14 @@ export interface ApiUploadResult {
   url: string
   filename: string
   original_name: string
+  size: number
+}
+
+export interface ApiUploadGalleryResult {
+  url: string
+  title: string
+  count: number
+  images: string[]
   size: number
 }
 
@@ -703,6 +728,24 @@ export const api = {
     const json = (await res.json()) as ApiResponse<ApiUploadResult>
     if (!res.ok || json.code !== 0) {
       throw new Error(json.msg || `上传失败 (${res.status})`)
+    }
+    return json.data
+  },
+  uploadLocalGallery: async (files: File[], title?: string): Promise<ApiUploadGalleryResult> => {
+    const form = new FormData()
+    for (const file of files) {
+      form.append('files', file)
+    }
+    if (title) {
+      form.append('title', title)
+    }
+    const res = await fetch(`${BASE}/upload_gallery`, {
+      method: 'POST',
+      body: form,
+    })
+    const json = (await res.json()) as ApiResponse<ApiUploadGalleryResult>
+    if (!res.ok || json.code !== 0) {
+      throw new Error(json.msg || `多图上传失败 (${res.status})`)
     }
     return json.data
   },

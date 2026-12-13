@@ -233,10 +233,20 @@ function stripVisionImages(source: string): string {
     .trim()
 }
 
+const isImagePostNote = computed(() => Boolean(note.value?.audio_meta?.raw_info?.is_image_post))
+const galleryImageCount = computed(
+  () => note.value?.audio_meta?.raw_info?.gallery_images?.length || embeddedImagesCount.value,
+)
+
 const tabs = computed(() => [
   { key: 'note', label: '文字笔记', short: '文字', icon: BookOpen },
   { key: 'illustrated', label: '图文笔记', short: '图文', icon: Images, count: embeddedImagesCount.value || undefined },
-  { key: 'organized', label: '转写整理', short: '转写', icon: FileText },
+  {
+    key: 'organized',
+    label: isImagePostNote.value ? '原文正文' : '转写整理',
+    short: isImagePostNote.value ? '原文' : '转写',
+    icon: FileText,
+  },
   { key: 'mindmap', label: '思维导图', short: '导图', icon: Network },
   { key: 'chat', label: 'AI 问答', short: '问答', icon: MessageCircle },
 ])
@@ -264,7 +274,13 @@ const preparedFramesPreview = computed(() => (preparedManifest.value?.frames ?? 
 const displayTitle = computed(() => cleanNoteTitle(note.value?.title || ''))
 const platformLabel = computed(() => platformDisplayLabel(note.value?.platform))
 const author = computed(() => note.value?.audio_meta?.raw_info?.uploader)
-const duration = computed(() => formatDuration(note.value?.duration || note.value?.audio_meta?.duration || 0))
+const duration = computed(() => {
+  const rawDur = note.value?.duration || note.value?.audio_meta?.duration || 0
+  if (isImagePostNote.value && !rawDur) {
+    return galleryImageCount.value > 0 ? `${galleryImageCount.value} 张原图` : '图文笔记'
+  }
+  return formatDuration(rawDur)
+})
 const createdAt = computed(() => formatDate(note.value?.created_at || null))
 const groupName = computed(() => library.groupName(note.value?.group_id ?? null))
 
@@ -340,6 +356,11 @@ function toggleFocus() {
 const segments = computed<ApiTranscriptSegment[]>(() => note.value?.transcript?.segments || [])
 
 const organized = computed(() => {
+  if (isImagePostNote.value) {
+    return segments.value
+      .map(seg => ({ start: seg.start, end: seg.end, text: (seg.text || '').trim() }))
+      .filter(seg => Boolean(seg.text))
+  }
   const groups: Array<{ start: number; end: number; text: string }> = []
   let buffer: string[] = []
   let start = 0
@@ -401,6 +422,11 @@ function formatDate(value: string | null): string {
 }
 
 function openOriginal() {
+  const directSource = (note.value?.audio_meta?.raw_info as { source_url?: string } | undefined)?.source_url?.trim()
+  if (directSource && /^https?:\/\//i.test(directSource)) {
+    window.open(directSource, '_blank', 'noopener')
+    return
+  }
   const rawId = note.value?.video_id?.trim() || ''
   const platform = note.value?.platform
   if (rawId.startsWith('/uploads/') || rawId.startsWith('/media/')) {
@@ -417,11 +443,11 @@ function openOriginal() {
     return
   }
   const id = rawId.split('_')[0]
-  if (platform === 'douyin') window.open(`https://www.douyin.com/video/${id}`, '_blank', 'noopener')
+  if (platform === 'douyin') window.open(`https://www.douyin.com/${isImagePostNote.value ? 'note' : 'video'}/${id}`, '_blank', 'noopener')
   else if (platform === 'xiaohongshu') window.open(`https://www.xiaohongshu.com/explore/${id}`, '_blank', 'noopener')
   else if (platform === 'youtube') window.open(`https://www.youtube.com/watch?v=${id}`, '_blank', 'noopener')
   else if (platform === 'kuaishou') window.open(`https://www.kuaishou.com/short-video/${id}`, '_blank', 'noopener')
-  else window.open(`https://www.bilibili.com/video/${id}`, '_blank', 'noopener')
+  else if (platform === 'bilibili') window.open(`https://www.bilibili.com/video/${id}`, '_blank', 'noopener')
 }
 
 async function copyFullMarkdown() {
@@ -1045,9 +1071,10 @@ watch(activeTab, tab => {
             </button>
             <button
               v-if="outlineProps.hasSource && !sourceUrl" class="reader-action" :class="{ 'source-shortcut': reading }"
-              type="button" aria-label="原视频" title="原视频" @click="openOriginal"
+              type="button" :aria-label="isImagePostNote ? '原链接' : '原视频'" :title="isImagePostNote ? '原链接' : '原视频'" @click="openOriginal"
             >
-              <PlaySquare :size="15" /><span>原视频</span>
+              <Link2 v-if="isImagePostNote" :size="15" /><PlaySquare v-else :size="15" />
+              <span>{{ isImagePostNote ? '原链接' : '原视频' }}</span>
             </button>
             <button
               type="button" class="reader-action" :disabled="!markdown"
@@ -1857,11 +1884,11 @@ watch(activeTab, tab => {
                 </template>
               </div>
 
-              <!-- 按时间分组的转写文本 -->
+              <!-- 按时间分组的转写文本 / 图文原文段落 -->
               <div v-else-if="activeTab === 'organized'" class="reader-transcript">
                 <div class="mb-5 flex items-center justify-between border-b border-line-soft pb-3.5">
-                  <h3 class="zj-section-bar-title">转写原话整理</h3>
-                  <span class="text-[13px] text-muted tabular-nums">{{ segments.length }} 段原话</span>
+                  <h3 class="zj-section-bar-title">{{ isImagePostNote ? '图文原文段落' : '转写原话整理' }}</h3>
+                  <span class="text-[13px] text-muted tabular-nums">{{ segments.length }} {{ isImagePostNote ? '段原文' : '段原话' }}</span>
                 </div>
                 <div v-if="organized.length" class="divide-y divide-line-soft">
                   <div
@@ -1871,12 +1898,14 @@ watch(activeTab, tab => {
                     class="grid grid-cols-[68px_1fr] gap-5 py-4 transition-shadow"
                   >
                     <span class="pt-0.5 font-mono text-[14.5px] font-semibold text-accent tabular-nums">
-                      {{ formatTime(group.start) }}
+                      {{ isImagePostNote ? `段 #${idx + 1}` : formatTime(group.start) }}
                     </span>
-                    <p class="text-[15.5px] leading-[1.85] text-ink-2">{{ group.text }}</p>
+                    <p class="whitespace-pre-line text-[15.5px] leading-[1.85] text-ink-2">{{ group.text }}</p>
                   </div>
                 </div>
-                <div v-else class="flex h-[200px] items-center justify-center text-[13px] text-faint">暂无转写内容</div>
+                <div v-else class="flex h-[200px] items-center justify-center text-[13px] text-faint">
+                  {{ isImagePostNote ? '暂无原文正文' : '暂无转写内容' }}
+                </div>
               </div>
 
               <div v-else-if="activeTab === 'mindmap'" class="reader-map">

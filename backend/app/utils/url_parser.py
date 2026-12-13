@@ -29,7 +29,18 @@ def extract_video_id(url: str, platform: str) -> Optional[str]:
         return match.group(1) if match else None
 
     elif platform == "douyin":
-        return douyin_video_id(url)
+        try:
+            return douyin_video_id(url)
+        except ValueError:
+            return None
+
+    elif platform in ("xiaohongshu", "wechat", "x", "tiktok", "kuaishou"):
+        try:
+            from app.utils.link_router import resolve_link
+
+            return resolve_link(url).get("video_id")
+        except Exception:
+            return None
 
     return None
 

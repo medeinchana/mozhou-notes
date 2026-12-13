@@ -145,7 +145,8 @@ const uploadStatusText = ref('')
 const isDraggingFile = ref(false)
 let dragDepth = 0
 const LOCAL_AUDIO_EXTS = ['.mp3', '.m4a', '.wav', '.flac', '.aac', '.ogg']
-const LOCAL_MEDIA_EXTS = ['.mp4', '.mkv', '.mov', '.webm', '.flv', ...LOCAL_AUDIO_EXTS]
+const LOCAL_IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp']
+const LOCAL_MEDIA_EXTS = ['.mp4', '.mkv', '.mov', '.webm', '.flv', ...LOCAL_AUDIO_EXTS, ...LOCAL_IMAGE_EXTS]
 const configLoading = ref(true)
 const transcriberLabel = ref('正在读取')
 const transcriberReady = ref<boolean | null>(null)
@@ -418,12 +419,22 @@ const selectedCollectionItems = computed(() =>
 const previewHint = computed(() => {
   const platform = videoSource.value?.platform
   if (platform === 'bilibili') return '解析后显示封面、标题、UP 主与时长；支持多 P / 合集识别与时间段截取。'
-  if (platform === 'douyin') return '提取视频人声并生成笔记；若提示访问受限，请更新抖音 Cookie。'
-  if (platform === 'xiaohongshu') return '自动解包短链并提取视频流；若遇登录拦截，请保存小红书 Cookie。'
+  if (platform === 'douyin') {
+    return videoSource.value?.isImagePost
+      ? '自动提取抖音无水印图集原图与文案，并结合视觉模型拆解图中干货。'
+      : '支持抖音视频与无水印图集解析；若提示访问受限，请更新抖音 Cookie。'
+  }
+  if (platform === 'xiaohongshu') return '自动解包短链，支持视频笔记与多图无水印原图/实况图提取及多模态图文拆解。'
+  if (platform === 'wechat') return '自动提取微信公众号正文与懒加载高清插图，结合视觉模型生成结构化笔记。'
+  if (platform === 'x') return '支持 X / Twitter 视频、多图推文及长文章提取与结构化笔记生成。'
   if (platform === 'youtube') return '支持自动防风控回退与时间段截取，可直接生成笔记或仅下载音视频。'
   if (platform === 'hls') return '检测到 M3U8 流地址，支持直接转写生成笔记或下载保存到视频区。'
-  if (platform === 'direct') return '检测到媒体直链，支持按需截取时间段、转写生成笔记或直接保存。'
-  return '全平台通用解析，支持按需截取时间段，可直接生成笔记或仅下载视频/音频。'
+  if (platform === 'direct') {
+    return videoSource.value?.kind === 'image'
+      ? '检测到高清图片直链，将自动下载原图并进行多模态图文拆解。'
+      : '检测到媒体直链，支持按需截取时间段、转写生成笔记或直接保存。'
+  }
+  return '全平台通用解析（视频 / 图文帖 / 网页专栏），可直接生成笔记或仅下载媒体原图。'
 })
 
 const previewCookieLink = computed<{ to: string; text: string } | null>(() => {
@@ -594,6 +605,11 @@ function isSupportedLocalMedia(filename: string): boolean {
   return LOCAL_MEDIA_EXTS.some(ext => lower.endsWith(ext))
 }
 
+function isLocalImageFile(filename: string): boolean {
+  const lower = filename.toLowerCase()
+  return LOCAL_IMAGE_EXTS.some(ext => lower.endsWith(ext))
+}
+
 function triggerLocalFilePicker() {
   if (uploadingLocal.value || submitting.value) return
   localFileInput.value?.click()
@@ -601,8 +617,13 @@ function triggerLocalFilePicker() {
 
 function onLocalFileChange(event: Event) {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
-  if (file) void handleLocalFile(file)
+  const files = Array.from(input.files ?? [])
+  if (!files.length) return
+  if (files.length > 1 || isLocalImageFile(files[0].name)) {
+    void handleLocalGalleryFiles(files)
+  } else {
+    void handleLocalFile(files[0])
+  }
 }
 
 function onDragEnter(event: DragEvent) {
@@ -626,8 +647,74 @@ function onDragLeave(event: DragEvent) {
 function onDropFile(event: DragEvent) {
   dragDepth = 0
   isDraggingFile.value = false
-  const file = event.dataTransfer?.files?.[0]
-  if (file) void handleLocalFile(file)
+  const files = Array.from(event.dataTransfer?.files ?? [])
+  if (!files.length) return
+  if (files.length > 1 || isLocalImageFile(files[0].name)) {
+    void handleLocalGalleryFiles(files)
+  } else {
+    void handleLocalFile(files[0])
+  }
+}
+
+async function handleLocalGalleryFiles(files: File[]) {
+  if (uploadingLocal.value || submitting.value) return
+  const allImages = files.every(f => isLocalImageFile(f.name))
+  if (!allImages) {
+    if (files.length === 1) {
+      await handleLocalFile(files[0])
+      return
+    }
+    submitted.value = `多文件批量导入仅支持 JPG / PNG / WebP 图片；音视频请单个导入。`
+    if (localFileInput.value) localFileInput.value.value = ''
+    return
+  }
+  const model = selectedOption.value
+  if (!model) {
+    submitted.value = configError.value || '请先在设置中配置可用模型服务'
+    if (localFileInput.value) localFileInput.value.value = ''
+    return
+  }
+
+  uploadingLocal.value = true
+  submitted.value = ''
+  submitSuccess.value = ''
+  const totalBytes = files.reduce((acc, item) => acc + item.size, 0)
+  uploadStatusText.value = `正在上传 ${files.length} 张图片（${formatLocalSize(totalBytes)}）…`
+  const groupId = selectedGroupId.value || null
+
+  try {
+    const uploaded = await api.uploadLocalGallery(files)
+    uploadStatusText.value = `上传完成，正在对「${uploaded.title}」执行多模态图文分析…`
+    const { task_id } = await api.generateNote({
+      video_url: uploaded.url,
+      platform: 'local',
+      image_recognition: false,
+      visual_mode: 'keyframes',
+      visual_public_upload_consent: false,
+      quality: 'medium',
+      model_name: model.modelName,
+      provider_id: model.providerId,
+      style: selectedStyle.value,
+      format: formats,
+      group_id: groupId || undefined,
+    })
+    library.addPendingNote({
+      id: task_id,
+      title: uploaded.title,
+      author: '本地图文',
+      platformLabel: '本地图文',
+      duration: `${uploaded.count} 张原图`,
+      style: selectedStyleLabel.value || '图文笔记',
+      groupId,
+    })
+    submitSuccess.value = `已上传 ${uploaded.count} 张图片并加入图文分析队列，将保存到「${library.groupName(groupId)}」。`
+  } catch (error) {
+    submitted.value = error instanceof Error ? error.message : String(error)
+  } finally {
+    uploadingLocal.value = false
+    uploadStatusText.value = ''
+    if (localFileInput.value) localFileInput.value.value = ''
+  }
 }
 
 async function handleLocalFile(file: File) {
@@ -707,7 +794,8 @@ async function startQuickDownload(audioOnly: boolean) {
       quality: 'medium',
       section: normalizedSection || undefined,
     })
-    downloadNotice.value = `已提交${started.label}${audioOnly ? '音频' : '视频'}下载${normalizedSection ? `（时间段 ${normalizedSection}）` : ''}，完成后可在「视频区」直接播放。`
+    const mediaNoun = audioOnly ? '音频' : (source.isImagePost ? '原图' : '媒体')
+    downloadNotice.value = `已提交${started.label}${mediaNoun}下载${normalizedSection ? `（时间段 ${normalizedSection}）` : ''}，完成后可在「视频库」查看。`
     await loadDownloadJobs()
   } catch (error) {
     downloadError.value = error instanceof Error ? error.message : String(error)
@@ -854,16 +942,17 @@ function statusDotClass(status: NoteSummary['status']) {
           <input
             ref="localFileInput"
             type="file"
+            multiple
             :accept="LOCAL_MEDIA_EXTS.join(',')"
             class="sr-only"
-            aria-label="选择本地音视频文件"
+            aria-label="选择本地音视频或图片文件"
             @change="onLocalFileChange"
           />
           <div v-if="isDraggingFile" class="workspace-drop-overlay !inset-0" aria-hidden="true">
             <div class="workspace-drop-overlay-inner">
               <Upload :size="22" :stroke-width="1.8" />
-              <strong>松开上传本地音视频并生成笔记</strong>
-              <span>支持 MP4、MKV、WAV、MP3、FLAC 等音视频</span>
+              <strong>松开上传本地音视频或多张图片生成笔记</strong>
+              <span>支持 MP4、MKV、MP3、WAV 及 JPG / PNG / WebP 多图卡</span>
             </div>
           </div>
 
@@ -874,8 +963,8 @@ function statusDotClass(status: NoteSummary['status']) {
                 v-model="url"
                 ref="urlInput"
                 class="min-w-0 flex-1 bg-transparent text-[15px] text-ink outline-none placeholder:text-faint"
-                placeholder="粘贴视频链接或分享文案"
-                aria-label="视频链接或分享文案"
+                placeholder="粘贴视频 / 小红书·抖音图文 / 公众号长文链接，或分享文案"
+                aria-label="视频或图文链接及分享文案"
                 :aria-invalid="showError"
                 aria-describedby="workspace-link-help"
                 :disabled="submitting"
@@ -909,7 +998,7 @@ function statusDotClass(status: NoteSummary['status']) {
               type="button"
               class="zj-tool zj-import"
               :disabled="uploadingLocal || submitting"
-              title="上传本地视频或录音"
+              title="上传本地音视频或多张图文截图"
               @click="triggerLocalFilePicker"
             >
               <LoaderCircle v-if="uploadingLocal" :size="13.5" class="workspace-spinner" />
@@ -1003,15 +1092,17 @@ function statusDotClass(status: NoteSummary['status']) {
                 type="button"
                 class="zj-ctrl-chip disabled:opacity-50"
                 :disabled="!videoSource || downloadingMedia"
-                title="仅下载视频到视频库"
+                :title="videoSource?.isImagePost ? '仅下载无水印原图到媒体库' : '仅下载视频/原图到视频库'"
                 @click="startQuickDownload(false)"
               >
                 <LoaderCircle v-if="downloadingMedia" :size="13.5" class="workspace-spinner" />
+                <Images v-else-if="videoSource?.isImagePost" :size="14" class="text-muted" />
                 <PlaySquare v-else :size="14" class="text-muted" />
-                <span>下载视频</span>
+                <span>{{ videoSource?.isImagePost ? '下载原图' : '下载视频' }}</span>
               </button>
 
               <button
+                v-if="!videoSource?.isImagePost"
                 type="button"
                 class="zj-ctrl-chip disabled:opacity-50"
                 :disabled="!videoSource || downloadingMedia"

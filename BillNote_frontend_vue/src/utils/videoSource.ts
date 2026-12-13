@@ -2,6 +2,7 @@ export type VideoPlatform =
   | 'bilibili'
   | 'douyin'
   | 'xiaohongshu'
+  | 'wechat'
   | 'youtube'
   | 'kuaishou'
   | 'x'
@@ -15,20 +16,22 @@ export interface VideoSource {
   label: string
   url: string
   id: string
-  kind: 'page' | 'hls' | 'file'
+  kind: 'page' | 'hls' | 'file' | 'image'
+  isImagePost?: boolean
 }
 
 const PLATFORM_LABELS: Record<string, string> = {
   bilibili: 'B 站',
   douyin: '抖音',
   xiaohongshu: '小红书',
+  wechat: '公众号',
   youtube: 'YouTube',
   kuaishou: '快手',
   x: 'X / Twitter',
   tiktok: 'TikTok',
   hls: 'HLS 流',
   direct: '媒体直链',
-  generic: '网页视频',
+  generic: '网页图文/视频',
   local: '本地文件',
 }
 
@@ -163,6 +166,18 @@ export function getVideoSource(text: string): VideoSource | null {
     }
   }
 
+  // 图片直链 (.jpg / .jpeg / .png / .webp / .avif / .gif / .heic)
+  if (/\.(?:jpg|jpeg|png|webp|avif|gif|heic)$/i.test(lowerPath)) {
+    return {
+      platform: 'direct',
+      label: '图片直链',
+      url: link,
+      id: safeBasename(pathname) || '图片文件',
+      kind: 'image',
+      isImagePost: true,
+    }
+  }
+
   // B 站 (bilibili.com / b23.tv)
   if (isHostMatch(hostname, 'b23.tv')) {
     return {
@@ -201,8 +216,19 @@ export function getVideoSource(text: string): VideoSource | null {
     }
   }
   if (isHostMatch(hostname, 'douyin.com') || isHostMatch(hostname, 'iesdouyin.com')) {
+    const noteId = pathname.match(/\/(?:share\/)?(?:note|slides)\/(\d+)/)?.[1] ?? ''
+    if (/^\d+$/.test(noteId)) {
+      return {
+        platform: 'douyin',
+        label: '抖音图文',
+        url: `https://www.douyin.com/note/${noteId}`,
+        id: noteId,
+        kind: 'page',
+        isImagePost: true,
+      }
+    }
     const id =
-      pathname.match(/\/(?:share\/)?(?:video|note)\/(\d+)/)?.[1] ??
+      pathname.match(/\/(?:share\/)?video\/(\d+)/)?.[1] ??
       url.searchParams.get('modal_id') ??
       ''
     return {
@@ -211,6 +237,20 @@ export function getVideoSource(text: string): VideoSource | null {
       url: /^\d+$/.test(id) ? `https://www.douyin.com/video/${id}` : link,
       id: id || '抖音视频',
       kind: 'page',
+    }
+  }
+
+  // 微信公众号图文 (mp.weixin.qq.com)
+  if (isHostMatch(hostname, 'mp.weixin.qq.com')) {
+    const sn = url.searchParams.get('sn')
+    const seg = pathname.split('/').filter(Boolean)[1] ?? ''
+    return {
+      platform: 'wechat',
+      label: '公众号图文',
+      url: link,
+      id: sn ? `wx_${sn.slice(0, 12)}` : (seg || '微信公众号文章'),
+      kind: 'page',
+      isImagePost: true,
     }
   }
 
@@ -297,7 +337,18 @@ export function getVideoSource(text: string): VideoSource | null {
     isHostMatch(hostname, 'vxtwitter.com') ||
     isHostMatch(hostname, 'fxtwitter.com')
   ) {
-    const id = pathname.match(/\/status\/(\d+)/)?.[1] ?? '推文视频'
+    const articleId = pathname.match(/\/article\/(\d+)/)?.[1]
+    if (articleId) {
+      return {
+        platform: 'x',
+        label: 'X 长文',
+        url: link,
+        id: articleId,
+        kind: 'page',
+        isImagePost: true,
+      }
+    }
+    const id = pathname.match(/\/status\/(\d+)/)?.[1] ?? '推文内容'
     return {
       platform: 'x',
       label: 'X / Twitter',
@@ -319,10 +370,10 @@ export function getVideoSource(text: string): VideoSource | null {
     }
   }
 
-  // 兜底：任意合法 HTTP(S) 网页链接
+  // 兜底：任意合法 HTTP(S) 网页链接（视频或图文专栏）
   return {
     platform: 'generic',
-    label: '网页视频',
+    label: '网页链接',
     url: link,
     id: host,
     kind: 'page',

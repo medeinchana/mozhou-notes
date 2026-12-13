@@ -662,15 +662,15 @@ def classify_download_error(exc: Any, url: str = "") -> Dict[str, Any]:
 
     elif code == "unsupported":
         if any(k in lower for k in ("图文", "图片帖", "not a video", "does not contain a video", "no video in this post")):
-            message = f"该链接为图文/图片帖，不含可下载的视频流。"
-            hint = "请确认粘贴的是视频链接，而非纯图文笔记。"
+            message = "该链接为图文/图片帖，不含可下载的视频流。"
+            hint = "如需整理成笔记，请直接在首页点击「生成笔记」进入图文解析流程。"
         else:
             message = f"当前下载引擎暂不支持该链接格式或 {site_prefix} 页面已改版。"
-            hint = "请确认粘贴的是单条视频播放页链接，或尝试更新 yt-dlp 后重试。"
+            hint = "请确认粘贴的是公开可访问的视频、图文或专栏文章链接；若平台要求登录或外网访问，请在「设置」配置对应 Cookie 或代理后重试。"
 
     elif code == "no_media":
-        message = "页面中未找到可下载的视频或音频流。"
-        hint = "请检查链接是否指向具体视频播放页（而非主页或普通文章页）。"
+        message = "页面中未找到可下载的音视频流或图文正文。"
+        hint = "请检查链接是否指向具体的视频、图文帖或专栏文章页面（而非站点首页或登录拦截页）。"
 
     elif code == "live_upcoming":
         message = "该直播或首映尚未开始，暂时无法下载。"

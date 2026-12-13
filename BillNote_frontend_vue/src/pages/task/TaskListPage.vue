@@ -56,7 +56,7 @@ const groups = computed(() => {
   const result: Array<{ key: string; name: string; notes: NoteSummary[] }> = []
   const ungrouped = library.ungrouped.filter(note => pagedIds.value.has(note.id))
   if (ungrouped.length) {
-    result.push({ key: 'ungrouped', name: '单条视频（未分组）', notes: ungrouped })
+    result.push({ key: 'ungrouped', name: '单条笔记（未分组）', notes: ungrouped })
   }
   for (const group of library.sortedGroups) {
     const notes = library.notesOfGroup(group.id).filter(note => pagedIds.value.has(note.id))

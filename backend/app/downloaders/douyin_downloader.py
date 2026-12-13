@@ -11,6 +11,13 @@ from requests.cookies import create_cookie
 from yt_dlp.utils import DownloadError
 
 from app.downloaders.base import Downloader, YDL_RETRY_OPTS, QUALITY_MAP
+from app.downloaders.gallery_extractor import (
+    GalleryPost,
+    compute_media_url_for_file,
+    default_gallery_storage_dir,
+    download_gallery_post,
+    extract_douyin_gallery_from_detail,
+)
 from app.enmus.note_enums import DownloadQuality
 from app.models.audio_model import AudioDownloadResult
 from app.services.cookie_manager import CookieConfigManager
@@ -184,26 +191,97 @@ class DouyinDownloader(Downloader):
                 raise ValueError('抖音短链接未能解析，请重新复制分享链接。')
         return url
 
+    def _extract_router_items(self, html: str) -> List[Dict[str, Any]]:
+        from urllib.parse import unquote
+
+        items: List[Dict[str, Any]] = []
+        match = re.search(r'window\._ROUTER_DATA\s*=\s*(.*?)</script>', html, re.S)
+        if match:
+            try:
+                state = json.loads(match.group(1).strip().rstrip(';'))
+                loader = state.get('loaderData') if isinstance(state, dict) else None
+                if isinstance(loader, dict):
+                    for page_val in loader.values():
+                        if not isinstance(page_val, dict):
+                            continue
+                        for res_key in ('videoInfoRes', 'noteInfoRes', 'slidesInfoRes'):
+                            res_obj = page_val.get(res_key)
+                            if isinstance(res_obj, dict) and isinstance(res_obj.get('item_list'), list):
+                                items.extend(x for x in res_obj['item_list'] if isinstance(x, dict))
+            except ValueError:
+                pass
+
+        if not items:
+            render_match = re.search(
+                r'<script[^>]+id=["\']RENDER_DATA["\'][^>]*>(.*?)</script>',
+                html,
+                re.S | re.I,
+            )
+            if render_match:
+                try:
+                    decoded = json.loads(unquote(render_match.group(1).strip()))
+                    if isinstance(decoded, dict):
+                        for val in decoded.values():
+                            if isinstance(val, dict) and isinstance(val.get('aweme'), dict):
+                                detail_obj = val['aweme'].get('detail')
+                                if isinstance(detail_obj, dict):
+                                    items.append(detail_obj)
+                except ValueError:
+                    pass
+        return items
+
     def _share_info(self, url: str, cookies: SimpleCookie) -> dict | None:
-        # 移动分享页携带视频数据，避免只依赖需要额外签名的桌面详情 API。
+        # 移动分享页携带视频与图集数据，避免只依赖需要额外签名的桌面详情 API。
+        video_id = url.rstrip('/').rsplit('/', 1)[-1]
+        is_note_url = '/note/' in url or '/slides/' in url
+        candidate_urls = [url]
+        if is_note_url and video_id.isdigit():
+            candidate_urls = [
+                f'https://www.iesdouyin.com/share/slides/{video_id}/',
+                url,
+            ]
+
+        items: List[Dict[str, Any]] = []
         with requests.Session() as session:
             session.headers.update({'User-Agent': MOBILE_UA, 'Referer': 'https://www.douyin.com/'})
             for name, value in cookies.items():
                 session.cookies.set(name, value.value, domain='.douyin.com', path='/')
-            response = session.get(url, timeout=(10, 30))
-            response.raise_for_status()
-            match = re.search(r'window\._ROUTER_DATA\s*=\s*(.*?)</script>', response.text, re.S)
-            if not match:
-                return None
-            try:
-                state = json.loads(match.group(1).strip().rstrip(';'))
-            except ValueError:
-                return None
-        items = state.get('loaderData', {}).get('video_(id)/page', {}).get('videoInfoRes', {}).get('item_list') or []
-        video_id = url.rsplit('/', 1)[-1]
+            for target in candidate_urls:
+                try:
+                    response = session.get(target, timeout=(10, 30))
+                    response.raise_for_status()
+                except requests.RequestException:
+                    if target != candidate_urls[-1]:
+                        continue
+                    raise
+                items = self._extract_router_items(response.text)
+                if items:
+                    break
+
+        if not items:
+            return None
         detail = next((item for item in items if str(item.get('aweme_id')) == video_id), None)
         if not detail:
             return None
+
+        # 检测是否为抖音图文 / 图集（images 非空）
+        gallery_post = extract_douyin_gallery_from_detail(
+            detail,
+            webpage_url=f'https://www.douyin.com/note/{video_id}' if is_note_url or detail.get('images') else url,
+            clean_title_fn=clean_douyin_title,
+        )
+        if gallery_post is not None:
+            return {
+                'id': video_id,
+                'title': gallery_post.title,
+                'description': detail.get('desc') or '',
+                'duration': 0,
+                'thumbnail': gallery_post.items[0].url if gallery_post.items else None,
+                'uploader': gallery_post.author,
+                'webpage_url': gallery_post.page_url,
+                '_gallery_post': gallery_post,
+            }
+
         video = detail.get('video') or {}
         headers = {'User-Agent': MOBILE_UA, 'Referer': 'https://www.douyin.com/'}
         formats = _build_douyin_formats(video, headers)
@@ -273,6 +351,19 @@ class DouyinDownloader(Downloader):
                         name, morsel.value, domain='.douyin.com', path='/', secure=True,
                     ))
                 share_info = self._share_info(url, jar)
+                if isinstance(share_info, dict) and isinstance(share_info.get('_gallery_post'), GalleryPost):
+                    gallery_post: GalleryPost = share_info['_gallery_post']
+                    gallery_dir = default_gallery_storage_dir('douyin', gallery_post.post_id, base_dir=output_dir)
+                    if skip_download:
+                        return share_info, str(gallery_dir / 'gallery_manifest.json'), None
+                    downloaded = download_gallery_post(
+                        gallery_post,
+                        dest_dir=gallery_dir,
+                    )
+                    first_img = downloaded.items[0].image_path if downloaded.items else downloaded.manifest_path
+                    share_info['_downloaded_gallery'] = downloaded
+                    return share_info, str(first_img), None
+
                 info = (
                     ydl.process_ie_result(share_info, download=not skip_download)
                     if share_info
@@ -308,6 +399,45 @@ class DouyinDownloader(Downloader):
             skip_download=skip_download,
             section=section,
         )
+        downloaded = info.get('_downloaded_gallery') if isinstance(info, dict) else None
+        gallery_post: Optional[GalleryPost] = info.get('_gallery_post') if isinstance(info, dict) else None
+        if gallery_post is not None:
+            cover_url = info.get('thumbnail')
+            gallery_images: List[str] = []
+            gallery_captions: List[str] = []
+            live_videos: List[str] = []
+            gallery_dir_str = ''
+            if downloaded is not None:
+                gallery_dir_str = str(downloaded.gallery_dir)
+                gallery_images = [str(it.image_path) for it in downloaded.items]
+                gallery_captions = [it.caption for it in downloaded.items]
+                live_videos = [str(it.live_path) for it in downloaded.items if it.live_path]
+                if downloaded.items:
+                    cover_url = compute_media_url_for_file(downloaded.items[0].image_path) or cover_url
+            return AudioDownloadResult(
+                file_path=path,
+                title=gallery_post.title or '抖音图文',
+                duration=0.0,
+                cover_url=cover_url,
+                platform='douyin',
+                video_id=gallery_post.post_id,
+                raw_info={
+                    'is_image_post': True,
+                    'media_kind': 'gallery',
+                    'has_audio': False,
+                    'post_text': gallery_post.post_text,
+                    'gallery_dir': gallery_dir_str,
+                    'gallery_images': gallery_images,
+                    'gallery_captions': gallery_captions,
+                    'live_videos': live_videos,
+                    'tags': gallery_post.tags,
+                    'source_url': gallery_post.page_url,
+                    'uploader': gallery_post.author,
+                    'published_at': gallery_post.published_at,
+                },
+                video_path=None,
+            )
+
         return AudioDownloadResult(
             file_path=path,
             title=info.get('title') or '抖音视频',
@@ -322,6 +452,56 @@ class DouyinDownloader(Downloader):
             },
             video_path=media_path if need_video and not skip_download else None,
         )
+
+    def download_media_bundle(
+        self,
+        video_url: str,
+        output_dir=None,
+        *,
+        audio_only: bool = False,
+        quality: str = 'medium',
+        section: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        output_dir = output_dir or get_data_dir()
+        os.makedirs(output_dir, exist_ok=True)
+        info, path, _media_path = self._extract(
+            video_url,
+            output_dir,
+            quality=quality,
+            video=not audio_only,
+            section=section,
+        )
+        downloaded = info.get('_downloaded_gallery') if isinstance(info, dict) else None
+        if downloaded is not None:
+            safe_stem = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', (downloaded.post.title or downloaded.post.post_id)).strip(' ._')[:48]
+            bundle_dir = Path(output_dir) / f"{safe_stem or 'douyin'}_{downloaded.post.post_id}"
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            copied_first: Optional[Path] = None
+            import shutil
+
+            for it in downloaded.items:
+                dst = bundle_dir / it.image_path.name
+                if it.image_path.resolve() != dst.resolve():
+                    shutil.copy2(it.image_path, dst)
+                if copied_first is None:
+                    copied_first = dst
+                if it.live_path and it.live_path.is_file():
+                    live_dst = bundle_dir / it.live_path.name
+                    if it.live_path.resolve() != live_dst.resolve():
+                        shutil.copy2(it.live_path, live_dst)
+            first_path = copied_first or Path(path)
+            return {
+                'media_kind': 'gallery',
+                'title': downloaded.post.title,
+                'file_path': str(first_path),
+                'file_count': len(downloaded.items),
+            }
+        return {
+            'media_kind': 'audio' if audio_only else 'video',
+            'title': info.get('title') or Path(path).stem,
+            'file_path': path,
+            'file_count': 1,
+        }
 
     def download_video(
         self,

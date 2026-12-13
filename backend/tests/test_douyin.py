@@ -20,6 +20,8 @@ VIDEO = 'https://www.douyin.com/video/7702855409094414202'
     (VIDEO + '?previous_page=web', VIDEO),
     ('https://www.douyin.com/user/test?modal_id=7702855409094414202', VIDEO),
     ('https://www.iesdouyin.com/share/video/7702855409094414202/', VIDEO),
+    ('https://www.douyin.com/note/7000000000000000001?previous_page=app', 'https://www.douyin.com/note/7000000000000000001'),
+    ('https://www.iesdouyin.com/share/slides/7000000000000000001/', 'https://www.douyin.com/note/7000000000000000001'),
 ])
 def test_normalize_share_and_video_shapes(text, expected):
     assert normalize_douyin_url(text) == expected
@@ -30,7 +32,7 @@ def test_normalize_share_and_video_shapes(text, expected):
 @pytest.mark.parametrize('url', [
     'https://douyin.com.evil.test/video/123', 'https://evil.test/?url=douyin.com',
     'https://www.douyin.com/user/test', 'https://live.douyin.com/123',
-    'https://www.douyin.com/note/123', 'https://v.douyin.com:9000/test/',
+    'https://v.douyin.com:9000/test/',
 ])
 def test_rejects_other_hosts_and_non_video_links(url):
     with pytest.raises(ValueError):

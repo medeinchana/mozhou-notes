@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from app.utils.logger import get_logger
 
@@ -742,6 +742,104 @@ def scout_video(
         "selected_count": len(final_frames),
         "sheet_count": len(sheets),
         "max_frames": target_frames,
+        "yunet_used": yunet.available,
+        "cv2_used": cv2_mod is not None,
+        "stats": stats,
+        "frames": final_frames,
+        "sheets": sheets,
+    }
+
+
+def scout_gallery_images(
+    image_paths: List[Path],
+    output_dir: Path,
+    *,
+    captions: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """将图文帖子或长文插图标准化写入 `vision/{task_id}/frames/` 并打包高清 2×2 拼图供多模态直读。"""
+    output_dir = Path(output_dir)
+    frames_dir = output_dir / "frames"
+    sheets_dir = output_dir / "sheets"
+    for sub in (frames_dir, sheets_dir):
+        sub.mkdir(parents=True, exist_ok=True)
+
+    cv2_mod = _try_import_cv2()
+    yunet = _OptionalYuNetDetector(width=ANALYSIS_W, height=ANALYSIS_H)
+    final_frames: List[Dict[str, Any]] = []
+
+    for raw_idx, raw_path in enumerate(image_paths, start=1):
+        src = Path(raw_path)
+        if not src.is_file() or src.stat().st_size <= 0:
+            continue
+        try:
+            with Image.open(src) as im:
+                transposed = ImageOps.exif_transpose(im)
+                rgb_im = transposed.convert("RGB")
+                w, h = rgb_im.size
+                if max(w, h) > 3840:
+                    scale = 3840.0 / float(max(w, h))
+                    rgb_im = rgb_im.resize(
+                        (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        Image.Resampling.LANCZOS,
+                    )
+                index = len(final_frames) + 1
+                filename = f"img-{index:04d}.jpg"
+                dest = frames_dir / filename
+                rgb_im.save(dest, format="JPEG", quality=92)
+
+                analysis_im = _fit_cell(rgb_im, ANALYSIS_W, ANALYSIS_H)
+                rgb_arr = np.asarray(analysis_im, dtype=np.uint8)
+        except Exception as exc:
+            logger.warning("标准化图集第 %d 张图片失败 (%s): %s", raw_idx, src, exc)
+            continue
+
+        face_boxes = yunet.detect(rgb_arr) if yunet.available else []
+        m = compute_frame_metrics(rgb_arr, face_boxes=face_boxes, cv2_module=cv2_mod)
+        ts_ms = index * 1000
+        cap_hint = (
+            str(captions[raw_idx - 1]).strip()
+            if captions and (raw_idx - 1) < len(captions) and str(captions[raw_idx - 1] or "").strip()
+            else f"图{index:02d}"
+        )
+        badge_label = f"图{index:02d}"
+        # 文字边缘密集的知识卡/导图/表格自动标记 dense_text，触发单张原图高清复核
+        detail_reason = "dense_text" if m["non_face_edge_density"] >= 0.075 else ""
+        final_frames.append(
+            {
+                "id": f"img-{index:04d}",
+                "index": index,
+                "timestamp_ms": ts_ms,
+                "timestamp_seconds": float(index),
+                "timestamp_label": badge_label,
+                "caption": cap_hint,
+                "path": str(dest),
+                "rel_path": dest.resolve().relative_to(output_dir.resolve()).as_posix(),
+                "sharpness": m["sharpness"],
+                "face_area_ratio": m["face_area_ratio"],
+                "non_face_edge_density": m["non_face_edge_density"],
+                "is_talking_head": m["is_talking_head"],
+                "priority_score": 100.0,
+                "detail_reason": detail_reason,
+            }
+        )
+
+    if not final_frames:
+        raise RuntimeError("未能从图文素材中加载任何有效图片。")
+
+    sheets = build_contact_sheets(final_frames, sheets_dir, output_dir, course_detail=True)
+    stats = {
+        "blank_dropped": 0,
+        "blur_dropped": 0,
+        "static_dropped": 0,
+        "talking_head_downweighted": sum(1 for f in final_frames if f["is_talking_head"]),
+        "gallery_mode": 1,
+    }
+    return {
+        "duration_seconds": 0.0,
+        "candidate_count": len(image_paths),
+        "selected_count": len(final_frames),
+        "sheet_count": len(sheets),
+        "max_frames": len(final_frames),
         "yunet_used": yunet.available,
         "cv2_used": cv2_mod is not None,
         "stats": stats,

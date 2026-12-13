@@ -40,6 +40,9 @@ from app.services.note import (
     _extract_existing_source_url,
     _slice_transcript_by_section,
     _strip_markdown_fence,
+    build_post_transcript,
+    infer_initial_content_kind,
+    is_known_gallery_or_article_url,
     rewrite_note_with_style,
 )
 from app.services.note_style_manager import NoteStyleConfigManager
@@ -66,6 +69,7 @@ _PLATFORM_LABELS = {
     "bilibili": "B 站",
     "douyin": "抖音",
     "xiaohongshu": "小红书",
+    "wechat": "微信公众号",
     "youtube": "YouTube",
     "kuaishou": "快手",
     "x": "X",
@@ -327,7 +331,18 @@ def _build_illustration_guide(
     illustrated: bool,
     sheet_count: int,
     frame_count: int,
+    *,
+    is_image_post: bool = False,
 ) -> str:
+    if is_image_post and sheet_count > 0:
+        return (
+            f"图文帖子/长文素材已就绪（task_id={task_id}，目标风格：{style}，"
+            f"共 {frame_count} 张高清原图 / {sheet_count} 张 2×2 拼图）：\n"
+            "1. 使用 `read_file` 阅读 `transcript_file` 中的原文标题、正文文案或长文 Markdown。\n"
+            "2. 使用 `read_file` 逐张审看 `contact_sheets`（每格标有 `#序号 图XX`）以及文字密集的 `frames[].path` 高清原图，提取所有印在图片里的干货清单、思维导图、表格、公式与代码。\n"
+            "3. 按 `style_prompt` 融合原文与图中信息撰写深度图文笔记，并在对应章节用 `![图XX：内容说明](frames[].url)` 嵌入真实原图。\n"
+            f"4. 调用 `shizhi commit {task_id} --file <note.md>`（或宿主提交工具）写入笔记库，回读确认 SUCCESS 后返回链接。"
+        )
     if illustrated and sheet_count > 0:
         return (
             f"图文笔记素材已就绪（task_id={task_id}，目标风格：{style}，"
@@ -413,11 +428,11 @@ def prepare_note_materials(
 
     was_already_success = bool(existing_note and existing_note.get("status") == TaskStatus.SUCCESS.value)
 
-    def _set_status(status: TaskStatus, message: Optional[str] = None) -> None:
+    def _set_status(status: TaskStatus, message: Optional[str] = None, content_kind: Optional[str] = None) -> None:
         if was_already_success:
             return
         try:
-            update_status(resolved_task_id, status, message=message, output_dir=note_dir)
+            update_status(resolved_task_id, status, message=message, output_dir=note_dir, content_kind=content_kind)
         except Exception as exc:
             logger.warning(f"更新备料状态文件失败 (task_id={resolved_task_id}): {exc}")
         try:
@@ -480,6 +495,9 @@ def prepare_note_materials(
     transcript_cache_file = note_dir / f"{resolved_task_id}_transcript.json"
     transcript_txt_file = note_dir / f"{resolved_task_id}_transcript.txt"
 
+    initial_kind = infer_initial_content_kind(video_url, resolved_platform) if video_url else None
+    placeholder_noun = "图文" if initial_kind in ("article", "gallery") else ("内容" if initial_kind is None else "视频")
+
     # 若是新任务且库里尚无记录，提前占位以便首页实时展示进度
     if not existing_note:
         inferred_vid = extract_video_id(video_url, resolved_platform) if video_url else resolved_task_id
@@ -489,7 +507,7 @@ def prepare_note_materials(
                 {
                     "video_id": inferred_vid or resolved_task_id,
                     "platform": resolved_platform,
-                    "title": f"正在解析 {_platform_label(resolved_platform)} 视频…",
+                    "title": f"正在解析 {_platform_label(resolved_platform)} {placeholder_noun}…",
                     "status": TaskStatus.PARSING.value,
                     **({"group_id": effective_group_id} if effective_group_id is not None else {}),
                 },
@@ -498,7 +516,11 @@ def prepare_note_materials(
             logger.warning(f"备料占位入库失败 (task_id={resolved_task_id}): {exc}")
 
     try:
-        _set_status(TaskStatus.PARSING, message="正在解析链接与检测已有缓存…")
+        _set_status(
+            TaskStatus.PARSING,
+            message="正在解析图文链接与已有缓存…" if initial_kind in ("article", "gallery") else "正在解析链接与检测已有缓存…",
+            content_kind=initial_kind,
+        )
 
         # 1. 优先复用已有转写缓存（_transcript.json 或已有 {task_id}.json）
         transcript: Optional[TranscriptResult] = None
@@ -519,13 +541,15 @@ def prepare_note_materials(
             audio_meta = _audio_meta_from_dict(existing_note_json["audio_meta"], resolved_platform, resolved_task_id)
             _atomic_write_json(audio_cache_file, asdict(audio_meta))
 
-        # 2. 按需初始化下载器与转写器（若转写与音频缓存均命中，免加载 FunASR！）
-        need_transcriber = transcript is None
-        generator = _create_note_generator(need_transcriber=need_transcriber, suppress_status=was_already_success)
+        # 2. 按需初始化下载器：先延迟加载 FunASR，待下载探测确认为音视频且无字幕后再初始化转写引擎（X/小红书/抖音短链图文帖零显存零等待！）
+        known_gallery = is_known_gallery_or_article_url(video_url, resolved_platform) if video_url else False
+        cached_is_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
+        need_transcriber = False
+        generator = _create_note_generator(need_transcriber=False, suppress_status=was_already_success)
         downloader = generator._get_downloader(resolved_platform) if video_url else None
 
-        # 2a. 若尚未拿到转写，先尝试平台原生字幕
-        if transcript is None and downloader is not None and video_url:
+        # 2a. 若尚未拿到转写，先尝试平台原生字幕（图文帖除外）
+        if transcript is None and not known_gallery and not cached_is_gallery and downloader is not None and video_url:
             try:
                 sub = downloader.download_subtitles(video_url)
                 if sub and sub.segments:
@@ -537,8 +561,9 @@ def prepare_note_materials(
             except Exception as exc:
                 logger.warning(f"备料获取平台字幕失败，回退本地音频转写: {exc}")
 
-        # 2b. 下载音视频（illustrated=True 时设 video_understanding=True，确保下载视频 mp4 供抽帧）
-        if audio_meta and transcript is None and not Path(audio_meta.file_path or "").is_file():
+        # 2b. 下载音视频或图文图集
+        is_cached_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
+        if audio_meta and transcript is None and not is_cached_gallery and not Path(audio_meta.file_path or "").is_file():
             audio_meta = None
         if audio_meta is None:
             if downloader is None or not video_url:
@@ -552,7 +577,7 @@ def prepare_note_materials(
                 platform=resolved_platform,
                 output_path=None,
                 screenshot=False,
-                video_understanding=bool(illustrated),
+                video_understanding=bool(illustrated) and not known_gallery,
                 video_interval=0,
                 grid_size=[],
                 skip_download=transcript is not None,
@@ -565,28 +590,118 @@ def prepare_note_materials(
                 audio_meta.video_path = str(generator.video_path)
                 _atomic_write_json(audio_cache_file, asdict(audio_meta))
 
-        # 2c. 若仍无转写，调用 NoteGenerator._get_transcript (本地 RTX 4060 FunASR)
+        is_image_post = bool((audio_meta.raw_info or {}).get("is_image_post"))
+        detected_kind = (
+            str((audio_meta.raw_info or {}).get("media_kind") or "gallery")
+            if is_image_post
+            else ("audio" if audio_only or (audio_meta.raw_info or {}).get("is_audio_only") else "video")
+        )
+        _set_status(
+            TaskStatus.DOWNLOADING,
+            message=None,
+            content_kind=detected_kind,
+        )
+        if is_image_post:
+            illustrated = True
+
+        # 2c. 若仍无转写：图文帖直接提取正文段落，视频走本地 FunASR 转写
         if transcript is None:
-            transcript = generator._get_transcript(
-                audio_meta=audio_meta,
-                transcript_cache_file=transcript_cache_file,
-                allow_visual_only=illustrated,
-            )
+            if is_image_post:
+                transcript = build_post_transcript(audio_meta)
+                _atomic_write_json(transcript_cache_file, asdict(transcript))
+            else:
+                if not need_transcriber and getattr(generator, "transcriber", None) is None:
+                    generator = _create_note_generator(need_transcriber=True, suppress_status=was_already_success)
+                transcript = generator._get_transcript(
+                    audio_meta=audio_meta,
+                    transcript_cache_file=transcript_cache_file,
+                    allow_visual_only=illustrated,
+                )
             if transcript is None:
                 raise RuntimeError("语音转写未返回有效内容。")
 
         visual_only = not transcript.segments and not transcript.full_text.strip()
-        # 3. 输出带时间戳的完整转写
-        _atomic_write_text(transcript_txt_file, _render_transcript_txt(transcript))
+        # 3. 输出带时间戳的完整转写（或图文原文）
+        if is_image_post:
+            raw_post_txt = str((audio_meta.raw_info or {}).get("post_text") or transcript.full_text or "").strip()
+            _atomic_write_text(transcript_txt_file, (raw_post_txt + "\n") if raw_post_txt else "")
+        else:
+            _atomic_write_text(transcript_txt_file, _render_transcript_txt(transcript))
 
-        # 4. 图文备料：本地零 LLM 智能抽帧 + 去糊/去静帧/YuNet 人脸降权 + 2×2 高清时间戳拼图
+        # 4. 图文备料：图文帖直接将原图打包为 2×2 高清拼图；视频执行智能抽帧
         vision_dir: Optional[Path] = None
         frames_out: List[Dict[str, Any]] = []
         sheets_out: List[Dict[str, Any]] = []
         visual_warning = "当前素材为纯音频，已跳过关键帧与拼图抽取。" if audio_only else None
         scout_summary: Optional[Dict[str, Any]] = None
 
-        if illustrated:
+        if is_image_post:
+            vision_dir = visual_analysis._directory(resolved_task_id, "keyframes")
+            gallery_imgs = visual_analysis.find_gallery_images(asdict(audio_meta))
+            if gallery_imgs:
+                _set_status(TaskStatus.VISUAL_ANALYZING, message=f"正在整理 {len(gallery_imgs)} 张图文原图与 2×2 拼图…")
+                raw_caps = (audio_meta.raw_info or {}).get("gallery_captions")
+                scout = visual_scout.scout_gallery_images(
+                    gallery_imgs,
+                    vision_dir,
+                    captions=raw_caps if isinstance(raw_caps, list) else None,
+                )
+                data_root = Path(get_data_dir()).resolve()
+                for f in scout.get("frames") or []:
+                    fpath = Path(f["path"]).resolve()
+                    frames_out.append(
+                        {
+                            "id": f["id"],
+                            "index": int(f["index"]),
+                            "timestamp_ms": int(f["timestamp_ms"]),
+                            "timestamp_label": str(f["timestamp_label"]),
+                            "caption": str(f.get("caption") or f["timestamp_label"]),
+                            "path": str(fpath),
+                            "url": _media_url_for_path(fpath, data_root),
+                            "rel_path": str(f.get("rel_path") or ""),
+                            "is_talking_head": bool(f.get("is_talking_head", False)),
+                            "detail_reason": f.get("detail_reason") or "",
+                            "sharpness": f.get("sharpness"),
+                            "priority_score": f.get("priority_score"),
+                        }
+                    )
+                for s in scout.get("sheets") or []:
+                    spath = Path(s["path"]).resolve()
+                    sheet_frames = s.get("frames") or []
+                    sheets_out.append(
+                        {
+                            "index": int(s["index"]),
+                            "path": str(spath),
+                            "url": _media_url_for_path(spath, data_root),
+                            "frame_indices": [int(sf["index"]) for sf in sheet_frames],
+                            "frames": [str(sf["id"]) for sf in sheet_frames],
+                            "timestamps": [str(sf["timestamp_label"]) for sf in sheet_frames],
+                        }
+                    )
+                scout_summary = {
+                    "duration_seconds": 0.0,
+                    "candidate_count": scout.get("candidate_count"),
+                    "selected_count": scout.get("selected_count"),
+                    "sheet_count": scout.get("sheet_count"),
+                    "yunet_used": bool(scout.get("yunet_used", False)),
+                    "cv2_used": bool(scout.get("cv2_used", False)),
+                    "stats": scout.get("stats") or {},
+                }
+                _atomic_write_json(
+                    vision_dir / "scout_manifest.json",
+                    {
+                        "task_id": resolved_task_id,
+                        "is_image_post": True,
+                        **scout_summary,
+                        "frames": frames_out,
+                        "contact_sheets": sheets_out,
+                        "updated_at": _utc_now_iso(),
+                    },
+                )
+            else:
+                visual_warning = "当前图文长文不含可下载配图，仅基于原文正文整理。"
+
+        elif illustrated:
             vision_dir = visual_analysis._directory(resolved_task_id, "keyframes")
             video_path = _resolve_existing_video_path(audio_meta, generator=generator)
 
@@ -710,6 +825,7 @@ def prepare_note_materials(
             bool(illustrated),
             len(sheets_out),
             len(frames_out),
+            is_image_post=is_image_post,
         )
 
         manifest: Dict[str, Any] = {
@@ -719,6 +835,8 @@ def prepare_note_materials(
             "source_url": video_url,
             "platform": resolved_platform,
             "duration": int(round(audio_meta.duration or 0)),
+            "is_image_post": is_image_post,
+            "media_kind": (audio_meta.raw_info or {}).get("media_kind") or ("gallery" if is_image_post else "video"),
             "style": resolved_style,
             "style_prompt": style_prompt,
             "group_id": effective_group_id,
@@ -756,10 +874,23 @@ def prepare_note_materials(
             if group_id is not None or not existing_note:
                 upsert_payload["group_id"] = effective_group_id
             library_dao.upsert_note(resolved_task_id, upsert_payload)
-            ready_msg = "转写与关键画面已就绪，等待写入正文" if sheets_out else "转写已就绪，等待写入正文"
-            if visual_only:
-                ready_msg = "本段没有语音，已提取关键画面，等待写入正文"
-            update_status(resolved_task_id, TaskStatus.PREPARED, message=ready_msg, output_dir=note_dir)
+            if is_image_post:
+                ready_msg = (
+                    f"图文正文与 {len(frames_out)} 张高清原图已就绪，等待写入笔记正文"
+                    if frames_out
+                    else "长文正文已提取就绪，等待写入笔记正文"
+                )
+            else:
+                ready_msg = "转写与关键画面已就绪，等待写入正文" if sheets_out else "转写已就绪，等待写入正文"
+                if visual_only:
+                    ready_msg = "本段没有语音，已提取关键画面，等待写入正文"
+            update_status(
+                resolved_task_id,
+                TaskStatus.PREPARED,
+                message=ready_msg,
+                output_dir=note_dir,
+                content_kind=detected_kind,
+            )
         return manifest
 
     except Exception as exc:
@@ -1095,11 +1226,32 @@ def commit_note_content(
         existing_prepared["author_agent"] = agent_label
         _atomic_write_json(prepared_path, existing_prepared)
 
+    raw_meta_info = audio_meta.get("raw_info") if isinstance(audio_meta.get("raw_info"), dict) else {}
+    committed_kind = (
+        str(raw_meta_info.get("media_kind") or "gallery")
+        if raw_meta_info.get("is_image_post") or existing_prepared.get("is_image_post")
+        else ("audio" if raw_meta_info.get("is_audio_only") else "video")
+    )
+    update_status(
+        valid_id,
+        TaskStatus.SUMMARIZING,
+        message="已结合正文与原图素材完成结构化图文笔记撰写" if embedded_images else "已完成结构化知识笔记撰写",
+        output_dir=note_dir,
+        content_kind=committed_kind,
+    )
+    update_status(
+        valid_id,
+        TaskStatus.SAVING,
+        message="正在写入本地笔记库与检索索引…",
+        output_dir=note_dir,
+        content_kind=committed_kind,
+    )
     update_status(
         valid_id,
         TaskStatus.SUCCESS,
         message="图文笔记已保存到笔记库" if embedded_images else "笔记已保存到笔记库",
         output_dir=note_dir,
+        content_kind=committed_kind,
     )
 
     # 6. 刷新 ChromaDB 向量索引（失败不阻断写入）
@@ -1161,53 +1313,64 @@ def illustrate_existing_note(
         existing_visual = visual_analysis.status(valid_id, mode)
 
     if not existing_visual or existing_visual.get("status") != "done" or not str(existing_visual.get("markdown") or "").strip():
-        if mode == "agent-clips" and not public_upload_consent:
-            raise ValueError("请先同意将转写发送至 LongCat 并将自动选出的片段上传至 Uguu 公网临时空间。")
-        video_path = visual_analysis.find_video(audio_meta)
-        if video_path is None:
-            raw_vpath = audio_meta.get("video_path")
-            if raw_vpath and Path(raw_vpath).is_file() and Path(raw_vpath).suffix.lower() in _VIDEO_SUFFIXES:
-                video_path = Path(raw_vpath).resolve()
-
-        if video_path is None:
-            source_url = (
-                str(existing_req.get("video_url") or "").strip()
-                or _extract_existing_source_url(valid_id, note_data)
+        gallery_imgs = visual_analysis.find_gallery_images(audio_meta)
+        if gallery_imgs:
+            raw_caps = (audio_meta.get("raw_info") or {}).get("gallery_captions") if isinstance(audio_meta.get("raw_info"), dict) else None
+            visual_analysis.analyze_gallery(
+                gallery_imgs,
+                valid_id,
+                transcript=transcript,
+                caption=str(audio_meta.get("title") or "图文笔记"),
+                captions=raw_caps if isinstance(raw_caps, list) else None,
             )
-            platform = (
-                str(existing_req.get("platform") or "").strip()
-                or str(audio_meta.get("platform") or "").strip()
+        else:
+            if mode == "agent-clips" and not public_upload_consent:
+                raise ValueError("请先同意将转写发送至 LongCat 并将自动选出的片段上传至 Uguu 公网临时空间。")
+            video_path = visual_analysis.find_video(audio_meta)
+            if video_path is None:
+                raw_vpath = audio_meta.get("video_path")
+                if raw_vpath and Path(raw_vpath).is_file() and Path(raw_vpath).suffix.lower() in _VIDEO_SUFFIXES:
+                    video_path = Path(raw_vpath).resolve()
+
+            if video_path is None:
+                source_url = (
+                    str(existing_req.get("video_url") or "").strip()
+                    or _extract_existing_source_url(valid_id, note_data)
+                )
+                platform = (
+                    str(existing_req.get("platform") or "").strip()
+                    or str(audio_meta.get("platform") or "").strip()
+                )
+                section = str(existing_req.get("section") or "").strip() or None
+                if source_url:
+                    resolved_url, resolved_platform = resolve_prepare_source(source_url, platform=platform or "auto")
+                    helper = _create_note_generator(need_transcriber=False, suppress_status=True)
+                    downloader = helper._get_downloader(resolved_platform)
+                    dl_video = _call_with_section(downloader.download_video, resolved_url, section=section, high_detail=True)
+                    if dl_video and Path(dl_video).is_file() and Path(dl_video).suffix.lower() in _VIDEO_SUFFIXES:
+                        video_path = Path(dl_video).resolve()
+                        audio_meta["video_path"] = str(video_path)
+                        note_data["audio_meta"] = audio_meta
+                        _atomic_write_json(note_json_path, note_data)
+                        audio_cache_path = note_dir / f"{valid_id}_audio.json"
+                        if audio_cache_path.is_file():
+                            cached_a = _read_json_if_exists(audio_cache_path) or {}
+                            cached_a["video_path"] = str(video_path)
+                            _atomic_write_json(audio_cache_path, cached_a)
+
+            if video_path is None:
+                raise ValueError("本地没有这篇笔记的视频或图文缓存，且无法自动重新下载媒体以提取关键画面。")
+
+            title = str(audio_meta.get("title") or "视频笔记")
+            visual_analysis.analyze(
+                video_path,
+                valid_id,
+                mode=mode,
+                transcript=transcript,
+                caption=title,
+                public_upload_consent=mode == "agent-clips" and public_upload_consent,
+                course_detail=resolved_style == "skill",
             )
-            section = str(existing_req.get("section") or "").strip() or None
-            if source_url:
-                resolved_url, resolved_platform = resolve_prepare_source(source_url, platform=platform or "auto")
-                helper = _create_note_generator(need_transcriber=False, suppress_status=True)
-                downloader = helper._get_downloader(resolved_platform)
-                dl_video = _call_with_section(downloader.download_video, resolved_url, section=section, high_detail=True)
-                if dl_video and Path(dl_video).is_file():
-                    video_path = Path(dl_video).resolve()
-                    audio_meta["video_path"] = str(video_path)
-                    note_data["audio_meta"] = audio_meta
-                    _atomic_write_json(note_json_path, note_data)
-                    audio_cache_path = note_dir / f"{valid_id}_audio.json"
-                    if audio_cache_path.is_file():
-                        cached_a = _read_json_if_exists(audio_cache_path) or {}
-                        cached_a["video_path"] = str(video_path)
-                        _atomic_write_json(audio_cache_path, cached_a)
-
-        if video_path is None:
-            raise ValueError("本地没有这篇笔记的视频缓存，且无法自动重新下载视频以提取关键画面。")
-
-        title = str(audio_meta.get("title") or "视频笔记")
-        visual_analysis.analyze(
-            video_path,
-            valid_id,
-            mode=mode,
-            transcript=transcript,
-            caption=title,
-            public_upload_consent=mode == "agent-clips" and public_upload_consent,
-            course_detail=resolved_style == "skill",
-        )
 
     # 2. 按目标风格结合画面证据重写
     rewritten = rewrite_note_with_style(

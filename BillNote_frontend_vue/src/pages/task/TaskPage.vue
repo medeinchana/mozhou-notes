@@ -22,14 +22,97 @@ const rawLogs = ref(false)
 const retryOpen = ref(false)
 const logPanel = ref<HTMLElement>()
 const logs = computed(() => task.value?.logs || [])
-const title = computed(() => note.value?.title || (task.value?.result?.audio_meta?.title ? cleanNoteTitle(task.value.result.audio_meta.title) : '视频笔记'))
+const contentKind = computed<'article' | 'gallery' | 'audio' | 'video' | 'unknown'>(() => {
+  const explicit = task.value?.content_kind
+  if (explicit === 'article' || explicit === 'gallery' || explicit === 'audio' || explicit === 'video') {
+    return explicit
+  }
+  if (task.value?.is_image_post) return 'gallery'
+  const rawInfo = task.value?.result?.audio_meta?.raw_info
+  if (rawInfo?.is_image_post) {
+    return rawInfo.media_kind === 'article' ? 'article' : 'gallery'
+  }
+  if (rawInfo?.is_audio_only) return 'audio'
 
-const labels: Record<string, string> = {
-  PENDING: '排队中', PARSING: '解析视频', DOWNLOADING: '下载音频',
-  TRANSCRIBING: '语音转写', VISUAL_ANALYZING: '画面识别', SUMMARIZING: '生成笔记',
-  FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
-  SUCCESS: '已完成', FAILED: '任务失败',
-}
+  const src = (task.value?.source_url || '').toLowerCase()
+  const plat = (task.value?.platform || note.value?.platform || '').toLowerCase()
+  if (plat === 'wechat' || src.includes('mp.weixin.qq.com') || (plat === 'x' && src.includes('/article/'))) {
+    return 'article'
+  }
+  if (
+    (plat === 'douyin' && (src.includes('/note/') || src.includes('/slides/'))) ||
+    /\.(?:jpe?g|png|webp|avif|heic|gif|gallery\.json)(?:[?#]|$)/.test(src)
+  ) {
+    return 'gallery'
+  }
+  if (/\.(?:mp3|m4a|wav|flac|aac|ogg)(?:[?#]|$)/.test(src)) return 'audio'
+  if (
+    ['bilibili', 'youtube', 'kuaishou', 'tiktok', 'hls'].includes(plat) ||
+    (plat === 'douyin' && src.includes('/video/')) ||
+    /\.(?:mp4|mkv|webm|mov|flv|m3u8)(?:[?#]|$)/.test(src)
+  ) {
+    return 'video'
+  }
+  return 'unknown'
+})
+
+const fallbackTitle = computed(() => {
+  if (contentKind.value === 'article') return '图文长文笔记'
+  if (contentKind.value === 'gallery') return '图文笔记'
+  if (contentKind.value === 'audio') return '音频笔记'
+  if (contentKind.value === 'unknown') return '内容笔记'
+  return '视频笔记'
+})
+
+const sourceKindIcon = computed(() => {
+  if (contentKind.value === 'article') return FileText
+  if (contentKind.value === 'gallery') return Image
+  if (contentKind.value === 'audio') return AudioLines
+  return Video
+})
+
+const title = computed(() => note.value?.title || (task.value?.result?.audio_meta?.title ? cleanNoteTitle(task.value.result.audio_meta.title) : fallbackTitle.value))
+
+const labels = computed<Record<string, string>>(() => {
+  if (contentKind.value === 'article') {
+    return {
+      PENDING: '排队中', PARSING: '解析长文', DOWNLOADING: '提取正文与配图',
+      TRANSCRIBING: '解析段落结构', VISUAL_ANALYZING: '多模态读图', SUMMARIZING: '生成图文笔记',
+      FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
+      SUCCESS: '已完成', FAILED: '任务失败',
+    }
+  }
+  if (contentKind.value === 'gallery') {
+    return {
+      PENDING: '排队中', PARSING: '解析图文', DOWNLOADING: '下载无损原图',
+      TRANSCRIBING: '提取配文段落', VISUAL_ANALYZING: '多模态读图', SUMMARIZING: '生成图文笔记',
+      FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
+      SUCCESS: '已完成', FAILED: '任务失败',
+    }
+  }
+  if (contentKind.value === 'audio') {
+    return {
+      PENDING: '排队中', PARSING: '解析音频', DOWNLOADING: '准备音轨',
+      TRANSCRIBING: '语音转写', VISUAL_ANALYZING: '画面识别', SUMMARIZING: '生成笔记',
+      FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
+      SUCCESS: '已完成', FAILED: '任务失败',
+    }
+  }
+  if (contentKind.value === 'unknown') {
+    return {
+      PENDING: '排队中', PARSING: '解析链接', DOWNLOADING: '获取内容资源',
+      TRANSCRIBING: '语音转写', VISUAL_ANALYZING: '配图与画面识别', SUMMARIZING: '生成笔记',
+      FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
+      SUCCESS: '已完成', FAILED: '任务失败',
+    }
+  }
+  return {
+    PENDING: '排队中', PARSING: '解析视频', DOWNLOADING: '下载音频',
+    TRANSCRIBING: '语音转写', VISUAL_ANALYZING: '画面识别', SUMMARIZING: '生成笔记',
+    FORMATTING: '整理排版', SAVING: '保存笔记', PREPARED: '素材已就绪',
+    SUCCESS: '已完成', FAILED: '任务失败',
+  }
+})
 const status = computed(() => {
   if (task.value?.status) return task.value.status
   const fallback = { done: 'SUCCESS', prepared: 'PREPARED', failed: 'FAILED', pending: 'PENDING', running: '' }
@@ -47,15 +130,53 @@ const attempt = computed(() => {
 })
 const latest = computed(() => attempt.value.at(-1))
 const stages = computed(() => {
-  const steps = [
-    { key: 'PARSING', icon: ScanLine, detail: '读取视频信息与字幕' },
-    { key: 'DOWNLOADING', icon: AudioLines, detail: '获取视频音轨' },
-    { key: 'TRANSCRIBING', icon: FileText, detail: '将语音转为带时间戳的文字' },
-    { key: 'VISUAL_ANALYZING', icon: Image, detail: '提取并识别关键画面', optional: true },
-    { key: 'SUMMARIZING', icon: Feather, detail: '梳理内容，提炼知识要点' },
-    { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
-    { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
-  ]
+  const steps =
+    contentKind.value === 'article'
+      ? [
+          { key: 'PARSING', icon: ScanLine, detail: '识别长文页面、标题与作者信息' },
+          { key: 'DOWNLOADING', icon: FileText, detail: '提取完整正文排版、代码块与高清配图' },
+          { key: 'VISUAL_ANALYZING', icon: Image, detail: '拼接 2×2 接触表并识别图表与截图细节', optional: true },
+          { key: 'SUMMARIZING', icon: Feather, detail: '融合正文与配图信息，提炼结构化知识' },
+          { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
+          { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
+        ]
+      : contentKind.value === 'gallery'
+        ? [
+            { key: 'PARSING', icon: ScanLine, detail: '识别图文帖信息、配文与图集列表' },
+            { key: 'DOWNLOADING', icon: Image, detail: '并发抓取无损高清原图与实况素材' },
+            { key: 'VISUAL_ANALYZING', icon: Sparkles, detail: '合成 2×2 原图接触表，深度识别图中文字与结构', optional: true },
+            { key: 'SUMMARIZING', icon: Feather, detail: '结合配图干货与原文，生成结构化图文笔记' },
+            { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
+            { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
+          ]
+        : contentKind.value === 'audio'
+          ? [
+              { key: 'PARSING', icon: ScanLine, detail: '读取音频文件元信息' },
+              { key: 'DOWNLOADING', icon: AudioLines, detail: '准备待转写音频流' },
+              { key: 'TRANSCRIBING', icon: FileText, detail: '将语音转为带时间戳的文字' },
+              { key: 'SUMMARIZING', icon: Feather, detail: '梳理内容，提炼知识要点' },
+              { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
+              { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
+            ]
+          : contentKind.value === 'unknown'
+            ? [
+                { key: 'PARSING', icon: ScanLine, detail: '识别内容类型（图文 / 长文 / 视频）与页面信息' },
+                { key: 'DOWNLOADING', icon: FileText, detail: '抓取页面正文、配图或音视频资源' },
+                { key: 'TRANSCRIBING', icon: AudioLines, detail: '将语音转为带时间戳的文字', optional: true },
+                { key: 'VISUAL_ANALYZING', icon: Image, detail: '提取并识别关键画面或图文原图', optional: true },
+                { key: 'SUMMARIZING', icon: Feather, detail: '梳理内容，提炼知识要点' },
+                { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
+                { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
+              ]
+            : [
+                { key: 'PARSING', icon: ScanLine, detail: '读取视频信息与字幕' },
+                { key: 'DOWNLOADING', icon: AudioLines, detail: '获取视频音轨' },
+                { key: 'TRANSCRIBING', icon: FileText, detail: '将语音转为带时间戳的文字' },
+                { key: 'VISUAL_ANALYZING', icon: Image, detail: '提取并识别关键画面', optional: true },
+                { key: 'SUMMARIZING', icon: Feather, detail: '梳理内容，提炼知识要点' },
+                { key: 'FORMATTING', icon: Type, detail: '整理笔记结构与格式', optional: true },
+                { key: 'SAVING', icon: NotebookPen, detail: '写入笔记库与检索索引' },
+              ]
   const lastStage = attempt.value.filter(entry => steps.some(step => entry.status === step.key)).at(-1)
   const activeKey = isFailed.value ? lastStage?.status : status.value
   const index = steps.findIndex(step => step.key === activeKey)
@@ -78,10 +199,10 @@ async function refresh() {
     const data = await api.taskStatus(id)
     if (taskId.value !== id || request < applied) return
     applied = request
-    const changed = data.status !== task.value?.status
+    const changed = data.status !== task.value?.status || data.content_kind !== task.value?.content_kind
     task.value = data
     loadError.value = ''
-    if (changed && !running.value) await library.load()
+    if (changed) await library.load()
   } catch (error) {
     if (taskId.value !== id || request < applied) return
     applied = request
@@ -130,7 +251,7 @@ watch(() => logs.value.length, () => {
           </p>
           <h1 :title="note?.sourceTitle || title">{{ title }}</h1>
           <div class="task-meta">
-            <span v-if="note?.author"><Video :size="15" /> {{ note.author }}</span>
+            <span v-if="note?.author"><component :is="sourceKindIcon" :size="15" /> {{ note.author }}</span>
             <span v-if="note?.duration && note.duration !== '--:--'"><Clock3 :size="14" /> {{ note.duration }}</span>
             <span v-if="latest?.time && latest.status === status && !running">{{ isFailed ? '中断' : '完成' }}于 {{ latest.time }}</span>
           </div>

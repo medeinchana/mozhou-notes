@@ -13,6 +13,7 @@ SUPPORT_PLATFORM_MAP = {
     'youtube': YoutubeDownloader(),
     'kuaishou': KuaiShouDownloader(),
     'xiaohongshu': _universal_downloader,
+    'wechat': _universal_downloader,
     'x': _universal_downloader,
     'tiktok': _universal_downloader,
     'hls': _universal_downloader,

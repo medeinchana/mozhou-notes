@@ -137,21 +137,18 @@ def companion_ping():
 def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks):
     """供已配对的手机端直接投递抖音 / B 站 / 小红书 / YouTube 分享文案或链接到电脑后台生成图文笔记。"""
     from app.routers.note import VideoRequest, run_note_task
+    from app.services.note import is_known_gallery_or_article_url
     from app.services.transcriber_config_manager import TranscriberConfigManager
     from app.services.visual_analysis import configuration as visual_configuration
 
     raw_url = str(data.video_url or "").strip()
     if not raw_url:
-        return R.error(msg="请粘贴视频链接或分享文案", code=400)
+        return R.error(msg="请粘贴视频/图文链接或分享文案", code=400)
 
     try:
         pid, model_name = _resolve_default_pc_llm(data.provider_id, data.model_name)
     except ValueError as exc:
         return R.error(msg=str(exc), code=400)
-
-    readiness = TranscriberConfigManager().is_model_ready()
-    if not readiness["ready"]:
-        return R.error(msg=f"电脑端转写模型未就绪：{readiness['reason']}", code=300102)
 
     want_illustrated = bool(data.illustrated)
     if want_illustrated:
@@ -177,6 +174,11 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
         detail = getattr(exc, "message", None) or str(exc)
         return R.error(msg=f"链接校验未通过：{detail}", code=400)
 
+    if not is_known_gallery_or_article_url(validated.video_url, validated.platform):
+        readiness = TranscriberConfigManager().is_model_ready()
+        if not readiness["ready"]:
+            return R.error(msg=f"电脑端转写模型未就绪：{readiness['reason']}", code=300102)
+
     task_id = str(uuid.uuid4())
     video_id = extract_video_id(validated.video_url, validated.platform) or task_id
     update_status(task_id, TaskStatus.PENDING, message="已从手机端投递，进入电脑生成队列…")
@@ -185,8 +187,10 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
         "bilibili": "B 站",
         "douyin": "抖音",
         "xiaohongshu": "小红书",
+        "wechat": "微信公众号",
         "youtube": "YouTube",
         "kuaishou": "快手",
+        "x": "X",
     }
     plabel = platform_labels.get(validated.platform, validated.platform or "视频")
     try:

@@ -132,7 +132,7 @@ async function load() {
 }
 
 async function generateFromMedia(item: ApiMedia) {
-  if (generatingPath.value || (item.kind !== 'video' && item.kind !== 'audio')) return
+  if (generatingPath.value || (item.kind !== 'video' && item.kind !== 'audio' && item.kind !== 'image')) return
   generatingPath.value = item.path
   errorMessage.value = ''
   message.value = ''
@@ -383,7 +383,7 @@ onUnmounted(() => {
                 <span>{{ kindLabel(item.kind) }} · {{ formatSize(item.size) }}</span>
               </span>
               <button
-                v-if="item.kind === 'video' || item.kind === 'audio'"
+                v-if="item.kind === 'video' || item.kind === 'audio' || item.kind === 'image'"
                 type="button"
                 class="text-[11.5px] font-medium text-accent opacity-0 transition-opacity hover:underline group-hover:opacity-100"
                 :disabled="generatingPath === item.path"
@@ -471,7 +471,7 @@ onUnmounted(() => {
               <h3 class="truncate text-[17px] font-bold text-ink" :title="selected.name">{{ selected.name }}</h3>
               <div class="mt-1.5 flex flex-wrap items-center gap-3 text-[12.5px] text-muted">
                 <span>大小：{{ formatSize(selected.size) }}</span>
-                <template v-if="(selectedKind === 'video' || selectedKind === 'audio') && modelGroups.length">
+                <template v-if="(selectedKind === 'video' || selectedKind === 'audio' || selectedKind === 'image') && modelGroups.length">
                   <span class="text-line">|</span>
                   <label class="inline-flex items-center gap-1.5">
                     <span>生成模型：</span>
@@ -498,7 +498,7 @@ onUnmounted(() => {
                 <Trash2 :size="13.5" /> 删除
               </button>
               <button
-                v-if="selectedKind === 'video' || selectedKind === 'audio'"
+                v-if="selectedKind === 'video' || selectedKind === 'audio' || selectedKind === 'image'"
                 type="button"
                 class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white disabled:opacity-55"
                 :disabled="generatingPath === selected.path"

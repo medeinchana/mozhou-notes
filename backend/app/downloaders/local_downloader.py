@@ -24,7 +24,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 VIDEO_SUFFIXES = frozenset({".mp4", ".mkv", ".webm", ".mov", ".flv"})
 AUDIO_SUFFIXES = frozenset({".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg"})
-ALLOWED_LOCAL_SUFFIXES = VIDEO_SUFFIXES | AUDIO_SUFFIXES
+IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
+GALLERY_MANIFEST_SUFFIXES = frozenset({".json"})
+ALLOWED_LOCAL_SUFFIXES = VIDEO_SUFFIXES | AUDIO_SUFFIXES | IMAGE_SUFFIXES | GALLERY_MANIFEST_SUFFIXES
 
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-fA-F]{8}_(.+)$")
 
@@ -154,6 +156,8 @@ class LocalDownloader(Downloader, ABC):
 
         if candidate.suffix.lower() not in ALLOWED_LOCAL_SUFFIXES:
             raise ValueError(f"不支持的本地媒体格式: {candidate.suffix or '无后缀'}")
+        if candidate.suffix.lower() == ".json" and not candidate.name.endswith(".gallery.json"):
+            raise ValueError(f"不支持的本地媒体格式: {candidate.suffix}")
 
         return candidate
 
@@ -392,9 +396,67 @@ class LocalDownloader(Downloader, ABC):
         suffix = source_path.suffix.lower()
         is_audio = suffix in AUDIO_SUFFIXES
         is_video = suffix in VIDEO_SUFFIXES
+        is_image = suffix in IMAGE_SUFFIXES
+        is_gallery_manifest = source_path.name.lower().endswith(".gallery.json")
 
         out_dir = Path(output_dir) if output_dir else Path(get_data_dir())
         out_dir.mkdir(parents=True, exist_ok=True)
+
+        if is_image or is_gallery_manifest:
+            import json as _json
+
+            gallery_images: list[str] = []
+            gallery_captions: list[str] = []
+            title = _clean_title(source_path.stem.removesuffix(".gallery"))
+            post_text = ""
+            if is_gallery_manifest:
+                payload = _json.loads(source_path.read_text(encoding="utf-8"))
+                title = str(payload.get("title") or title).strip() or "本地图文素材"
+                post_text = str(payload.get("post_text") or "").strip()
+                for idx, rel_or_path in enumerate(payload.get("images") or [], start=1):
+                    resolved_img = self.resolve_local_path(str(rel_or_path))
+                    if resolved_img.suffix.lower() in IMAGE_SUFFIXES:
+                        gallery_images.append(str(resolved_img))
+                        gallery_captions.append(f"图{idx:02d}")
+                if not gallery_images:
+                    raise ValueError("本地图集清单中未找到有效的图片文件")
+            else:
+                gallery_images = [str(source_path)]
+                gallery_captions = [title or "图01"]
+
+            first_img = Path(gallery_images[0])
+            cover_url = None
+            try:
+                uploads_root = _uploads_root()
+                media_root = _media_root()
+                if first_img.is_relative_to(uploads_root):
+                    cover_url = "/uploads/" + first_img.relative_to(uploads_root).as_posix()
+                elif first_img.is_relative_to(media_root):
+                    cover_url = "/media/" + first_img.relative_to(media_root).as_posix()
+            except ValueError:
+                cover_url = None
+
+            return AudioDownloadResult(
+                file_path=str(source_path),
+                title=title,
+                duration=0.0,
+                cover_url=cover_url,
+                platform="local",
+                video_id=source_path.stem,
+                raw_info={
+                    "path": str(source_path),
+                    "source_url": video_url,
+                    "is_audio": False,
+                    "is_image_post": True,
+                    "media_kind": "gallery",
+                    "has_audio": False,
+                    "post_text": post_text or f"# {title}",
+                    "gallery_dir": str(first_img.parent),
+                    "gallery_images": gallery_images,
+                    "gallery_captions": gallery_captions,
+                },
+                video_path=None,
+            )
 
         stem = source_path.stem
         title = _clean_title(stem)

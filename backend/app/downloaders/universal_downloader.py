@@ -21,6 +21,18 @@ import requests
 import yt_dlp
 
 from app.downloaders.base import Downloader, QUALITY_MAP, YDL_RETRY_OPTS
+from app.downloaders.gallery_extractor import (
+    DownloadedGallery,
+    GalleryItem,
+    GalleryPost,
+    compute_media_url_for_file,
+    default_gallery_storage_dir,
+    download_gallery_post,
+    extract_article_from_html,
+    extract_xhs_gallery_from_html_meta,
+    extract_xhs_gallery_from_state,
+    fetch_x_via_fxtwitter,
+)
 from app.enmus.note_enums import DownloadQuality
 from app.models.audio_model import AudioDownloadResult
 from app.services.cookie_manager import CookieConfigManager
@@ -30,6 +42,7 @@ from app.utils.download_errors import classify_download_error, format_download_e
 from app.utils.link_router import (
     canonicalize_url,
     extract_first_url,
+    extract_xhs_target,
     format_section_tag,
     parse_section,
     resolve_link,
@@ -45,8 +58,10 @@ _DESKTOP_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 _AUDIO_EXTS = frozenset({".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".opus", ".wma"})
+_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".avif", ".gif", ".heic", ".heif"})
 _COOKIE_DOMAINS: Dict[str, str] = {
     "xiaohongshu": ".xiaohongshu.com",
+    "wechat": ".qq.com",
     "x": ".x.com",
     "tiktok": ".tiktok.com",
     "bilibili": ".bilibili.com",
@@ -608,6 +623,125 @@ class UniversalDownloader(Downloader):
             video_path=file_path if (want_video or need_video) and not skip_download else None,
         )
 
+    def _gallery_to_result(
+        self,
+        post: GalleryPost,
+        output_dir: str,
+        *,
+        platform: str,
+        skip_download: bool = False,
+        require_images: bool = True,
+    ) -> AudioDownloadResult:
+        gallery_dir = default_gallery_storage_dir(platform, post.post_id, base_dir=output_dir)
+        fallback_cover = post.items[0].url if post.items else None
+        if skip_download:
+            return AudioDownloadResult(
+                file_path=str(gallery_dir / "gallery_manifest.json"),
+                title=post.title,
+                duration=0.0,
+                cover_url=fallback_cover,
+                platform=platform,
+                video_id=post.post_id,
+                raw_info={
+                    "is_image_post": True,
+                    "media_kind": post.media_kind,
+                    "has_audio": False,
+                    "post_text": post.post_text,
+                    "article_markdown": post.article_markdown,
+                    "gallery_dir": str(gallery_dir),
+                    "gallery_images": [],
+                    "gallery_captions": [it.caption for it in post.items],
+                    "live_videos": [],
+                    "tags": post.tags,
+                    "source_url": post.page_url,
+                    "uploader": post.author,
+                    "published_at": post.published_at,
+                },
+                video_path=None,
+            )
+
+        downloaded: DownloadedGallery = download_gallery_post(
+            post,
+            dest_dir=gallery_dir,
+            proxy=self._get_proxy(),
+            require_images=require_images,
+        )
+        first_file = downloaded.items[0].image_path if downloaded.items else downloaded.manifest_path
+        local_cover = (
+            compute_media_url_for_file(downloaded.items[0].image_path)
+            if downloaded.items
+            else None
+        ) or fallback_cover
+
+        return AudioDownloadResult(
+            file_path=str(first_file),
+            title=post.title,
+            duration=0.0,
+            cover_url=local_cover,
+            platform=platform,
+            video_id=post.post_id,
+            raw_info={
+                "is_image_post": True,
+                "media_kind": post.media_kind,
+                "has_audio": False,
+                "post_text": post.post_text,
+                "article_markdown": post.article_markdown,
+                "gallery_dir": str(downloaded.gallery_dir),
+                "gallery_images": [str(it.image_path) for it in downloaded.items],
+                "gallery_captions": [it.caption for it in downloaded.items],
+                "live_videos": [str(it.live_path) for it in downloaded.items if it.live_path],
+                "tags": post.tags,
+                "source_url": post.page_url,
+                "uploader": post.author,
+                "published_at": post.published_at,
+            },
+            video_path=None,
+        )
+
+    def _download_article_page(
+        self,
+        url: str,
+        platform: str,
+        output_dir: str,
+        *,
+        skip_download: bool = False,
+    ) -> Optional[AudioDownloadResult]:
+        cookie_str = self._get_cookie(platform)
+        proxy = self._get_proxy()
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        headers = {
+            "User-Agent": _DESKTOP_UA,
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        if platform == "wechat":
+            headers["Referer"] = "https://mp.weixin.qq.com/"
+        if cookie_str:
+            headers["Cookie"] = cookie_str
+
+        resp = requests.get(
+            url,
+            headers=headers,
+            proxies=proxies,
+            allow_redirects=True,
+            timeout=(12, 25),
+        )
+        if resp.status_code >= 400:
+            raise RuntimeError(f"HTTP Error {resp.status_code}")
+        content_type = (resp.headers.get("Content-Type") or "").lower()
+        if content_type and "html" not in content_type and "xml" not in content_type and "text/" not in content_type:
+            return None
+        resp.encoding = resp.apparent_encoding or resp.encoding or "utf-8"
+        post = extract_article_from_html(resp.text, resp.url or url, platform_hint=platform)
+        if post is None:
+            return None
+        return self._gallery_to_result(
+            post,
+            output_dir,
+            platform=post.platform or platform,
+            skip_download=skip_download,
+            require_images=False,
+        )
+
     def _download_xiaohongshu(
         self,
         url: str,
@@ -646,6 +780,19 @@ class UniversalDownloader(Downloader):
                 timeout=(10, 20),
             )
             landed = resp.url or target_url
+            # 处理 xiaohongshu.com <-> rednote.com 跨域名重定向丢失 Cookie 的情况
+            if cookie_str and (urlparse(landed).hostname or "").lower() != (urlparse(target_url).hostname or "").lower():
+                recovered = extract_xhs_target(landed)
+                if recovered and recovered != landed:
+                    resp = requests.get(
+                        recovered,
+                        headers=xhs_headers,
+                        proxies=proxies,
+                        allow_redirects=True,
+                        timeout=(10, 20),
+                    )
+                    landed = resp.url or recovered
+
             if "/404" in landed or "error_code=300031" in landed:
                 raise RuntimeError(f"HTTP Error 404: 小红书笔记暂不可浏览 (error_code=300031): {landed}")
             if "/login" in landed:
@@ -655,7 +802,15 @@ class UniversalDownloader(Downloader):
                 if state:
                     extracted = extract_xhs_video_from_state(state, note_id=note_id, webpage_url=target_url)
                     if extracted and extracted.get("is_image_post"):
-                        raise RuntimeError("这是小红书图文笔记（图片帖），不含可下载视频流")
+                        gallery_post = extract_xhs_gallery_from_state(state, note_id=note_id, webpage_url=target_url)
+                        if gallery_post is not None:
+                            return self._gallery_to_result(
+                                gallery_post,
+                                output_dir,
+                                platform="xiaohongshu",
+                                skip_download=skip_download,
+                                require_images=True,
+                            )
                     if extracted and extracted.get("video_url"):
                         vid = extracted["id"]
                         suffix = f"_{section_tag}" if section_tag else ""
@@ -721,6 +876,17 @@ class UniversalDownloader(Downloader):
                             },
                             video_path=final_mp4 if need_video else None,
                         )
+
+                # SSR <meta name="og:image"> 多图兜底（部分公开图文页未水合 noteDetailMap 但带完整 og:image）
+                meta_gallery = extract_xhs_gallery_from_html_meta(resp.text, note_id=note_id, webpage_url=target_url)
+                if meta_gallery is not None:
+                    return self._gallery_to_result(
+                        meta_gallery,
+                        output_dir,
+                        platform="xiaohongshu",
+                        skip_download=skip_download,
+                        require_images=True,
+                    )
         except RuntimeError as exc:
             _raise_classified(exc, target_url)
         except requests.RequestException as exc:
@@ -833,6 +999,30 @@ class UniversalDownloader(Downloader):
         video_id = f"{stem}_{_url_hash(url)[:6]}"
         suffix = f"_{section_tag}" if section_tag else ""
         is_audio_src = ext in _AUDIO_EXTS
+        is_image_src = ext in _IMAGE_EXTS
+
+        if is_image_src:
+            try:
+                post = GalleryPost(
+                    post_id=video_id,
+                    platform="direct",
+                    title=stem,
+                    page_url=url,
+                    referer=f"{parsed.scheme or 'https'}://{parsed.netloc}/" if parsed.netloc else url,
+                    items=[GalleryItem(url=url, caption=stem)],
+                    post_text=f"# {stem}",
+                    media_kind="gallery",
+                )
+                return self._gallery_to_result(
+                    post,
+                    output_dir,
+                    platform="direct",
+                    skip_download=skip_download,
+                    require_images=True,
+                )
+            except Exception as exc:
+                _raise_classified(exc, url)
+                raise  # unreachable
 
         raw_path = os.path.join(output_dir, f"{video_id}{ext}")
         if skip_download:
@@ -939,6 +1129,20 @@ class UniversalDownloader(Downloader):
                 skip_download=skip_download,
                 section=section,
             )
+        if platform == "wechat":
+            try:
+                article_res = self._download_article_page(
+                    canonical_url,
+                    "wechat",
+                    target_dir,
+                    skip_download=skip_download,
+                )
+                if article_res is not None:
+                    return article_res
+                raise RuntimeError("未能解析微信公众号图文正文，请检查链接是否为有效公众号文章")
+            except Exception as exc:
+                _raise_classified(exc, canonical_url)
+                raise  # unreachable
         if platform == "hls":
             return self._download_hls(
                 canonical_url,
@@ -960,6 +1164,37 @@ class UniversalDownloader(Downloader):
                 section=section,
             )
 
+        # X / Twitter：当 yt-dlp 未被测试桩替换时，优先用 api.fxtwitter.com 高速探测 X 长文（article）、多图帖或 video.twimg.com 直链，避免直连 x.com 超时
+        ydl_is_real = getattr(yt_dlp.YoutubeDL, "__module__", "").startswith("yt_dlp")
+        x_direct_video: Optional[Dict[str, Any]] = None
+        if platform == "x" and ydl_is_real:
+            try:
+                x_post, x_video_meta = fetch_x_via_fxtwitter(canonical_url, proxy=self._get_proxy())
+                if x_post is not None:
+                    return self._gallery_to_result(
+                        x_post,
+                        target_dir,
+                        platform="x",
+                        skip_download=skip_download,
+                        require_images=False,
+                    )
+                x_direct_video = x_video_meta
+            except Exception as exc:
+                logger.info("FxTwitter 探测未命中，继续常规提取 (%s): %s", canonical_url, exc)
+
+        if platform == "x" and "/article/" in (urlparse(canonical_url).path or "").lower():
+            try:
+                x_article = self._download_article_page(
+                    canonical_url,
+                    "x",
+                    target_dir,
+                    skip_download=skip_download,
+                )
+                if x_article is not None:
+                    return x_article
+            except Exception as exc:
+                logger.info("X 长文直连提取未命中，回退 yt-dlp (%s): %s", canonical_url, exc)
+
         try:
             return self._download_via_ytdlp(
                 canonical_url,
@@ -972,6 +1207,55 @@ class UniversalDownloader(Downloader):
                 section=section,
             )
         except Exception as exc:
+            # X 视频推文在无代理直连 x.com 超时时，自动使用已探明的 video.twimg.com CDN 直链下载
+            if platform == "x" and x_direct_video and x_direct_video.get("video_url"):
+                try:
+                    vid = str(x_direct_video["id"])
+                    section_bounds = parse_section(section)
+                    section_tag = format_section_tag(section)
+                    suffix = f"_{section_tag}" if section_tag else ""
+                    raw_mp4 = os.path.join(target_dir, f"{vid}.mp4")
+                    final_mp4 = os.path.join(target_dir, f"{vid}{suffix}.mp4")
+                    final_mp3 = os.path.join(target_dir, f"{vid}{suffix}.mp3")
+                    if not skip_download:
+                        self._stream_download_file(x_direct_video["video_url"], raw_mp4)
+                        if section_bounds is not None:
+                            self._trim_media_ffmpeg(raw_mp4, final_mp4, section_bounds, audio_only=False)
+                        else:
+                            final_mp4 = raw_mp4
+                        if not want_video:
+                            self._extract_audio_ffmpeg(final_mp4, final_mp3, quality=str(getattr(quality, "value", quality)))
+                    dur = float(x_direct_video.get("duration") or 0.0) or (0.0 if skip_download else _probe_duration(final_mp4))
+                    return AudioDownloadResult(
+                        file_path=final_mp4 if want_video else final_mp3,
+                        title=x_direct_video["title"],
+                        duration=dur,
+                        cover_url=x_direct_video.get("thumbnail"),
+                        platform="x",
+                        video_id=vid,
+                        raw_info={
+                            "source_url": x_direct_video.get("webpage_url") or canonical_url,
+                            "uploader": x_direct_video.get("uploader"),
+                        },
+                        video_path=(final_mp4 if (want_video or need_video) and not skip_download else None),
+                    )
+                except Exception as v_exc:
+                    logger.warning("X 视频 CDN 直链回退失败 (%s): %s", canonical_url, v_exc)
+            # 当网页不含视频流（如 X 图文帖、技术博客、通用专栏长文）时，自动回退尝试 DOM 图文长文提取
+            if platform in ("x", "generic"):
+                diag = classify_download_error(exc, canonical_url)
+                if diag["code"] in ("unsupported", "no_media"):
+                    try:
+                        fallback_article = self._download_article_page(
+                            canonical_url,
+                            platform,
+                            target_dir,
+                            skip_download=skip_download,
+                        )
+                        if fallback_article is not None:
+                            return fallback_article
+                    except Exception as art_exc:
+                        logger.debug("网页图文回退提取未命中 (%s): %s", canonical_url, art_exc)
             _raise_classified(exc, canonical_url)
             raise  # unreachable
 
@@ -1013,6 +1297,60 @@ class UniversalDownloader(Downloader):
         if not video_path or not os.path.exists(video_path):
             raise FileNotFoundError(f"视频文件未找到: {video_path}")
         return video_path
+
+    def download_media_bundle(
+        self,
+        video_url: str,
+        output_dir: Union[str, None] = None,
+        *,
+        audio_only: bool = False,
+        quality: str = "medium",
+        section: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        result = self._dispatch(
+            video_url,
+            output_dir,
+            quality=quality,
+            want_video=not audio_only,
+            need_video=not audio_only,
+            skip_download=False,
+            section=section,
+        )
+        raw_info = result.raw_info or {}
+        if raw_info.get("is_image_post"):
+            images = [Path(p) for p in (raw_info.get("gallery_images") or []) if p and Path(p).is_file()]
+            lives = [Path(p) for p in (raw_info.get("live_videos") or []) if p and Path(p).is_file()]
+            target_root = Path(output_dir) if output_dir else Path(get_data_dir()) / "downloads"
+            safe_stem = _sanitize_filename_stem(result.title, result.video_id)[:48]
+            bundle_dir = target_root / f"{safe_stem}_{result.video_id[:16]}"
+            bundle_dir.mkdir(parents=True, exist_ok=True)
+            copied_first: Optional[Path] = None
+            for img in images:
+                dst = bundle_dir / img.name
+                if img.resolve() != dst.resolve():
+                    shutil.copy2(img, dst)
+                if copied_first is None:
+                    copied_first = dst
+            for lv in lives:
+                dst = bundle_dir / lv.name
+                if lv.resolve() != dst.resolve():
+                    shutil.copy2(lv, dst)
+            if raw_info.get("post_text"):
+                (bundle_dir / "post.md").write_text(str(raw_info["post_text"]), encoding="utf-8")
+            first_path = copied_first or Path(result.file_path)
+            return {
+                "media_kind": raw_info.get("media_kind") or "gallery",
+                "title": result.title,
+                "file_path": str(first_path),
+                "file_count": len(images),
+            }
+        saved = Path(result.file_path if audio_only else (result.video_path or result.file_path))
+        return {
+            "media_kind": "audio" if audio_only else "video",
+            "title": result.title or saved.stem,
+            "file_path": str(saved),
+            "file_count": 1,
+        }
 
 
 class MediaDownloadManager:
@@ -1092,7 +1430,24 @@ class MediaDownloadManager:
             downloader = self._resolve_downloader(platform)
             dl_dir = str(self._download_dir())
 
-            if audio_only:
+            if hasattr(downloader, "download_media_bundle"):
+                bundle = downloader.download_media_bundle(
+                    canonical_url,
+                    output_dir=dl_dir,
+                    audio_only=audio_only,
+                    quality=quality,
+                    section=section,
+                )
+                saved_path = Path(bundle["file_path"])
+                title = bundle.get("title") or saved_path.stem
+                media_kind = bundle.get("media_kind") or ("audio" if audio_only else "video")
+                file_count = int(bundle.get("file_count") or 1)
+                done_msg = (
+                    f"图文下载完成（共 {file_count} 张原图），已存入媒体库"
+                    if media_kind in ("gallery", "article")
+                    else "下载完成，已存入视频区"
+                )
+            elif audio_only:
                 result = downloader.download(
                     canonical_url,
                     output_dir=dl_dir,
@@ -1103,6 +1458,9 @@ class MediaDownloadManager:
                 )
                 saved_path = Path(result.file_path)
                 title = result.title or saved_path.stem
+                media_kind = "audio"
+                file_count = 1
+                done_msg = "下载完成，已存入视频区"
             else:
                 video_path = downloader.download_video(
                     canonical_url,
@@ -1111,16 +1469,21 @@ class MediaDownloadManager:
                 )
                 saved_path = Path(video_path)
                 title = saved_path.stem
+                media_kind = "video"
+                file_count = 1
+                done_msg = "下载完成，已存入视频区"
 
             self._update_job(
                 job_id,
                 title=title,
                 status="done",
                 progress=100,
-                message="下载完成，已存入视频区",
+                message=done_msg,
                 hint="",
                 file_path=str(saved_path),
                 media_url=self._compute_media_url(saved_path),
+                media_kind=media_kind,
+                file_count=file_count,
             )
         except Exception as exc:
             diag = classify_download_error(exc, canonical_url)

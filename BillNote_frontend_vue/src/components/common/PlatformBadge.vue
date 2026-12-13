@@ -21,8 +21,10 @@ const kind = computed(() => {
   if (key.includes('douyin') || key.includes('抖音')) return 'douyin'
   if (key.includes('bilibili') || key.includes('b 站') || key.includes('b站') || key.includes('哔哩')) return 'bilibili'
   if (key.includes('xiaohongshu') || key.includes('小红书')) return 'xiaohongshu'
+  if (key.includes('wechat') || key.includes('公众号') || key.includes('微信')) return 'wechat'
   if (key.includes('youtube')) return 'youtube'
   if (key.includes('kuaishou') || key.includes('快手')) return 'kuaishou'
+  if (key === 'x ' || key.startsWith('x ') || key.includes('twitter')) return 'x'
   return 'local'
 })
 
@@ -31,8 +33,10 @@ const displayLabel = computed(() => {
   if (kind.value === 'douyin') return '抖音'
   if (kind.value === 'bilibili') return 'B 站'
   if (kind.value === 'xiaohongshu') return '小红书'
+  if (kind.value === 'wechat') return '公众号'
   if (kind.value === 'youtube') return 'YouTube'
   if (kind.value === 'kuaishou') return '快手'
+  if (kind.value === 'x') return 'X'
   return '本地'
 })
 
@@ -77,6 +81,26 @@ const boxCls = computed(() => (props.size === 'md' ? 'h-5 w-5 rounded-[5px]' : '
       aria-hidden="true"
     >
       红
+    </span>
+
+    <!-- 微信公众号标志 -->
+    <span
+      v-else-if="kind === 'wechat'"
+      class="inline-grid shrink-0 place-items-center bg-[#07C160] font-sans text-[8px] font-bold leading-none text-white"
+      :class="boxCls"
+      aria-hidden="true"
+    >
+      微
+    </span>
+
+    <!-- X / Twitter 标志 -->
+    <span
+      v-else-if="kind === 'x'"
+      class="inline-grid shrink-0 place-items-center bg-[#14171A] font-sans text-[9px] font-bold leading-none text-white"
+      :class="boxCls"
+      aria-hidden="true"
+    >
+      X
     </span>
 
     <!-- YouTube 标志 -->

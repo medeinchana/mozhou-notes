@@ -437,8 +437,18 @@ def _extract_kuaishou_id(parsed) -> Optional[str]:
 def _extract_x_id(parsed) -> Optional[str]:
     segs = [s for s in (parsed.path or "").split("/") if s]
     for idx, seg in enumerate(segs):
-        if seg == "status" and idx + 1 < len(segs) and segs[idx + 1].isdigit():
+        if seg in ("status", "article") and idx + 1 < len(segs) and segs[idx + 1].isdigit():
             return segs[idx + 1]
+    return None
+
+
+def _extract_wechat_id(parsed) -> Optional[str]:
+    q = dict(parse_qsl(parsed.query))
+    if q.get("sn"):
+        return f"wx_{q['sn'][:16]}"
+    segs = [s for s in (parsed.path or "").split("/") if s]
+    if len(segs) >= 2 and segs[0] == "s":
+        return f"wx_{segs[1][:24]}"
     return None
 
 
@@ -480,8 +490,13 @@ def resolve_link(raw_text: str) -> Dict[str, Any]:
         video_id = _extract_bilibili_id(parsed, canonical_url)
     elif _host_matches(host, "douyin.com") or _host_matches(host, "iesdouyin.com"):
         platform = "douyin"
-        label = "抖音视频"
+        is_dy_note = any(seg in ("note", "slides") for seg in (parsed.path or "").split("/"))
+        label = "抖音图文" if is_dy_note else "抖音视频"
         video_id = _extract_douyin_id(parsed)
+    elif _host_matches(host, "mp.weixin.qq.com"):
+        platform = "wechat"
+        label = "微信公众号图文"
+        video_id = _extract_wechat_id(parsed)
     elif (
         _host_matches(host, "xiaohongshu.com")
         or _host_matches(host, "xhslink.com")
@@ -525,6 +540,11 @@ def resolve_link(raw_text: str) -> Dict[str, Any]:
                 platform = "direct"
                 kind = "file"
                 label = f"{ext_lower.upper()} 媒体直链"
+                video_id = stem or None
+            elif ext_lower in _IMAGE_EXTS:
+                platform = "direct"
+                kind = "image"
+                label = f"{ext_lower.upper()} 图片直链"
                 video_id = stem or None
 
     return {

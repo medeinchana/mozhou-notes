@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Optional, Literal
 from urllib.parse import unquote, urlparse
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File
+from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Form
 from pydantic import BaseModel, Field, validator, field_validator, model_validator
 from dataclasses import asdict
 
@@ -18,7 +18,7 @@ from app.enmus.exception import NoteErrorEnum
 from app.enmus.note_enums import DownloadQuality
 from app.exceptions.note import NoteError
 from app.db.library_dao import get_note, set_note_status, upsert_note
-from app.services.note import NoteGenerator, logger
+from app.services.note import NoteGenerator, infer_initial_content_kind, is_known_gallery_or_article_url, logger
 from app.services.task_serial_executor import MAX_TASK_WORKERS, task_serial_executor
 from app.services.task_status import update_status
 from app.utils.response import ResponseWrapper as R
@@ -182,7 +182,9 @@ UPLOAD_CHUNK_SIZE = 1024 * 1024
 ALLOWED_UPLOAD_SUFFIXES = frozenset({
     ".mp4", ".mkv", ".webm", ".mov", ".flv",
     ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg",
+    ".jpg", ".jpeg", ".png", ".webp",
 })
+ALLOWED_IMAGE_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|#%\x00-\x1f]+')
 _retry_submission_lock = threading.Lock()
 
@@ -368,22 +370,99 @@ async def upload(file: UploadFile = File(...)):
     })
 
 
+@router.post("/upload_gallery")
+async def upload_gallery(
+    files: List[UploadFile] = File(...),
+    title: Optional[str] = Form(default=None),
+):
+    """上传单张或多张本地图片（如小红书/抖音截图、PPT 课件页），生成本地图集清单供多模态分析。"""
+    if not files:
+        return R.error(msg="请至少选择一张图片", code=400)
+    if len(files) > 40:
+        for f in files:
+            await f.close()
+        return R.error(msg="单次最多支持上传 40 张图片", code=400)
+
+    upload_root = Path(UPLOAD_DIR).resolve()
+    batch_id = uuid.uuid4().hex[:10]
+    batch_dir = (upload_root / "galleries" / batch_id).resolve()
+    if not batch_dir.is_relative_to(upload_root):
+        return R.error(msg="非法的文件保存路径", code=400)
+    batch_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_urls: List[str] = []
+    first_stem = ""
+    total_bytes = 0
+    try:
+        for idx, file in enumerate(files, start=1):
+            try:
+                original_name, safe_name = _sanitize_upload_filename(file.filename)
+                ext = Path(safe_name).suffix.lower()
+                if ext not in ALLOWED_IMAGE_UPLOAD_SUFFIXES:
+                    raise ValueError(f"多图上传仅支持 JPG / PNG / WebP 图片（检测到 {original_name}）")
+                if not first_stem:
+                    first_stem = Path(original_name).stem.strip()
+                ordered_name = f"{idx:02d}_{safe_name}"
+                dest = (batch_dir / ordered_name).resolve()
+                if not dest.is_relative_to(batch_dir):
+                    raise ValueError("非法的文件名")
+                with open(dest, "wb") as fp:
+                    while True:
+                        chunk = await file.read(UPLOAD_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        fp.write(chunk)
+                        total_bytes += len(chunk)
+                saved_urls.append(f"/uploads/galleries/{batch_id}/{ordered_name}")
+            finally:
+                await file.close()
+    except ValueError as exc:
+        return R.error(msg=str(exc), code=400)
+
+    clean_title = (title or "").strip() or (
+        f"{first_stem}（共{len(saved_urls)}张）" if len(saved_urls) > 1 and first_stem else (first_stem or "本地图文素材")
+    )
+    manifest_name = f"{batch_id}.gallery.json"
+    manifest_path = (upload_root / "galleries" / manifest_name).resolve()
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "batch_id": batch_id,
+                "title": clean_title,
+                "images": saved_urls,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return R.success({
+        "url": f"/uploads/galleries/{manifest_name}",
+        "title": clean_title,
+        "count": len(saved_urls),
+        "images": saved_urls,
+        "size": total_bytes,
+    })
+
+
 @router.post("/generate_note")
 def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
     try:
+        initial_kind = infer_initial_content_kind(data.video_url, data.platform)
         if data.image_recognition:
             if data.visual_mode == 'agent-clips' and not data.visual_public_upload_consent:
                 return R.error(msg='请先同意精选片段的转写发送及 Uguu 公网临时托管。', code=400)
-            from app.services.visual_analysis import configuration
-            visual_config = configuration()
-            mode_ready = (visual_config.get('mode_ready') or {}).get(data.visual_mode, visual_config.get('ready', False))
-            mode_missing = (visual_config.get('mode_missing') or {}).get(data.visual_mode, visual_config.get('missing', []))
-            if not mode_ready:
-                return R.error(msg='画面识别缺少配置：' + '、'.join(mode_missing), code=400)
+            if initial_kind != 'article':
+                from app.services.visual_analysis import configuration
+                visual_config = configuration()
+                mode_ready = (visual_config.get('mode_ready') or {}).get(data.visual_mode, visual_config.get('ready', False))
+                mode_missing = (visual_config.get('mode_missing') or {}).get(data.visual_mode, visual_config.get('missing', []))
+                if not mode_ready:
+                    return R.error(msg='画面识别缺少配置：' + '、'.join(mode_missing), code=400)
         # 就绪门禁：本地转写引擎（FunASR）必须等模型下载完才能跑视频，
         # 否则任务会卡在首次下载，用户只看到一个静默失败的任务。
-        # 客户端已抓好字幕（prefetched_transcript）则不需要转写，跳过检查。
-        if not data.prefetched_transcript:
+        # 客户端已抓好字幕（prefetched_transcript）或明确为纯图文/公众号长文则不需要语音转写，跳过检查。
+        if not data.prefetched_transcript and not is_known_gallery_or_article_url(data.video_url, data.platform):
             from app.services.transcriber_config_manager import TranscriberConfigManager
             readiness = TranscriberConfigManager().is_model_ready()
             if not readiness["ready"]:
@@ -424,7 +503,12 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                         return R.error(msg="重试请使用原视频链接；其他视频请新建任务。", code=400)
                 elif existing.get('video_id') != video_id:
                     return R.error(msg="视频链接与原任务不一致，请粘贴原视频分 P 链接。", code=400)
-                update_status(task_id, TaskStatus.PENDING, message="已重新加入队列，将复用有效的下载和转写缓存。")
+                update_status(
+                    task_id,
+                    TaskStatus.PENDING,
+                    message="已重新加入队列，将复用有效的原图、正文或音视频转写缓存。",
+                    content_kind=initial_kind,
+                )
                 try:
                     set_note_status(task_id, TaskStatus.PENDING.value)
                 except Exception as exc:
@@ -436,7 +520,7 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
 
         # 统一先写入 PENDING，表示已进入队列等待执行
         if not data.task_id:
-            update_status(task_id, TaskStatus.PENDING)
+            update_status(task_id, TaskStatus.PENDING, content_kind=initial_kind)
 
         # 任务提交即入库：离开页面/刷新后，首页仍能看到「正在生成」的笔记
         if not data.task_id:
@@ -444,6 +528,7 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                 "bilibili": "B 站",
                 "douyin": "抖音",
                 "xiaohongshu": "小红书",
+                "wechat": "微信公众号",
                 "youtube": "YouTube",
                 "kuaishou": "快手",
                 "x": "X",
@@ -453,13 +538,14 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                 "generic": "网页",
                 "local": "本地",
             }
-            platform_label = platform_labels.get(data.platform, data.platform or "视频")
+            platform_label = platform_labels.get(data.platform, data.platform or "媒体")
+            placeholder_noun = "图文" if initial_kind in ("article", "gallery") else ("内容" if initial_kind is None else "视频")
             try:
                 upsert_note(
                     task_id,
                     {
                         "video_id": video_id or task_id,
-                        "title": f"正在解析 {platform_label} 视频…",
+                        "title": f"正在解析 {platform_label} {placeholder_noun}…",
                         "platform": data.platform,
                         "status": TaskStatus.PENDING.value,
                         "group_id": data.group_id,
@@ -581,6 +667,65 @@ def get_task_retry_request(task_id: uuid.UUID):
     return R.success(None)
 
 
+def _resolve_task_content_meta(task_id: str, status_content: Optional[dict] = None, result_content: Optional[dict] = None) -> dict:
+    """汇总任务的内容形态（content_kind / is_image_post / platform / source_url），供前端在执行中或失败时渲染专属图文步骤。"""
+    content_kind = (status_content or {}).get("content_kind")
+    platform = ""
+    source_url = ""
+
+    request_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.request.json")
+    if os.path.exists(request_path):
+        try:
+            with open(request_path, "r", encoding="utf-8") as req_fp:
+                req_data = json.load(req_fp)
+            platform = str(req_data.get("platform") or "").strip()
+            source_url = str(req_data.get("video_url") or "").strip()
+        except Exception:
+            pass
+
+    if not content_kind and isinstance(result_content, dict):
+        am = result_content.get("audio_meta")
+        if isinstance(am, dict):
+            platform = platform or str(am.get("platform") or "").strip()
+            ri = am.get("raw_info") if isinstance(am.get("raw_info"), dict) else {}
+            source_url = source_url or str(ri.get("source_url") or "").strip()
+            if ri.get("is_image_post"):
+                content_kind = str(ri.get("media_kind") or "gallery")
+            elif ri.get("is_audio_only"):
+                content_kind = "audio"
+            elif am.get("video_id") or am.get("file_path"):
+                content_kind = "video"
+
+    if not content_kind:
+        audio_cache_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}_audio.json")
+        if os.path.exists(audio_cache_path):
+            try:
+                with open(audio_cache_path, "r", encoding="utf-8") as afp:
+                    am = json.load(afp)
+                if isinstance(am, dict):
+                    platform = platform or str(am.get("platform") or "").strip()
+                    ri = am.get("raw_info") if isinstance(am.get("raw_info"), dict) else {}
+                    source_url = source_url or str(ri.get("source_url") or "").strip()
+                    if ri.get("is_image_post"):
+                        content_kind = str(ri.get("media_kind") or "gallery")
+                    elif ri.get("is_audio_only"):
+                        content_kind = "audio"
+                    elif am.get("video_id") or am.get("file_path"):
+                        content_kind = "video"
+            except Exception:
+                pass
+
+    if not content_kind and (source_url or platform):
+        content_kind = infer_initial_content_kind(source_url, platform)
+
+    return {
+        "content_kind": content_kind,
+        "is_image_post": content_kind in ("article", "gallery"),
+        "platform": platform or None,
+        "source_url": source_url or None,
+    }
+
+
 @router.get("/task_status/{task_id}")
 def get_task_status(task_id: str):
     status_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.status.json")
@@ -599,53 +744,64 @@ def get_task_status(task_id: str):
             if os.path.exists(result_path):
                 with open(result_path, "r", encoding="utf-8") as rf:
                     result_content = json.load(rf)
+                meta = _resolve_task_content_meta(task_id, status_content, result_content)
                 return R.success({
                     "status": status,
                     "result": result_content,
                     "message": message,
                     "logs": status_content.get("logs", []),
-                    "task_id": task_id
+                    "task_id": task_id,
+                    **meta,
                 })
             else:
-                # 理论上不会出现，保险处理
+                meta = _resolve_task_content_meta(task_id, status_content)
                 return R.success({
                     "status": TaskStatus.PENDING.value,
                     "message": "任务完成，但结果文件未找到",
                     "logs": status_content.get("logs", []),
-                    "task_id": task_id
+                    "task_id": task_id,
+                    **meta,
                 })
 
         if status == TaskStatus.FAILED.value:
+            meta = _resolve_task_content_meta(task_id, status_content)
             return R.success({
                 "status": TaskStatus.FAILED.value,
                 "message": message or "任务失败",
                 "logs": status_content.get("logs", []),
-                "task_id": task_id
+                "task_id": task_id,
+                **meta,
             })
 
         # 处理中状态
+        meta = _resolve_task_content_meta(task_id, status_content)
         return R.success({
             "status": status,
             "message": message,
             "logs": status_content.get("logs", []),
-            "task_id": task_id
+            "task_id": task_id,
+            **meta,
         })
 
     # 没有状态文件，但有结果
     if os.path.exists(result_path):
         with open(result_path, "r", encoding="utf-8") as f:
             result_content = json.load(f)
+        meta = _resolve_task_content_meta(task_id, None, result_content)
         return R.success({
             "status": TaskStatus.SUCCESS.value,
             "result": result_content,
-            "task_id": task_id
+            "task_id": task_id,
+            **meta,
         })
 
     # 什么都没有，默认PENDING
+    meta = _resolve_task_content_meta(task_id)
     return R.success({
         "status": TaskStatus.PENDING.value,
         "message": "任务排队中",
-        "task_id": task_id
+        "task_id": task_id,
+        **meta,
     })
 
 

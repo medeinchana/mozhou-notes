@@ -72,7 +72,15 @@ def visual_batch_status():
 
 @router.post('/visual_batch')
 def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTasks):
-    from app.services.visual_analysis import analyze, configuration, find_video, selection_segments
+    from app.services.visual_analysis import (
+        analyze,
+        analyze_gallery,
+        configuration,
+        find_gallery_images,
+        find_video,
+        is_vision_model_ready,
+        selection_segments,
+    )
 
     if data.mode == 'agent-clips' and not data.public_upload_consent:
         return R.error(msg='请先同意精选片段的转写发送和公网临时托管。', code=400)
@@ -80,7 +88,7 @@ def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTas
     config = configuration()
     mode_ready = (config.get('mode_ready') or {}).get(data.mode, config.get('ready', False))
     mode_missing = (config.get('mode_missing') or {}).get(data.mode, config.get('missing', []))
-    if not mode_ready:
+    if not mode_ready and not (data.mode == 'keyframes' and is_vision_model_ready()):
         return R.error(msg='画面识别缺少配置：' + '、'.join(mode_missing), code=400)
     with _visual_batch_lock:
         if any(item['status'] in ('queued', 'running') for item in _visual_batch):
@@ -94,30 +102,41 @@ def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTas
             if not note or note.get('status') != 'SUCCESS':
                 item.update(status='skipped', message='请先完成笔记生成。')
                 continue
-            video = find_video(note.get('audio_meta') or {})
-            if video is None:
-                item.update(status='skipped', message='找不到本地视频缓存。')
+            audio_meta = note.get('audio_meta') or {}
+            video = find_video(audio_meta)
+            gallery_imgs = [] if video is not None else find_gallery_images(audio_meta)
+            if video is None and not gallery_imgs:
+                item.update(status='skipped', message='找不到本地视频或图文缓存。')
+                continue
+            if video is not None and not mode_ready:
+                item.update(status='skipped', message='画面识别缺少配置：' + '、'.join(mode_missing))
                 continue
             transcript = note.get('transcript')
             if data.mode == 'agent-clips':
+                if gallery_imgs:
+                    item.update(status='skipped', message='图文帖请使用智能关键帧模式识别。')
+                    continue
                 try:
                     selection_segments(transcript)
                 except ValueError as error:
                     item.update(status='skipped', message=str(error))
                     continue
-            jobs.append((item, video, transcript, _course_detail(task_id, note)))
+            jobs.append((item, video, gallery_imgs, transcript, _course_detail(task_id, note)))
         _visual_batch[:] = items
         snapshot = [item.copy() for item in items]
 
-    def process(item, video, transcript, course_detail):
+    def process(item, video, gallery_imgs, transcript, course_detail):
         from app.services.note import merge_visual_into_note
 
         with _visual_batch_lock:
             item['status'] = 'running'
             item['message'] = '正在提取并识别关键画面…'
         try:
-            analyze(video, item['id'], data.mode, transcript, item['title'], data.public_upload_consent,
-                    course_detail=course_detail)
+            if gallery_imgs:
+                analyze_gallery(gallery_imgs, item['id'], transcript=transcript, caption=item['title'])
+            else:
+                analyze(video, item['id'], data.mode, transcript, item['title'], data.public_upload_consent,
+                        course_detail=course_detail)
             fresh_note = library_dao.get_note(item['id']) or {}
             existing_md = str(fresh_note.get('markdown') or '')
             if f"/media/vision/{item['id']}/" not in existing_md:
@@ -173,14 +192,31 @@ def note_visual_status(task_id: str, mode: Literal['keyframes', 'agent-clips'] =
 
 @router.post('/note_visual/{task_id}')
 def analyze_note_video(task_id: str, background_tasks: BackgroundTasks, data: VisualAnalysisRequest = VisualAnalysisRequest()):
-    from app.services.visual_analysis import configuration, find_video, reserve, run_reserved, selection_segments
+    from app.services.visual_analysis import (
+        configuration,
+        find_gallery_images,
+        find_video,
+        is_vision_model_ready,
+        reserve,
+        run_reserved,
+        run_reserved_gallery,
+        selection_segments,
+    )
     note = library_dao.get_note(task_id)
     if not note or note.get('status') != 'SUCCESS':
-        return R.error(msg='请等待笔记生成完成后再分析已有视频。', code=400)
+        return R.error(msg='请等待笔记生成完成后再分析已有媒体。', code=400)
+    audio_meta = note.get('audio_meta') or {}
+    video = find_video(audio_meta)
+    gallery_imgs = [] if video is not None else find_gallery_images(audio_meta)
     config = configuration()
     mode_ready = (config.get('mode_ready') or {}).get(data.mode, config.get('ready', False))
     mode_missing = (config.get('mode_missing') or {}).get(data.mode, config.get('missing', []))
-    if not mode_ready:
+    if gallery_imgs:
+        if data.mode == 'agent-clips':
+            return R.error(msg='图文帖请使用智能关键帧模式进行逐图深度识别。', code=400)
+        if not is_vision_model_ready():
+            return R.error(msg='画面识别缺少配置：请先在「设置 → 画面识别」中配置视觉模型。', code=400)
+    elif not mode_ready:
         return R.error(msg='画面识别缺少配置：' + '、'.join(mode_missing), code=400)
     if data.mode == 'agent-clips':
         if not data.public_upload_consent:
@@ -189,18 +225,27 @@ def analyze_note_video(task_id: str, background_tasks: BackgroundTasks, data: Vi
             selection_segments(note.get('transcript'))
         except ValueError as error:
             return R.error(msg=str(error), code=400)
-    video = find_video(note.get('audio_meta') or {})
-    if video is None:
-        return R.error(msg='本地没有这篇笔记的视频缓存。请在工作台生成时启用画面识别以保留视频。', code=400)
+    if video is None and not gallery_imgs:
+        return R.error(msg='本地没有这篇笔记的视频或图文缓存。请在工作台生成时启用画面识别以保留媒体。', code=400)
     if not reserve(task_id, data.mode, queued=True):
-        return R.error(msg='该视频正在识别，请等待完成。', code=409)
+        return R.error(msg='该笔记正在识别，请等待完成。', code=409)
 
     def work():
         from app.services.note import merge_visual_into_note
 
         try:
-            run_reserved(video, task_id, data.mode, note.get('transcript'), note.get('title', ''), data.public_upload_consent,
-                         course_detail=_course_detail(task_id, note))
+            if gallery_imgs:
+                raw_caps = (audio_meta.get('raw_info') or {}).get('gallery_captions') if isinstance(audio_meta.get('raw_info'), dict) else None
+                run_reserved_gallery(
+                    gallery_imgs,
+                    task_id,
+                    transcript=note.get('transcript'),
+                    caption=note.get('title', ''),
+                    captions=raw_caps if isinstance(raw_caps, list) else None,
+                )
+            else:
+                run_reserved(video, task_id, data.mode, note.get('transcript'), note.get('title', ''), data.public_upload_consent,
+                             course_detail=_course_detail(task_id, note))
             fresh_note = library_dao.get_note(task_id) or {}
             existing_md = str(fresh_note.get('markdown') or '')
             if f"/media/vision/{task_id}/" not in existing_md:

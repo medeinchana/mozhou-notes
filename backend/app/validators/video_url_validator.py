@@ -11,6 +11,7 @@ SUPPORTED_PLATFORMS = (
     "bilibili",
     "douyin",
     "xiaohongshu",
+    "wechat",
     "youtube",
     "kuaishou",
     "x",

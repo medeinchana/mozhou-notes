@@ -27,6 +27,17 @@ const model = ref('')
 const builtinStyles = ref<ApiNoteStyleOption[]>([...FALLBACK_BUILTIN_NOTE_STYLES])
 const customStyles = ref<ApiCustomNoteStyle[]>([])
 const selectedStyle = ref('detailed')
+const isGalleryOrArticle = computed(() => {
+  const src = videoUrl.value.trim().toLowerCase()
+  const plat = (original.value?.platform || getVideoSource(src)?.platform || '').toLowerCase()
+  return (
+    plat === 'wechat' ||
+    src.includes('mp.weixin.qq.com') ||
+    src.includes('/article/') ||
+    (plat === 'douyin' && (src.includes('/note/') || src.includes('/slides/'))) ||
+    /\.(?:jpe?g|png|webp|avif|heic|gif|gallery\.json)(?:[?#]|$)/.test(src)
+  )
+})
 const selectedStyleTooltip = computed(() =>
   formatStyleTooltip(selectedStyle.value, builtinStyles.value, customStyles.value),
 )
@@ -140,12 +151,12 @@ async function retry() {
 <template>
   <section class="mt-5 space-y-3 rounded-xl border border-line bg-surface p-5" aria-label="重试失败任务">
     <h2 class="text-sm font-medium">恢复这个任务</h2>
-    <p class="text-xs leading-6 text-muted">重新加入队列后，将复用有效的下载和转写缓存。</p>
+    <p class="text-xs leading-6 text-muted">重新加入队列后，将复用有效的原图、正文或音视频转写缓存。</p>
     <p v-if="loading" class="text-xs text-muted" role="status">正在读取重试配置…</p>
     <template v-else>
       <p v-if="requestNotice" class="text-xs text-muted" role="status">{{ requestNotice }}</p>
-      <p v-else-if="!original" class="text-xs text-muted">这个旧任务尚未保存原始参数，请粘贴准确的原视频链接，合集需包含对应的分 P 参数。</p>
-      <label class="block text-xs text-muted">原视频链接<input v-model="videoUrl" :readonly="!!original" :disabled="busy" placeholder="粘贴原视频链接（支持 B 站 / 抖音 / 小红书 / YouTube / M3U8 等）" class="mt-2 h-10 w-full rounded-lg border border-line bg-surface-2 px-3 text-xs text-ink" /></label>
+      <p v-else-if="!original" class="text-xs text-muted">这个旧任务尚未保存原始参数，请粘贴准确的原视频或图文链接，合集需包含对应的分 P 参数。</p>
+      <label class="block text-xs text-muted">原内容链接<input v-model="videoUrl" :readonly="!!original" :disabled="busy" placeholder="粘贴原视频或图文链接（支持 B 站 / 抖音 / 小红书 / 公众号 / X / YouTube 等）" class="mt-2 h-10 w-full rounded-lg border border-line bg-surface-2 px-3 text-xs text-ink" /></label>
       <div class="flex flex-wrap gap-2">
         <select v-model="providerId" aria-label="重试供应商" :disabled="busy || modelLoading" class="min-w-0 flex-1 rounded-lg border border-line bg-surface-2 p-2 text-xs" @change="loadModels()"><option v-for="provider in providers" :key="provider.id" :value="provider.id">{{ provider.name }}</option></select>
         <select v-model="model" aria-label="重试生成模型" :disabled="busy || modelLoading" class="min-w-0 flex-1 rounded-lg border border-line bg-surface-2 p-2 text-xs"><option v-if="!models.length" value="">{{ modelLoading ? '读取中…' : '没有可用模型' }}</option><option v-for="item in models" :key="String(item.id)" :value="String(item.model_name ?? item.id)">{{ formatModelDisplayLabel(providerId, String(item.model_name ?? item.id)) }}</option></select>
@@ -158,7 +169,7 @@ async function retry() {
           </optgroup>
         </select>
       </div>
-      <div class="flex flex-wrap items-center gap-4"><button :disabled="busy || modelLoading || !videoUrl.trim() || !model" class="rounded-lg bg-accent px-4 py-2 text-xs text-white disabled:opacity-50" @click="retry">{{ busy ? '加入队列中…' : '重新尝试' }}</button><RouterLink to="/settings?tab=transcriber" class="text-xs text-accent underline">调整转写引擎</RouterLink></div>
+      <div class="flex flex-wrap items-center gap-4"><button :disabled="busy || modelLoading || !videoUrl.trim() || !model" class="rounded-lg bg-accent px-4 py-2 text-xs text-white disabled:opacity-50" @click="retry">{{ busy ? '加入队列中…' : '重新尝试' }}</button><RouterLink v-if="!isGalleryOrArticle" to="/settings?tab=transcriber" class="text-xs text-accent underline">调整转写引擎</RouterLink></div>
       <RouterLink v-if="original?.platform === 'douyin'" to="/settings?tab=douyin" class="inline-block text-xs text-accent underline">更新抖音 Cookie</RouterLink>
       <RouterLink v-else-if="original?.platform === 'xiaohongshu'" to="/settings?tab=xiaohongshu" class="inline-block text-xs text-accent underline">更新小红书 Cookie</RouterLink>
       <RouterLink v-else-if="original?.platform === 'bilibili'" to="/settings?tab=bilibili" class="inline-block text-xs text-accent underline">更新 B 站 Cookie</RouterLink>

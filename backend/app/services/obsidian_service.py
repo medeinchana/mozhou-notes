@@ -33,9 +33,13 @@ PLATFORM_LABELS: Dict[str, str] = {
     "bilibili": "B站",
     "douyin": "抖音",
     "xiaohongshu": "小红书",
+    "wechat": "微信公众号",
     "youtube": "YouTube",
     "kuaishou": "快手",
-    "local": "本地音视频",
+    "x": "X",
+    "tiktok": "TikTok",
+    "generic": "网页图文",
+    "local": "本地素材",
 }
 
 FORBIDDEN_VAULT_PREFIXES_WIN: Tuple[str, ...] = (
@@ -216,7 +220,8 @@ def _extract_source_url(note: Dict[str, Any], markdown: str) -> str:
     if platform == "youtube" and len(vid) == 11:
         return f"https://www.youtube.com/watch?v={vid}"
     if platform == "douyin" and vid.isdigit():
-        return f"https://www.douyin.com/video/{vid}"
+        is_img = bool((raw_info or {}).get("is_image_post"))
+        return f"https://www.douyin.com/{'note' if is_img else 'video'}/{vid}"
 
     for line in (markdown or "").splitlines()[:15]:
         if "来源" in line or "原视频" in line:
@@ -318,7 +323,8 @@ def _build_transcript_callout(note: Dict[str, Any]) -> str:
     segments = transcript.get("segments") if isinstance(transcript, dict) else None
     if not isinstance(segments, list) or not segments:
         return ""
-    lines = ["", "> [!quote]- 原始时间戳逐字稿（点击展开）"]
+    is_img_post = bool(((note.get("audio_meta") or {}).get("raw_info") or {}).get("is_image_post"))
+    lines = ["", "> [!quote]- 原文正文摘录（点击展开）" if is_img_post else "> [!quote]- 原始时间戳逐字稿（点击展开）"]
     count = 0
     for seg in segments:
         if not isinstance(seg, dict):
@@ -326,8 +332,13 @@ def _build_transcript_callout(note: Dict[str, Any]) -> str:
         text = str(seg.get("text") or "").strip()
         if not text:
             continue
-        ts = _format_duration(seg.get("start")) or "00:00"
-        lines.append(f"> - `{ts}` {text}")
+        if is_img_post:
+            for ln in text.splitlines():
+                if ln.strip():
+                    lines.append(f"> {ln.strip()}")
+        else:
+            ts = _format_duration(seg.get("start")) or "00:00"
+            lines.append(f"> - `{ts}` {text}")
         count += 1
         if count >= 400:
             lines.append("> - *(逐字稿较长，其余部分已省略)*")

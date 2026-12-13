@@ -18,6 +18,7 @@ from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import latest_markdown
 from app.services.task_serial_executor import task_serial_executor
 from app.utils.response import ResponseWrapper as R
+from app.utils.task_locks import has_active_analysis
 
 router = APIRouter()
 _visual_batch_lock = threading.Lock()
@@ -289,6 +290,11 @@ class GroupUpdateRequest(BaseModel):
 
 class NoteGroupRequest(BaseModel):
     group_id: Optional[str] = None
+
+
+class NoteBatchDeleteRequest(BaseModel):
+    task_ids: List[str]
+    delete_groups: Dict[str, List[str]] = Field(default_factory=dict)
 
 
 class NoteImportRequest(BaseModel):
@@ -635,17 +641,33 @@ def update_note_group(task_id: str, data: NoteGroupRequest):
         return R.error(msg=exc)
 
 
-@router.delete("/notes/{task_id}")
-def delete_note(task_id: str):
+def _delete_tasks(data: NoteBatchDeleteRequest, *, single: bool = False):
     try:
-        library_dao.delete_note(task_id)
-        return R.success(msg="笔记已删除")
+        selected = set(data.task_ids)
+        for members in data.delete_groups.values():
+            selected.update(members)
+        with _visual_batch_lock:
+            in_batch = any(item["id"] in selected and item["status"] in ("queued", "running") for item in _visual_batch)
+        if in_batch or has_active_analysis(selected):
+            return R.error(msg="所选任务正在配图，请在配图完成后删除。", code=409)
+        count = library_dao.delete_notes(data.task_ids, delete_groups=data.delete_groups)
+        return R.success(data=None if single else {"deleted": count}, msg="笔记已删除")
     except LookupError as exc:
         return R.error(msg=exc, code=404)
     except ValueError as exc:
         return R.error(msg=exc, code=409)
     except Exception as exc:
         return R.error(msg=exc)
+
+
+@router.post("/notes/batch-delete")
+def batch_delete_notes(data: NoteBatchDeleteRequest):
+    return _delete_tasks(data)
+
+
+@router.delete("/notes/{task_id}")
+def delete_note(task_id: str):
+    return _delete_tasks(NoteBatchDeleteRequest(task_ids=[task_id]), single=True)
 
 
 @router.post("/notes/{task_id}/rewrite")

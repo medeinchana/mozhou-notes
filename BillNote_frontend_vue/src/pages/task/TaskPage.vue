@@ -1,17 +1,20 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowLeft, ArrowRight, AudioLines, BookOpen, Braces, Check, CircleCheck, CircleX, ChevronDown,
   Clock3, Feather, FileText, Image, ListChecks, LoaderCircle, NotebookPen, ScanLine,
-  ScrollText, Sparkles, Type, Video,
+  ScrollText, Sparkles, Trash2, Type, Video,
 } from 'lucide-vue-next'
-import { useLibraryStore } from '@/stores/library'
+import { canDeleteTask, useLibraryStore } from '@/stores/library'
 import { api, type TaskStatus } from '@/services/api'
 import { cleanNoteTitle } from '@/utils/note'
 import RetryTaskForm from '@/components/note/RetryTaskForm.vue'
+import DeleteTasksDialog from '@/components/note/DeleteTasksDialog.vue'
 
 const route = useRoute()
+const router = useRouter()
+const deleteDialog = ref<InstanceType<typeof DeleteTasksDialog>>()
 const library = useLibraryStore()
 const taskId = computed(() => String(route.params.id))
 const isDemo = computed(() => ['demo', 'prob-6', 'tcp', 'english-3'].includes(taskId.value))
@@ -235,10 +238,20 @@ watch(() => logs.value.length, () => {
         <RouterLink to="/tasks" class="inline-flex h-9 items-center gap-2 hover:text-accent">
           <ArrowLeft :size="16" /> 任务列表
         </RouterLink>
-        <RouterLink to="/library" class="inline-flex h-9 items-center gap-2 hover:text-accent">
+        <RouterLink to="/library" class="ml-auto inline-flex h-9 items-center gap-2 hover:text-accent">
           <BookOpen :size="15" /> 返回笔记库
         </RouterLink>
+        <button
+          v-if="note && !isDemo" type="button"
+          class="ml-2 inline-flex h-9 items-center gap-1.5 rounded-lg px-2 enabled:hover:bg-red-500/10 enabled:hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-45"
+          :disabled="running || !canDeleteTask(note)"
+          :title="running ? '任务结束后可删除' : '删除任务和对应笔记'"
+          @click="deleteDialog?.open([note])"
+        >
+          <Trash2 :size="15" /> 删除任务
+        </button>
       </nav>
+      <DeleteTasksDialog ref="deleteDialog" @deleted="router.replace('/tasks')" />
 
       <header class="task-banner">
         <div class="task-summary">

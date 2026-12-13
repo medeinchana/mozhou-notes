@@ -40,6 +40,7 @@ from app.utils.chat_completion import create_chat_completion
 from app.utils.logger import get_logger
 from app.utils.openai_client import build_openai_client
 from app.utils.path_helper import get_data_dir
+from app.utils.task_locks import visual_lock as _lock
 
 logger = get_logger(__name__)
 
@@ -56,14 +57,6 @@ MAX_LONGCAT_VIDEO_SECONDS = 3600
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"',;]+")
-
-_guard = threading.Lock()
-_locks: dict[tuple[str, str], threading.Lock] = {}
-
-
-def _lock(task_id: str, mode: str = "keyframes") -> threading.Lock:
-    with _guard:
-        return _locks.setdefault((task_id, mode), threading.Lock())
 
 
 def _directory(task_id: str, mode: str = "keyframes") -> Path:

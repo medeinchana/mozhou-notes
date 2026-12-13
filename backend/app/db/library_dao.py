@@ -1,5 +1,6 @@
 """笔记库 / 自定义分组的数据访问层。"""
 import os
+import re
 import uuid
 from datetime import datetime
 from functools import lru_cache
@@ -14,6 +15,7 @@ from app.db.models.note_groups import NoteGroup
 from app.db.models.video_tasks import VideoTask
 from app.utils.logger import get_logger
 from app.utils.note_helper import parse_for_response
+from app.utils.task_locks import task_submission_lock
 
 logger = get_logger(__name__)
 
@@ -273,26 +275,60 @@ def delete_by_source(video_id: str, platform: str) -> None:
 
 
 def delete_note(task_id: str) -> None:
-    db = SessionLocal()
-    try:
-        task = db.query(VideoTask).filter(VideoTask.task_id == task_id).first()
-        if not task:
-            raise LookupError("笔记不存在")
-        if task.status not in ("SUCCESS", "FAILED", "PREPARED"):
-            raise ValueError("该任务正在处理，完成后再删除。")
-        db.delete(task)
-        db.commit()
-    finally:
-        db.close()
+    delete_notes([task_id])
 
+
+def _delete_task_rows(db, ids: List[str], group_id: Optional[str] = None) -> None:
+    if any(not re.fullmatch(r"[\w-]+", key) for key in ids):
+        raise ValueError("任务编号无效。")
+    for start in range(0, len(ids), 400):
+        batch = ids[start:start + 400]
+        query = db.query(VideoTask).filter(
+            VideoTask.task_id.in_(batch),
+            VideoTask.status.in_(("SUCCESS", "FAILED", "PREPARED")),
+        )
+        if group_id is not None:
+            query = query.filter(VideoTask.group_id == group_id)
+        if query.delete(synchronize_session=False) == len(batch):
+            continue
+        if len(ids) == 1 and group_id is None:
+            if not db.query(VideoTask.id).filter_by(task_id=ids[0]).first():
+                raise LookupError("笔记不存在")
+            raise ValueError("该任务正在处理，完成后再删除。")
+        raise ValueError("所选任务正在处理或已发生变化，本次未删除。请刷新后重试。")
+
+
+def delete_notes(task_ids: List[str], *, delete_groups: Optional[Dict[str, List[str]]] = None) -> int:
+    """单选和整组任务分别传入。整组按确认时的成员删除，任一组发生变化就回滚。"""
+    if not task_ids and not delete_groups:
+        raise ValueError("请先选择要删除的任务。")
+    standalone = list(dict.fromkeys(task_ids))
+    ids = standalone.copy()
+    with task_submission_lock, SessionLocal.begin() as db:
+        for group_id, members in (delete_groups or {}).items():
+            expected = list(dict.fromkeys(members))
+            _delete_task_rows(db, expected, group_id)
+            ids.extend(expected)
+            remaining = db.query(VideoTask).filter_by(group_id=group_id).exists()
+            folder = db.query(NoteGroup).filter(NoteGroup.id == group_id, ~remaining)
+            if not folder.delete(synchronize_session=False):
+                raise ValueError("文件夹内容已变化，本次未删除。请刷新后重试。")
+        _delete_task_rows(db, standalone)
+
+    # 事务提交后才清理对应文件，不碰同一来源的其他任务和共享媒体。
+    for task_id in ids:
+        _delete_note_files(task_id)
+    return len(ids)
+
+
+def _delete_note_files(task_id: str) -> None:
     had_result = (NOTE_OUTPUT_DIR / f"{task_id}.json").is_file()
     for suffix in (".json", ".request.json", ".status.json", ".prepared.json", ".asr.json", "_audio.json", "_transcript.json", "_transcript.txt", "_markdown.md"):
         path = NOTE_OUTPUT_DIR / f"{task_id}{suffix}"
-        if path.exists():
-            try:
-                path.unlink()
-            except OSError as exc:
-                logger.warning(f"删除笔记文件失败 {path}: {exc}")
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning(f"删除笔记文件失败 {path}: {exc}")
     if had_result:
         from app.services.vector_store import VECTOR_DB_DIR, VectorStoreManager
         if (Path(VECTOR_DB_DIR) / "chroma.sqlite3").is_file():

@@ -19,9 +19,10 @@ import {
   Pencil,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-vue-next'
-import { useLibraryStore, type NoteSummary } from '@/stores/library'
+import { canDeleteTask, useLibraryStore, type NoteSummary } from '@/stores/library'
 import { topicCoverStyle } from '@/utils/topicCover'
 import {
   api,
@@ -37,10 +38,12 @@ import PaginationBar from '@/components/common/PaginationBar.vue'
 import NoteCard from '@/components/common/NoteCard.vue'
 import PlatformBadge from '@/components/common/PlatformBadge.vue'
 import VisualModePicker from '@/components/note/VisualModePicker.vue'
+import DeleteTasksDialog from '@/components/note/DeleteTasksDialog.vue'
 
 const router = useRouter()
 const route = useRoute()
 const library = useLibraryStore()
+const deleteDialog = ref<InstanceType<typeof DeleteTasksDialog>>()
 const scrollRoot = ref<HTMLElement>()
 const inTopic = computed(() => route.query.group !== undefined)
 const currentGroup = computed(() => library.groups.find(group => group.id === route.query.group))
@@ -780,6 +783,17 @@ function statusLabel(status: NoteSummary['status']): string {
                 >
                   <Download :size="15" /> <span class="max-sm:hidden">ZIP</span>
                 </button>
+                <button
+                  v-if="!query.trim() && statusFilter === 'all'"
+                  type="button"
+                  class="flex size-9 items-center justify-center rounded-lg text-muted enabled:hover:bg-red-500/10 enabled:hover:text-red-600 disabled:opacity-45"
+                  :aria-label="`删除文件夹「${group.name}」`"
+                  :disabled="!library.notesOfGroup(group.id).every(canDeleteTask)"
+                  :title="library.notesOfGroup(group.id).every(canDeleteTask) ? '删除文件夹和其中所有任务、笔记' : '文件夹内还有任务正在处理'"
+                  @click="deleteDialog?.open(library.notesOfGroup(group.id), group)"
+                >
+                  <Trash2 :size="15" />
+                </button>
               </div>
               <button v-else type="button" class="h-9 shrink-0 text-xs text-muted hover:text-ink" @click.stop="renamingGroupId = null">取消</button>
             </div>
@@ -861,6 +875,8 @@ function statusLabel(status: NoteSummary['status']): string {
         :page-size="pageSize"
       />
     </div>
+
+    <DeleteTasksDialog ref="deleteDialog" @deleted="inTopic && router.replace('/library')" />
 
     <!-- 帧笺批量配图确认弹窗（对齐《帧笺批量配图确认界面-23.png》） -->
     <Teleport to="body">

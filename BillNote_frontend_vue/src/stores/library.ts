@@ -28,6 +28,10 @@ export interface NoteGroup {
   order: number
 }
 
+export function canDeleteTask(note: NoteSummary) {
+  return note.status === 'done' || note.status === 'failed' || note.status === 'prepared'
+}
+
 interface LibraryState {
   groups: NoteGroup[]
   notes: NoteSummary[]
@@ -203,6 +207,7 @@ export const useLibraryStore = defineStore('library', {
   actions: {
     async load() {
       if (this.loading) return
+      const previousNotes = this.notes
       this.loading = true
       this.error = null
       try {
@@ -218,6 +223,8 @@ export const useLibraryStore = defineStore('library', {
           if (!next.items.length) break
           items.push(...next.items)
         }
+        // 删除期间返回的旧轮询结果不能把任务或文件夹加回来。
+        if (this.notes !== previousNotes) return
         this.groups = groups.map(g => ({ id: g.id, name: g.name, order: g.order }))
         this.notes = items.map(toSummary)
         this.loaded = true
@@ -226,6 +233,19 @@ export const useLibraryStore = defineStore('library', {
       } finally {
         this.loading = false
       }
+    },
+
+    async deleteTasks(ids: string[], folders: Record<string, string[]> = {}) {
+      const groupIds = new Set(Object.keys(folders))
+      const removed = new Set([...ids, ...Object.values(folders).flat()])
+      if (ids.length === 1 && !groupIds.size) {
+        await api.deleteNote(ids[0])
+      } else {
+        const result = await api.deleteNotes(ids, folders)
+        if (result.deleted !== removed.size) throw new Error('删除数量与选择不一致，请重新核对列表。')
+      }
+      this.notes = this.notes.filter(note => !removed.has(note.id))
+      if (groupIds.size) this.groups = this.groups.filter(group => !groupIds.has(group.id))
     },
 
     async createGroup(name: string) {

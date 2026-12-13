@@ -663,7 +663,12 @@ export const api = {
   },
   moveNote: (id: string, groupId: string | null) =>
     request<ApiNote>(`/notes/${id}`, { method: 'PATCH', body: JSON.stringify({ group_id: groupId }) }),
-  deleteNote: (id: string) => request<null>(`/notes/${id}`, { method: 'DELETE' }),
+  deleteNote: (id: string) => request<null>(`/notes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  deleteNotes: (taskIds: string[], deleteGroups: Record<string, string[]>) =>
+    request<{ deleted: number }>('/notes/batch-delete', {
+      method: 'POST',
+      body: JSON.stringify({ task_ids: taskIds, delete_groups: deleteGroups }),
+    }),
 
   listProviders: async () => (await request<ApiProvider[]>('/get_all_providers')).map(provider =>
     provider.id === 'agy' && provider.name === 'Antigravity (AGY)' ? { ...provider, name: 'Antigravity CLI' } : provider,

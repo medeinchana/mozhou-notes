@@ -473,6 +473,104 @@ def test_legacy_delete_requires_a_unique_completed_task_and_cleans_index(library
     assert (tmp_path / "course.mp4").exists()
 
 
+@pytest.mark.parametrize("status", ["FAILED", "PREPARED", "SUCCESS"])
+def test_delete_task_only_cleans_its_own_files(library_db, tmp_path, status):
+    for task_id in ("target", "same-source"):
+        library_dao.upsert_note(task_id, {"video_id": "shared", "status": status})
+        for suffix in (".request.json", ".status.json", "_transcript.json", ".prepared.json", ".json"):
+            (tmp_path / f"{task_id}{suffix}").write_bytes(b"{}")
+    (tmp_path / "shared.mp4").write_bytes(b"video")
+    assert json.loads(library.delete_note("target").body)["code"] == 0
+    assert not list(tmp_path.glob("target*"))
+    assert len(list(tmp_path.glob("same-source*"))) == 5
+    assert (tmp_path / "shared.mp4").read_bytes() == b"video"
+    assert [n["id"] for n in library_dao.list_notes()[0]] == ["same-source"]
+
+
+@pytest.mark.parametrize("status", ["PENDING", "TRANSCRIBING", "SAVING"])
+def test_active_task_cannot_be_deleted(library_db, tmp_path, status):
+    library_dao.upsert_note("course", {"status": status})
+    saved = tmp_path / "course.status.json"
+    saved.write_bytes(b"{}")
+    assert json.loads(library.delete_note("course").body)["code"] == 409
+    assert library_dao.get_note_metadata("course")["status"] == status
+    assert saved.exists()
+
+
+def test_batch_delete_rolls_back_if_any_task_is_busy_missing_or_moved(library_db, tmp_path):
+    group = library_dao.create_group("高数")["id"]
+    ids = [f"task-{i}" for i in range(401)]
+    library_dao.upsert_notes([(key, {"group_id": group}) for key in ids])
+    result = tmp_path / "task-0.json"
+    result.write_bytes(b"{}")
+    library_dao.set_note_status(ids[-1], "PENDING")
+    with pytest.raises(ValueError):
+        library_dao.delete_notes(ids)
+    library_dao.set_note_status(ids[-1], "SUCCESS")
+    library_dao.update_note_group(ids[-1], None)
+    with pytest.raises(ValueError):
+        library_dao.delete_notes([], delete_groups={group: ids})
+    with pytest.raises((LookupError, ValueError)):
+        library_dao.delete_notes([ids[0], "missing"])
+    assert result.exists() and library_dao.list_notes()[1] == 401
+    assert library_dao.list_groups()[0]["count"] == 400
+    assert library_dao.delete_notes(ids) == 401
+    assert not result.exists() and library_dao.list_groups()[0]["count"] == 0
+    assert library_dao.delete_notes([], delete_groups={group: []}) == 0
+    assert library_dao.list_groups() == []
+
+
+def test_folder_delete_refuses_active_visual_job_and_preserves_every_folder(library_db, monkeypatch):
+    from app.services import visual_analysis
+    groups = [library_dao.create_group(name)["id"] for name in ("概论", "实践")]
+    for i, gid in enumerate(groups):
+        library_dao.upsert_note(f"item{i}", {"group_id": gid})
+    data = library.NoteBatchDeleteRequest(task_ids=[], delete_groups={groups[0]: ["item0"], groups[1]: ["item1"]})
+    monkeypatch.setattr(library, "_visual_batch", [{"id": "item1", "status": "queued"}])
+    assert json.loads(library.batch_delete_notes(data).body)["code"] == 409
+    assert json.loads(library.delete_note("item1").body)["code"] == 409
+    monkeypatch.setattr(library, "_visual_batch", [])
+    with visual_analysis._lock("item0", "agent-clips"):
+        assert json.loads(library.batch_delete_notes(data).body)["code"] == 409
+        assert json.loads(library.delete_note("item0").body)["code"] == 409
+    library_dao.upsert_note("late", {"group_id": groups[1]})
+    assert json.loads(library.batch_delete_notes(data).body)["code"] == 409
+    assert library_dao.list_notes()[1] == 3
+    assert len(library_dao.list_groups()) == 2
+
+
+def test_retry_in_progress_cannot_lose_its_task_to_delete(queue_env, tmp_path, monkeypatch):
+    task_id = "00000000-0000-0000-0000-000000000719"
+    request = note_api.VideoRequest(
+        task_id=task_id, video_url="/uploads/file.mp4", platform="local", quality="medium",
+        model_name="model", provider_id="provider",
+    )
+    library_dao.upsert_note(task_id, {"status": "FAILED"})
+    (tmp_path / f"{task_id}.request.json").write_text(request.model_dump_json(), encoding="utf-8")
+    staging, resume = threading.Event(), threading.Event()
+    save = note_api._save_request
+
+    def pause(job):
+        staging.set()
+        assert resume.wait(5)
+        save(job)
+
+    monkeypatch.setattr(note_api, "_save_request", pause)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(note_api.generate_note, request, queue_env)
+        assert staging.wait(5)
+        deletion = pool.submit(library.delete_note, task_id)
+        try:
+            deletion.result(timeout=0.2)
+        except TimeoutError:
+            pass
+        finally:
+            resume.set()
+        assert json.loads(retry.result().body)["code"] == 0
+        assert json.loads(deletion.result().body)["code"] == 409
+    assert library_dao.get_note_metadata(task_id)["status"] == "PENDING"
+
+
 def test_failed_worker_does_not_strand_later_jobs():
     from app.services.task_serial_executor import ConcurrentTaskExecutor
     executor = ConcurrentTaskExecutor(max_workers=1)

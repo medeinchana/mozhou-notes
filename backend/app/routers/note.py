@@ -4,7 +4,6 @@ import os
 import re
 import shutil
 import uuid
-import threading
 from pydantic_core import from_json
 from pathlib import Path
 from typing import List, Optional, Literal
@@ -24,6 +23,7 @@ from app.services.task_status import update_status
 from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import parse_for_response
 from app.utils.response import ResponseWrapper as R
+from app.utils.task_locks import task_submission_lock
 from app.utils.url_parser import extract_video_id, normalize_video_url
 from app.utils.douyin_url import normalize_douyin_url
 from app.validators.video_url_validator import is_supported_video_url
@@ -192,7 +192,6 @@ ALLOWED_UPLOAD_SUFFIXES = frozenset({
 })
 ALLOWED_IMAGE_UPLOAD_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|#%\x00-\x1f]+')
-_retry_submission_lock = threading.Lock()
 
 
 def _sanitize_upload_filename(raw_filename: Optional[str]) -> tuple[str, str]:
@@ -457,7 +456,7 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
             _save_request(job)
 
         if data.task_id:
-            with _retry_submission_lock:
+            with task_submission_lock:
                 existing = get_note(task_id)
                 status_path = Path(NOTE_OUTPUT_DIR) / f"{task_id}.status.json"
                 status = existing and existing.get("status")

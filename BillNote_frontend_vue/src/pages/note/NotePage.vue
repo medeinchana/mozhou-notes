@@ -879,10 +879,9 @@ async function exportNote(format: 'markdown' | 'mindmap' | 'mindmap-png' | 'bund
 }
 
 async function deleteNote() {
-  if (!note.value || !window.confirm('确定删除这篇笔记吗？笔记正文、转写和缓存都会删除。')) return
+  if (!note.value || !window.confirm('确定删除这篇笔记和对应任务吗？正文、转写和任务缓存会一并删除，原始音视频会保留。此操作无法撤销。')) return
   try {
-    await api.deleteNote(note.value.id)
-    await library.load()
+    await library.deleteTasks([note.value.id])
     router.push('/library')
   } catch (e) {
     error.value = e instanceof Error ? e.message : String(e)

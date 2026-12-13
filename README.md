@@ -99,6 +99,6 @@ Set-Location backend
 
 可选的 YuNet 人脸检测权重放在 `backend/app/resources/models/face_detection_yunet_2023mar.onnx`。未配置时仍支持画面变化检测、去重和复核。
 
-## 致谢
+## 许可
 
-基于 [laobi-shike](https://github.com/wyj5114/laobi-shike) 和 [BiliNote](https://github.com/JefferyHcool/BiliNote) 继续开发。保留原项目的 [MIT 许可证](LICENSE) 和 [版权声明](NOTICE.md)。
+本项目采用 [MIT 许可证](LICENSE)。

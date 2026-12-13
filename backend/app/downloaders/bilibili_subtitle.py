@@ -61,17 +61,14 @@ class BilibiliSubtitleFetcher:
             logger.warning(f"view API 返回错误: code={data.get('code')}, msg={data.get('message')}")
             return None
         # 分 P 视频：data.pages[N-1] 对应第 N 集
-        pages = data.get("data", {}).get("pages", [])
+        pages = data.get("data", {}).get("pages") or []
+        if p is not None and not 1 <= p <= max(1, len(pages)):
+            logger.warning(f"未找到第 {p} 集，跳过该字幕来源: bvid={bvid}")
+            return None
         if pages:
-            if p is not None and 1 <= p <= len(pages):
-                cid = pages[p - 1].get("cid")
-                logger.info(f"分 P 视频: bvid={bvid} p={p} 共 {len(pages)} 集, 取第 {p} 集 cid={cid}")
-                return int(cid) if cid else None
-            else:
-                # 没有 p 参数或 p 超出范围，取第 1 集
-                cid = pages[0].get("cid")
-                logger.info(f"非分 P 或 p 无效: bvid={bvid} 取第 1 集 cid={cid}")
-                return int(cid) if cid else None
+            cid = pages[(p or 1) - 1].get("cid")
+            logger.info(f"分 P 视频: bvid={bvid} 共 {len(pages)} 集, 取第 {p or 1} 集 cid={cid}")
+            return int(cid) if cid else None
         # 单集视频
         cid = data.get("data", {}).get("cid")
         return int(cid) if cid else None

@@ -1,28 +1,106 @@
-import json
+import hashlib
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 import re
-from typing import Optional
 
-import chromadb
-from chromadb.config import Settings
+import orjson
+from filelock import FileLock
 
 from app.utils.logger import get_logger
+from app.utils.note_helper import latest_markdown, prose_lines
 from app.utils.path_helper import get_data_dir
 
 logger = get_logger(__name__)
 
 NOTE_OUTPUT_DIR = os.getenv("NOTE_OUTPUT_DIR", "note_results")
 VECTOR_DB_DIR = os.getenv("VECTOR_DB_DIR", "vector_db")
+_client_lock = threading.Lock()
+_model_lock = threading.Lock()
+_index_pool: ThreadPoolExecutor | None = None
+
+
+@contextmanager
+def background_indexing():
+    """仅常驻服务使用独立的索引线程。离线命令返回前要写完索引。"""
+    global _index_pool
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="note-index") as pool:
+        _index_pool = pool
+        try:
+            yield
+        finally:
+            _index_pool = None
+
+
+def refresh_index(task_id: str) -> None:
+    def run():
+        try:
+            VectorStoreManager().index_task(task_id)
+        except Exception as exc:
+            logger.warning("笔记已保存，问答索引更新失败 (task_id=%s): %s", task_id, exc)
+
+    pool = _index_pool
+    if pool is None:
+        run()
+    else:
+        pool.submit(run)
+
+
+@lru_cache(maxsize=1)
+def _embedding_model():
+    # 与 Chroma 默认向量空间一致，复用本地 ONNX 会话，避免为每个来源重新加载权重。
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+    return ONNXMiniLM_L6_V2()
+
+
+def _embed(texts: list[str]):
+    with _model_lock:
+        return _embedding_model()(texts)
+
+
+def _vision_paths(task_id: str):
+    base = Path(get_data_dir()) / "vision" / task_id
+    return (("keyframes", base / "result.json"), ("agent-clips", base / "agent-clips" / "result.json"))
+
+
+def _source_version(task_id: str) -> str | None:
+    if not re.fullmatch(r"[\w-]+", task_id):
+        return None
+    paths = [Path(NOTE_OUTPUT_DIR) / f"{task_id}.json", *(path for _, path in _vision_paths(task_id))]
+    parts = ["v3"]
+    for index, path in enumerate(paths):
+        try:
+            info = path.stat()
+            parts.append(f"{info.st_ino}-{info.st_size}-{info.st_mtime_ns}")
+        except FileNotFoundError:
+            if index == 0:
+                return None
+            parts.append("-")
+    return "/".join(parts)
+
+
+@lru_cache(maxsize=2)
+def _open_client(folder: str):
+    # 仅在第一次问答或索引时加载 Chroma，避免每次打开笔记都初始化客户端。
+    import chromadb
+    from chromadb.config import Settings
+
+    os.makedirs(folder, exist_ok=True)
+    return chromadb.PersistentClient(path=folder, settings=Settings(anonymized_telemetry=False))
 
 
 def _chunk_markdown(markdown: str) -> list[dict]:
     """按 H2/H3 标题拆分 markdown 为语义块。"""
-    sections = re.split(r'(?=^#{2,3}\s)', markdown, flags=re.MULTILINE)
+    lines = markdown.splitlines(keepends=True)
+    starts = [0] + [offset for i, offset in prose_lines(lines) if offset and re.match(r"^#{2,3}\s", lines[i])]
+    starts.append(len(markdown))
     chunks = []
-    for section in sections:
-        section = section.strip()
-        if not section or len(section) < 30:
+    for left, right in zip(starts, starts[1:]):
+        section = markdown[left:right].strip()
+        if not section:
             continue
         heading_match = re.match(r'^(#{2,3})\s+(.+)', section)
         title = heading_match.group(2).strip() if heading_match else "intro"
@@ -33,10 +111,15 @@ def _chunk_markdown(markdown: str) -> list[dict]:
     return chunks
 
 
-def _chunk_transcript(segments: list[dict], window_size: int = 15, overlap: int = 3) -> list[dict]:
+def _chunk_transcript(segments: list[dict], window_size: int = 15, overlap: int = 3, *, full_text: str = "") -> list[dict]:
     """将转录 segments 按滑动窗口分组。"""
     if not segments:
-        return []
+        # 无时间轴的课堂转写仍可检索，不生成虚假的时间定位。
+        text = (full_text or "").strip()
+        return [
+            {"text": text[i:i + 300], "metadata": {"source_type": "transcript"}}
+            for i in range(0, len(text), 260) if i == 0 or len(text) - i > 40
+        ]
     chunks = []
     step = max(window_size - overlap, 1)
     for i in range(0, len(segments), step):
@@ -131,17 +214,12 @@ def _chunk_vision(task_id: str) -> list[dict]:
     ):
         return []
 
-    vision_base = Path(get_data_dir()) / "vision" / task_id
-    sources = (
-        ("keyframes", vision_base / "result.json"),
-        ("agent-clips", vision_base / "agent-clips" / "result.json"),
-    )
     chunks: list[dict] = []
-    for mode, result_path in sources:
+    for mode, result_path in _vision_paths(task_id):
         if not result_path.is_file():
             continue
         try:
-            payload = json.loads(result_path.read_text(encoding="utf-8"))
+            payload = orjson.loads(result_path.read_bytes())
         except Exception as exc:
             logger.warning(f"读取画面识别结果失败，跳过索引 ({result_path}): {exc}")
             continue
@@ -198,61 +276,58 @@ class VectorStoreManager:
     """基于 ChromaDB 的笔记向量存储管理器。"""
 
     def __init__(self):
-        os.makedirs(VECTOR_DB_DIR, exist_ok=True)
-        self._client = chromadb.PersistentClient(
-            path=VECTOR_DB_DIR,
-            settings=Settings(anonymized_telemetry=False),
-        )
+        with _client_lock:
+            self._client = _open_client(os.path.abspath(VECTOR_DB_DIR))
 
     def _collection_name(self, task_id: str) -> str:
-        """ChromaDB collection 名称：直接使用 task_id（UUID 格式合法）。"""
-        return task_id
+        if re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{1,60}[a-zA-Z0-9]", task_id):
+            return task_id
+        return "note-" + hashlib.sha256(task_id.encode()).hexdigest()[:32]
 
     def index_task(self, task_id: str) -> None:
-        """读取笔记结果并建立向量索引。"""
-        result_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.json")
-        if not os.path.exists(result_path):
-            logger.warning(f"笔记文件不存在，跳过索引: {result_path}")
-            return
+        """只计算新增或变动的内容，全部写入后才发布版本并移除旧片段。"""
+        name = self._collection_name(task_id)
+        with FileLock(Path(VECTOR_DB_DIR) / ".locks" / f"{name}.lock"):
+            version = _source_version(task_id)
+            if version is None:
+                return
+            collection = self._client.get_or_create_collection(name=name, metadata={"hnsw:space": "cosine"})
+            if (collection.metadata or {}).get("version") == version:
+                return
+            note = orjson.loads((Path(NOTE_OUTPUT_DIR) / f"{task_id}.json").read_bytes())
+            transcript = note.get("transcript") or {}
+            chunks = (
+                _build_meta_chunk(note.get("audio_meta") or {})
+                + _chunk_markdown(latest_markdown(note.get("markdown")))
+                + _chunk_transcript(transcript.get("segments") or [], full_text=transcript.get("full_text") or "")
+                + _chunk_vision(task_id)
+            )
+            if not chunks:
+                logger.warning("笔记内容为空，跳过索引: %s", task_id)
+                return
 
-        with open(result_path, "r", encoding="utf-8") as f:
-            note_data = json.load(f)
-
-        markdown = note_data.get("markdown", "")
-        transcript = note_data.get("transcript", {})
-        segments = transcript.get("segments", [])
-
-        audio_meta = note_data.get("audio_meta", {})
-
-        meta_chunks = _build_meta_chunk(audio_meta)
-        md_chunks = _chunk_markdown(markdown)
-        tr_chunks = _chunk_transcript(segments)
-        vision_chunks = _chunk_vision(task_id)
-        all_chunks = meta_chunks + md_chunks + tr_chunks + vision_chunks
-
-        if not all_chunks:
-            logger.warning(f"笔记内容为空，跳过索引: {task_id}")
-            return
-
-        col_name = self._collection_name(task_id)
-
-        # 删除旧 collection（幂等）
-        try:
-            self._client.delete_collection(col_name)
-        except Exception:
-            pass
-
-        collection = self._client.create_collection(
-            name=col_name,
-            metadata={"hnsw:space": "cosine"},
-        )
-
-        documents = [c["text"] for c in all_chunks]
-        metadatas = [c["metadata"] for c in all_chunks]
-        ids = [f"{task_id}_{i}" for i in range(len(all_chunks))]
-
-        collection.add(documents=documents, metadatas=metadatas, ids=ids)
-        logger.info(f"向量索引完成: task_id={task_id}, chunks={len(all_chunks)}")
+            # 内容和来源元数据一起构成 ID。重写笔记时，原有的转录和画面仍然可以复用。
+            by_id = {hashlib.sha256(orjson.dumps(chunk)).hexdigest(): chunk for chunk in chunks}
+            existing = set(collection.get(include=[])["ids"])
+            missing = [key for key in by_id if key not in existing]
+            for start in range(0, len(missing), 32):
+                ids = missing[start:start + 32]
+                documents = [by_id[key]["text"] for key in ids]
+                collection.upsert(
+                    ids=ids, documents=documents, embeddings=_embed(documents),
+                    metadatas=[by_id[key]["metadata"] for key in ids],
+                )
+            if _source_version(task_id) != version:
+                return  # 正文或画面在计算期间有更新，不能发布过期版本
+            obsolete = list(existing.difference(by_id))
+            for start in range(0, len(obsolete), 500):
+                collection.delete(ids=obsolete[start:start + 500])
+            metadata = {"version": version}
+            for chunk in by_id.values():
+                source = chunk["metadata"]["source_type"]
+                metadata[source] = metadata.get(source, 0) + 1
+            collection.modify(metadata=metadata)
+            logger.info("向量索引完成: task_id=%s, chunks=%s, changed=%s", task_id, len(by_id), len(missing))
 
     def _parse_results(self, results: dict) -> list[dict]:
         """将 ChromaDB query 结果转换为 chunk 列表。"""
@@ -268,57 +343,48 @@ class VectorStoreManager:
         return chunks
 
     def query(self, task_id: str, query_text: str, n_results: int = 8) -> list[dict]:
-        """
-        按固定配额从各来源检索：meta 1 条、markdown 2 条、transcript 3 条、vision 2 条，
-        确保四类来源均可被召回。
-        """
-        col_name = self._collection_name(task_id)
+        """问题只编码一次。优先覆盖各来源，再补充命中的笔记、口述与画面。"""
+        version = _source_version(task_id)
+        if not version or n_results <= 0 or not query_text.strip():
+            return []
         try:
-            collection = self._client.get_collection(col_name)
-        except Exception:
-            logger.warning(f"Collection 不存在: {col_name}")
+            collection = self._client.get_collection(self._collection_name(task_id))
+            counts = collection.metadata or {}
+            if counts.get("version") != version:
+                return []
+            vector = _embed([query_text])
+            if n_results < 4:
+                return self._parse_results(collection.query(query_embeddings=vector, n_results=n_results))
+            quotas = {}
+            for source in ("markdown", "transcript", "vision", "meta", "transcript", "markdown", "vision", "transcript"):
+                if quotas.get(source, 0) < counts.get(source, 0):
+                    quotas[source] = quotas.get(source, 0) + 1
+                if sum(quotas.values()) >= n_results:
+                    break
+            results = []
+            for source, limit in quotas.items():
+                matches = collection.query(query_embeddings=vector, n_results=limit, where={"source_type": source})
+                results.extend(self._parse_results(matches))
+            return results
+        except Exception as exc:
+            logger.warning("向量检索不可用 (task_id=%s): %s", task_id, exc)
             return []
 
-        all_chunks = []
-
-        # 每种来源的配额
-        quotas = {"meta": 1, "markdown": 2, "transcript": 3, "vision": 2}
-
-        for source_type, quota in quotas.items():
-            try:
-                existing = collection.get(where={"source_type": source_type}, include=[])
-                available = len(existing.get("ids") or [])
-                if available <= 0:
-                    continue
-                results = collection.query(
-                    query_texts=[query_text],
-                    n_results=min(quota, available),
-                    where={"source_type": source_type},
-                )
-                all_chunks.extend(self._parse_results(results))
-            except Exception:
-                pass
-
-        return all_chunks
-
     def delete_index(self, task_id: str) -> None:
-        """删除指定任务的向量索引。"""
-        col_name = self._collection_name(task_id)
-        try:
-            self._client.delete_collection(col_name)
-            logger.info(f"已删除向量索引: {task_id}")
-        except Exception:
-            pass
+        name = self._collection_name(task_id)
+        with FileLock(Path(VECTOR_DB_DIR) / ".locks" / f"{name}.lock"):
+            try:
+                self._client.delete_collection(name)
+            except Exception as exc:
+                logger.debug("未删除向量索引 (task_id=%s): %s", task_id, exc)
 
     def is_indexed(self, task_id: str) -> bool:
-        """检查指定任务是否已建立完整索引（含 meta 信息）。"""
-        col_name = self._collection_name(task_id)
+        """笔记和画面两个来源都必须仍是已发布版本。"""
+        version = _source_version(task_id)
+        if not version:
+            return False
         try:
-            col = self._client.get_collection(col_name)
-            if col.count() == 0:
-                return False
-            # 检查是否包含 meta chunk，旧索引可能缺失
-            meta = col.get(where={"source_type": "meta"}, limit=1)
-            return len(meta["ids"]) > 0
+            collection = self._client.get_collection(self._collection_name(task_id))
+            return (collection.metadata or {}).get("version") == version
         except Exception:
             return False

@@ -359,6 +359,7 @@ class DouyinDownloader(Downloader):
                     downloaded = download_gallery_post(
                         gallery_post,
                         dest_dir=gallery_dir,
+                        cookie=cookie or None,
                     )
                     first_img = downloaded.items[0].image_path if downloaded.items else downloaded.manifest_path
                     share_info['_downloaded_gallery'] = downloaded

@@ -1,6 +1,7 @@
 import os
 from contextlib import asynccontextmanager
 
+import httpx
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -15,6 +16,7 @@ from app.exceptions.exception_handlers import register_exception_handlers
 # from app.db.model_dao import init_model_table
 # from app.db.provider_dao import init_provider_table
 from app.utils.logger import get_logger
+from app.utils.response import accepts_gzip
 from app.utils.path_helper import get_data_dir
 from app import create_app
 from app.routers import agent as agent_router
@@ -22,6 +24,7 @@ from app.routers import companion as companion_router
 from app.routers import obsidian as obsidian_router
 from app.services.companion_manager import CompanionManager, is_loopback_host
 from app.services.transcriber_config_manager import TranscriberConfigManager
+from app.services.vector_store import background_indexing
 from events import register_handler
 from ffmpeg_helper import ensure_ffmpeg_or_raise
 
@@ -53,6 +56,9 @@ async def lifespan(app: FastAPI):
 
         logger.info("[startup 2/5] init_db() — 初始化 SQLite 数据库")
         init_db()
+        from app.db.library_dao import NOTE_OUTPUT_DIR
+        from app.services.task_recovery import recover_transcriptions, worker_guard
+        recover_transcriptions()
 
         logger.info("[startup 3/5] TranscriberConfigManager — 读取转写器配置")
         # 转写器不再在启动时强制初始化，而是在首次生成笔记时按需创建。
@@ -71,14 +77,17 @@ async def lifespan(app: FastAPI):
         from app.services.proxy_config_manager import ProxyConfigManager
         _proxy = ProxyConfigManager().apply_to_env()
         if _proxy:
-            logger.info(f"           已应用全局代理到环境变量: {_proxy}")
+            logger.info("           已应用全局代理到环境变量")
 
         logger.info("[startup 5/5] 启动完成，等待请求")
     except Exception:
         logger.exception("[startup FAILED] 后端启动期异常，详见堆栈；容器会退出并由 restart 策略决定是否重试")
         raise
 
-    yield
+    with worker_guard(NOTE_OUTPUT_DIR), background_indexing():
+        async with httpx.AsyncClient(timeout=10.0) as image_client:
+            app.state.image_client = image_client
+            yield
 
 app = create_app(lifespan=lifespan)
 app.include_router(agent_router.router, prefix="/api")
@@ -94,6 +103,24 @@ CORS_ORIGIN_REGEX = (
     r"|^https?://tauri\.localhost$"
     r"|^https://appassets\.androidplatform\.net$"
 )
+
+
+class WorkbenchGZipMiddleware(GZipMiddleware):
+    """对 JSON 和文本压缩，视频拖动、已压缩图片与 ZIP 保留原始字节。"""
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and (
+            scope["path"].startswith(("/media/", "/uploads/", static_path + "/", "/api/image_proxy"))
+            or scope["path"] in ("/api/notes/export", "/api/obsidian/bundle")
+            or any(name == b"range" for name, _ in scope["headers"])
+            or not accepts_gzip(scope)
+        ):
+            return await self.app(scope, receive, send)
+        return await super().__call__(scope, receive, send)
+
+
+# 在 HTTP 包装器将响应转为流之前判断体积，短轮询无需压缩。
+app.add_middleware(WorkbenchGZipMiddleware, minimum_size=1000, compresslevel=3)
 
 
 @app.middleware("http")
@@ -121,7 +148,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-app.add_middleware(GZipMiddleware, minimum_size=1000)
 register_exception_handlers(app)
 app.mount(static_path, StaticFiles(directory=static_dir), name="static")
 app.mount("/uploads", StaticFiles(directory=uploads_dir), name="uploads")
@@ -137,6 +163,6 @@ app.mount("/media", StaticFiles(directory=get_data_dir()), name="media")
 
 if __name__ == "__main__":
     port = int(os.getenv("BACKEND_PORT", 8483))
-    host = os.getenv("BACKEND_HOST", "127.0.0.1")
+    host = os.getenv("BACKEND_HOST", "0.0.0.0")
     logger.info(f"Starting server on {host}:{port}")
     uvicorn.run(app, host=host, port=port, reload=False)

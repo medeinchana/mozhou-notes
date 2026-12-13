@@ -2,10 +2,10 @@ import threading
 from enum import Enum
 from typing import Optional
 
+from app.transcriber.aliyun import AliyunTranscriber
 from app.transcriber.bcut import BcutTranscriber
 from app.transcriber.funasr_transcriber import FunASRTranscriber, normalize_hotwords
 from app.transcriber.groq import GroqTranscriber
-from app.transcriber.kuaishou import KuaishouTranscriber
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -14,7 +14,7 @@ logger = get_logger(__name__)
 class TranscriberType(str, Enum):
     FUNASR = "funasr"
     BCUT = "bcut"
-    KUAISHOU = "kuaishou"
+    ALIYUN = "aliyun"
     GROQ = "groq"
 
 
@@ -24,7 +24,7 @@ logger.info("初始化转录服务提供器")
 _transcribers = {
     TranscriberType.FUNASR: None,
     TranscriberType.BCUT: None,
-    TranscriberType.KUAISHOU: None,
+    TranscriberType.ALIYUN: None,
     TranscriberType.GROQ: None,
 }
 
@@ -81,8 +81,8 @@ def get_bcut_transcriber():
     return _init_transcriber(TranscriberType.BCUT, BcutTranscriber)
 
 
-def get_kuaishou_transcriber():
-    return _init_transcriber(TranscriberType.KUAISHOU, KuaishouTranscriber)
+def get_aliyun_transcriber():
+    return _init_transcriber(TranscriberType.ALIYUN, AliyunTranscriber)
 
 
 def get_transcriber(
@@ -95,7 +95,7 @@ def get_transcriber(
     获取指定类型的转录器实例。
 
     参数:
-        transcriber_type: 支持 "funasr", "bcut", "kuaishou", "groq"
+        transcriber_type: 支持 "funasr", "bcut", "aliyun", "groq"
         model_size: 向后兼容保留参数（FunASR 忽略此参数）
         device: 设备类型（如 cuda / cpu），仅 FunASR 使用
         hotwords: 全局热词（为空格分隔字符串；传 None 时自动从 TranscriberConfigManager 读取）
@@ -115,8 +115,8 @@ def get_transcriber(
     if transcriber_enum == TranscriberType.BCUT:
         return get_bcut_transcriber()
 
-    if transcriber_enum == TranscriberType.KUAISHOU:
-        return get_kuaishou_transcriber()
+    if transcriber_enum == TranscriberType.ALIYUN:
+        return get_aliyun_transcriber()
 
     if transcriber_enum == TranscriberType.GROQ:
         return get_groq_transcriber()

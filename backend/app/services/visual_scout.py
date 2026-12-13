@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import glob
+import hashlib
 import json
 import math
 import os
@@ -16,8 +17,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
+from filelock import FileLock
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
+from app.services.material_cache import atomic_json, digest, file_signature
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -631,6 +634,31 @@ def extract_hd_frame(ffmpeg: str, video_path: Path, sec: float, dest: Path) -> b
     return proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
+def _restore_scout(record: dict, target: Path) -> dict:
+    # 不复用其他笔记的绝对路径。即使源笔记被清理，当前笔记的图片仍然可读。
+    task = record["task"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", task):
+        raise ValueError("无效来源任务")
+    source = target.parent / task
+    scout = record["scout"]
+    frames = {f["id"]: f for f in scout["frames"]}
+    for item in scout["frames"] + scout["sheets"]:
+        rel = item["rel_path"]
+        if not re.fullmatch(r"(frames/kf-[0-9-]+|sheets/sheet-[0-9]+)\.jpg", rel):
+            raise ValueError("无效关键帧路径")
+        data = (source / rel).read_bytes()
+        if hashlib.sha256(data).hexdigest() != record["checksums"][rel]:
+            raise ValueError("关键帧文件已变化")
+        dest = target / rel
+        if source != target:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        item["path"] = str(dest)
+    for sheet in scout["sheets"]:
+        sheet["frames"] = [frames[f["id"]] for f in sheet["frames"]]
+    return scout
+
+
 def scout_video(
     video_path: Path,
     output_dir: Path,
@@ -640,6 +668,35 @@ def scout_video(
     course_detail: bool = False,
     segments: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    video, target = Path(video_path), Path(output_dir)
+    options = dict(max_frames=max_frames, workers=workers, course_detail=course_detail, segments=segments)
+    if target.parent.name != "vision" or not video.is_file():
+        return _extract_scout(video, target, **options)
+    bounds = [(s.get("start"), s.get("end")) for s in segments or [] if isinstance(s, dict)] if course_detail else []
+    key = digest("scout-v1", str(target.parent.resolve()), file_signature(video), max_frames, course_detail, bounds)
+    index = Path(os.getenv("NOTE_OUTPUT_DIR", "note_results")) / ".materials" / f"{key}.frames.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(index.with_suffix(".lock")):
+        scout = None
+        if index.is_file():
+            try:
+                record = json.loads(index.read_bytes())
+                scout = _restore_scout(record, target)
+                checksums = record["checksums"]
+            except (OSError, TypeError, ValueError, KeyError):
+                logger.info("关键帧缓存已失效，将重新抽帧")
+        if scout is None:
+            scout = _extract_scout(video, target, **options)
+            if scout["stats"].get("scan_incomplete"):
+                return scout
+            checksums = {f["rel_path"]: hashlib.sha256(Path(f["path"]).read_bytes()).hexdigest()
+                         for f in scout["frames"] + scout["sheets"]}
+        scout["cache_key"] = digest(key, checksums)
+        atomic_json(index, {"task": target.name, "scout": scout, "checksums": checksums})
+        return scout
+
+
+def _extract_scout(video_path, output_dir, *, max_frames, workers, course_detail, segments):
     """一站式本地视觉侦察：并行快抽 -> 去黑/去糊/去静帧/YuNet人脸降权 -> 保存单帧与 2×2 拼图。"""
     video_path = Path(video_path)
     output_dir = Path(output_dir)
@@ -705,7 +762,9 @@ def scout_video(
             )
 
         selected, stats = filter_and_select_candidates(candidates, target_frames=target_frames)
-        stats["change_points"] = len(changes)
+        stats["change_points"] = len(changes or [])
+        if changes is None:
+            stats["scan_incomplete"] = True
         if not selected:
             raise RuntimeError("过滤后未保留有效关键帧。")
 
@@ -853,14 +912,15 @@ def detect_scene_timestamps(
     *,
     duration: float,
     timeout: int = 45,
-) -> List[float]:
-    """只读取相邻采样画面的变化区域与时间，兼顾单个字段变化和整页切换。"""
+) -> Optional[List[float]]:
+    """扫描失败返回 None，区别于成功扫描后没有画面变化。"""
     ffmpeg = find_media_tool("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("未找到 ffmpeg，无法检测场景切换。")
     # 长课只快扫编码关键帧。无可用变化时仍有均匀采样和静默段采样。
     interval = max(0.32, duration / 1800)
-    fast_seek = ["-skip_frame", "nokey"] if duration > 600 else []
+    # 在解码前丢弃非关键帧，避免部分 AV1 解码器仍逐帧解码整节课。
+    fast_seek = ["-discard", "nokey"] if duration > 600 else []
     filters = (
         f"setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.4f})',"
         "scale=640:360:flags=fast_bilinear,format=gray,tblend=all_mode=difference,"
@@ -880,10 +940,10 @@ def detect_scene_timestamps(
         )
     except subprocess.TimeoutExpired:
         logger.warning("场景切换检测超时，跳过场景辅助时间戳。")
-        return []
+        return None
     if completed.returncode != 0:
         logger.warning(f"场景切换检测返回非零状态，跳过: {completed.stderr[:200]}")
-        return []
+        return None
     times = sorted({
         round(float(ts), 3) for ts, width, height in CHANGE_RE.findall(completed.stdout)
         if int(width) >= 3 and int(height) >= 3 and 0 < float(ts) < duration

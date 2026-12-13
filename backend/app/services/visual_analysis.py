@@ -22,6 +22,8 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 import uuid
 
+from filelock import FileLock
+
 from app.gpt.cli_agent_provider import (
     CliAgentProvider,
     is_cli_agent_provider,
@@ -29,6 +31,7 @@ from app.gpt.cli_agent_provider import (
     resolve_cli_kind,
 )
 from app.services import visual_scout
+from app.services.material_cache import atomic_json, digest
 from app.services.visual_config_manager import (
     LONGCAT_DEFAULT_MODEL,
     VisualConfigManager,
@@ -692,6 +695,39 @@ def _run_keyframes_mode(
     segments: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     scout = visual_scout.scout_video(video, directory, course_detail=course_detail, segments=segments)
+    # 仅复用完全相同的帧和视觉服务。观察记录使用相对路径，正文仍按本次任务重新排版。
+    if not scout.get("cache_key"):
+        notes = _read_frames(scout, directory, endpoint, course_detail)
+        _write_jsonl(directory / "visual_notes.jsonl", notes)
+        return notes, scout
+    key = digest("vision", ENGINE_VERSION, scout["cache_key"], endpoint.get("provider_id"),
+                 endpoint.get("base_url"), endpoint["model_name"], course_detail)
+    index = Path(os.getenv("NOTE_OUTPUT_DIR", "note_results")) / ".materials" / f"{key}.vision.json"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(index.with_suffix(".lock")):
+        notes = None
+        if index.is_file():
+            try:
+                ref = json.loads(index.read_bytes())
+                if re.fullmatch(r"[A-Za-z0-9-]+", ref["task"]):
+                    raw = (directory.parent / ref["task"] / "visual_notes.jsonl").read_bytes()
+                    if hashlib.sha256(raw).hexdigest() == ref["sha256"]:
+                        notes = [json.loads(line) for line in raw.splitlines()]
+                        scout["stats"].update(ref["stats"])
+            except (OSError, ValueError, KeyError, TypeError):
+                logger.info("画面观察缓存已失效，将重新识别")
+        if not notes:
+            notes = _read_frames(scout, directory, endpoint, course_detail)
+        target = directory / "visual_notes.jsonl"
+        _write_jsonl(target, notes)
+        stats = scout["stats"]
+        if stats.get("detail_requested") == stats.get("detail_reviewed"):
+            atomic_json(index, {"task": task_id, "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+                                "stats": stats})
+        return notes, scout
+
+
+def _read_frames(scout, directory, endpoint, course_detail):
     sheets = scout["sheets"]
     all_frames = scout["frames"]
     if not sheets or not all_frames:
@@ -764,7 +800,7 @@ def _run_keyframes_mode(
     if not any(n.get(k) for n in all_notes for k in ("screen_text", "visible_facts", "actions", "shot_notes")):
         raise ValueError("视觉模型未提取出任何有效的画面观察记录。")
     all_notes.sort(key=lambda n: (n["timestamp_ms"], n["frame_id"]))
-    return all_notes, scout
+    return all_notes
 
 
 # ---------------------------------------------------------------------------
@@ -1176,7 +1212,7 @@ def _run_agent_clips_mode(
     longcat_key: str,
 ) -> Dict[str, Any]:
     duration = visual_scout.probe_duration(video)
-    scene_times = visual_scout.detect_scene_timestamps(video, duration=duration)
+    scene_times = visual_scout.detect_scene_timestamps(video, duration=duration) or []
 
     sel_prompt = _build_clip_selection_prompt(
         segments=selection["segments"],
@@ -1362,6 +1398,8 @@ def run_reserved(
         }
         selection: Optional[Dict[str, Any]] = None
         segments = None
+        if mode == "keyframes":
+            fingerprint["service"] = digest(endpoint.get("provider_id"), endpoint.get("base_url"))
         if mode == "keyframes" and course_detail:
             fingerprint["course_detail"] = True
             segments = (transcript or {}).get("segments") or []
@@ -1379,7 +1417,8 @@ def run_reserved(
         if cache.exists():
             try:
                 saved = json.loads(cache.read_text(encoding="utf-8"))
-                if saved.get("source") == fingerprint and saved.get("status") == "done":
+                if (saved.get("source") == fingerprint and saved.get("status") == "done"
+                        and not (saved.get("scout_stats") or {}).get("scan_incomplete")):
                     _write(directory / "state.json", saved)
                     return saved
             except Exception:
@@ -1387,7 +1426,6 @@ def run_reserved(
 
         if mode == "keyframes":
             notes, scout = _run_keyframes_mode(video, directory, task_id, endpoint, course_detail, segments)
-            _write_jsonl(directory / "visual_notes.jsonl", notes)
             markdown = _render(notes, directory, task_id, mode="keyframes", model_name=active_model)
             data_root = Path(get_data_dir()).resolve()
             frame_urls = []

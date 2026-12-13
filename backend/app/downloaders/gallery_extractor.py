@@ -1350,6 +1350,7 @@ def _fetch_binary_to_file(
     stem: str,
     *,
     referer: str,
+    cookie: Optional[str],
     proxy: Optional[str],
     ext_detector: Callable[[bytes], Optional[str]],
 ) -> Tuple[Path, int]:
@@ -1359,6 +1360,8 @@ def _fetch_binary_to_file(
     }
     if referer:
         headers["Referer"] = referer
+    if cookie:
+        headers["Cookie"] = cookie
     proxies = {"http": proxy, "https": proxy} if proxy else None
 
     with requests.get(
@@ -1418,6 +1421,7 @@ def _download_single_gallery_item(
     index_zero: int,
     dest_dir: Path,
     *,
+    cookie: Optional[str],
     proxy: Optional[str],
 ) -> Tuple[Optional[DownloadedGalleryItem], int]:
     item = post.items[index_zero]
@@ -1441,6 +1445,7 @@ def _download_single_gallery_item(
                         dest_dir,
                         stem,
                         referer=post.referer,
+                        cookie=cookie,
                         proxy=proxy,
                         ext_detector=detect_image_ext,
                     )
@@ -1485,6 +1490,7 @@ def _download_single_gallery_item(
                         dest_dir,
                         f"{stem}_live",
                         referer=post.referer,
+                        cookie=cookie,
                         proxy=proxy,
                         ext_detector=detect_video_ext,
                     )
@@ -1530,6 +1536,7 @@ def download_gallery_post(
     post: GalleryPost,
     dest_dir: Optional[Path] = None,
     *,
+    cookie: Optional[str] = None,
     proxy: Optional[str] = None,
     require_images: bool = True,
 ) -> DownloadedGallery:
@@ -1544,13 +1551,13 @@ def download_gallery_post(
         workers = max(1, min(GALLERY_PARALLEL, len(post.items)))
         if workers == 1:
             results = [
-                _download_single_gallery_item(post, idx, target_dir, proxy=proxy)
+                _download_single_gallery_item(post, idx, target_dir, cookie=cookie, proxy=proxy)
                 for idx in range(len(post.items))
             ]
         else:
             with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gallery-dl") as pool:
                 futures = [
-                    pool.submit(_download_single_gallery_item, post, idx, target_dir, proxy=proxy)
+                    pool.submit(_download_single_gallery_item, post, idx, target_dir, cookie=cookie, proxy=proxy)
                     for idx in range(len(post.items))
                 ]
                 results = [f.result() for f in futures]

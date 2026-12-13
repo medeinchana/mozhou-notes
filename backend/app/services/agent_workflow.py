@@ -2,7 +2,7 @@
 
 Provides a true zero-LLM, zero-nested-subprocess local preparation pipeline:
   1. `prepare_note_materials(...)`:
-     Download media -> FunASR transcription -> timestamped `_transcript.txt` ->
+     Download media -> subtitles or configured transcription -> timestamped `_transcript.txt` ->
      local FFmpeg + Laplacian + static-dedupe + YuNet 2×2 Contact Sheets (`visual_scout.scout_video`) ->
      save manifest & mark task `PREPARED` (without downgrading already-`SUCCESS` notes).
   2. Host AGY / Codex directly reads `_transcript.txt` and inspects `2×2` Contact Sheets via native
@@ -26,6 +26,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import unquote, urlparse
 import uuid
 
+from pydantic_core import from_json
+
 from app.db import library_dao
 from app.enmus.note_enums import DownloadQuality
 from app.downloaders.local_downloader import AUDIO_SUFFIXES
@@ -34,6 +36,8 @@ from app.gpt.prompt_builder import get_style_format, load_note_skill
 from app.models.audio_model import AudioDownloadResult
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
 from app.services import visual_analysis, visual_scout
+from app.services.material_cache import reuse_materials
+from app.utils.atomic_file import atomic_json as _atomic_write_json, atomic_text as _atomic_write_text
 from app.services.note import (
     NoteGenerator as _RealNoteGenerator,
     _call_with_section,
@@ -106,29 +110,11 @@ def _frontend_note_url(task_id: str) -> str:
     return f"http://localhost:{port}/#/notes/{task_id}"
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _atomic_write_json(path: Path, payload: Any) -> None:
-    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
-
-
 def _read_json_if_exists(path: Path) -> Optional[Dict[str, Any]]:
     if not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = from_json(path.read_bytes())
         return data if isinstance(data, dict) else None
     except Exception as exc:
         logger.warning(f"读取 JSON 文件失败 ({path}): {exc}")
@@ -304,14 +290,8 @@ def _transcript_from_dict(data: Dict[str, Any]) -> Optional[TranscriptResult]:
     )
 
 
-def _create_note_generator(*, need_transcriber: bool, suppress_status: bool = False) -> Any:
-    if not need_transcriber and NoteGenerator is _RealNoteGenerator:
-        gen = NoteGenerator.__new__(NoteGenerator)
-        gen.video_path = None
-        gen.video_img_urls = []
-        gen.transcriber = None
-    else:
-        gen = NoteGenerator()
+def _create_note_generator(*, suppress_status: bool = False) -> Any:
+    gen = NoteGenerator()
     if suppress_status:
         gen._update_status = lambda *args, **kwargs: None  # type: ignore[method-assign]
     return gen
@@ -407,7 +387,7 @@ def prepare_note_materials(
     group_id: Optional[str] = None,
     illustrated: bool = True,
 ) -> Dict[str, Any]:
-    """100% 本地确定性备料（零 LLM 调用、零嵌套 CLI 子进程）。
+    """整理字幕与画面，缺少字幕时使用工作台选择的在线或本地引擎。
 
     支持新链接/本地文件备料，也支持对已有 `task_id` 复用缓存并补充抽取 2×2 拼图与高清关键帧。
     """
@@ -421,7 +401,7 @@ def prepare_note_materials(
     is_existing_id = bool(task_id and str(task_id).strip())
     resolved_task_id = _validate_task_id(task_id) if is_existing_id else str(uuid.uuid4())
 
-    existing_note = library_dao.get_note(resolved_task_id)
+    existing_note = library_dao.get_note_metadata(resolved_task_id)
     existing_req = _read_json_if_exists(note_dir / f"{resolved_task_id}.request.json") or {}
     existing_note_json = _read_json_if_exists(note_dir / f"{resolved_task_id}.json") or {}
     existing_prepared = _read_json_if_exists(note_dir / f"{resolved_task_id}.prepared.json") or {}
@@ -467,6 +447,11 @@ def prepare_note_materials(
         else:
             raise ValueError("请提供视频链接、本地文件路径或已存在的 task_id")
 
+    if existing_req:
+        if raw_source and existing_req.get("video_url") and video_url != existing_req["video_url"]:
+            raise ValueError("继续已有任务请保留原链接，更换来源请新建任务。")
+        if cleaned_section and parse_section(cleaned_section) != parse_section(existing_req.get("section")):
+            raise ValueError("继续已有任务请保留原时间范围，更换范围请新建任务。")
     if not cleaned_section:
         cleaned_section = str(existing_req.get("section") or existing_prepared.get("section") or "").strip() or None
 
@@ -516,109 +501,128 @@ def prepare_note_materials(
             logger.warning(f"备料占位入库失败 (task_id={resolved_task_id}): {exc}")
 
     try:
+        # 新任务在耗时步骤前保存来源，断网或重启后仅凭 task_id 即可继续。
+        request_snapshot = {
+            **existing_req,
+            "task_id": resolved_task_id,
+            "video_url": video_url or existing_req.get("video_url") or "",
+            "platform": resolved_platform,
+            "quality": quality_enum.value,
+            "style": resolved_style,
+            "section": cleaned_section,
+            "group_id": effective_group_id,
+            "image_recognition": bool(illustrated),
+            "visual_mode": existing_req.get("visual_mode") or "keyframes",
+            "model_name": existing_req.get("model_name") or "",
+            "provider_id": existing_req.get("provider_id") or "",
+        }
+        if not existing_req and not was_already_success and video_url:
+            _atomic_write_json(note_dir / f"{resolved_task_id}.request.json", request_snapshot)
         _set_status(
             TaskStatus.PARSING,
             message="正在解析图文链接与已有缓存…" if initial_kind in ("article", "gallery") else "正在解析链接与检测已有缓存…",
             content_kind=initial_kind,
         )
 
-        # 1. 优先复用已有转写缓存（_transcript.json 或已有 {task_id}.json）
-        transcript: Optional[TranscriptResult] = None
-        cached_tr_dict = _read_json_if_exists(transcript_cache_file)
-        if cached_tr_dict:
-            transcript = _transcript_from_dict(cached_tr_dict)
-        if transcript is None and isinstance(existing_note_json.get("transcript"), dict):
-            transcript = _transcript_from_dict(existing_note_json["transcript"])
-            if transcript is not None:
-                _atomic_write_json(transcript_cache_file, asdict(transcript))
-
-        # 同样检查已有 audio_meta 缓存
-        audio_meta: Optional[AudioDownloadResult] = None
-        cached_audio_dict = _read_json_if_exists(audio_cache_file)
-        if cached_audio_dict:
-            audio_meta = _audio_meta_from_dict(cached_audio_dict, resolved_platform, resolved_task_id)
-        elif isinstance(existing_note_json.get("audio_meta"), dict) and existing_note_json["audio_meta"]:
-            audio_meta = _audio_meta_from_dict(existing_note_json["audio_meta"], resolved_platform, resolved_task_id)
-            _atomic_write_json(audio_cache_file, asdict(audio_meta))
-
-        # 2. 按需初始化下载器：先延迟加载 FunASR，待下载探测确认为音视频且无字幕后再初始化转写引擎（X/小红书/抖音短链图文帖零显存零等待！）
-        known_gallery = is_known_gallery_or_article_url(video_url, resolved_platform) if video_url else False
-        cached_is_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
-        need_transcriber = False
-        generator = _create_note_generator(need_transcriber=False, suppress_status=was_already_success)
+        generator = _create_note_generator(suppress_status=was_already_success)
         downloader = generator._get_downloader(resolved_platform) if video_url else None
+        with reuse_materials(
+            note_dir, resolved_task_id, generator, downloader, video_url, resolved_platform, quality_enum, cleaned_section,
+        ) as reused:
+            if reused:
+                _set_status(TaskStatus.PARSING, message="已复用同一来源的字幕和媒体信息。")
+            # 1. 优先复用已有转写缓存（_transcript.json 或已有 {task_id}.json）
+            transcript: Optional[TranscriptResult] = None
+            cached_tr_dict = _read_json_if_exists(transcript_cache_file)
+            if cached_tr_dict:
+                transcript = _transcript_from_dict(cached_tr_dict)
+            if transcript is None and isinstance(existing_note_json.get("transcript"), dict):
+                transcript = _transcript_from_dict(existing_note_json["transcript"])
+                if transcript is not None:
+                    _atomic_write_json(transcript_cache_file, asdict(transcript))
 
-        # 2a. 若尚未拿到转写，先尝试平台原生字幕（图文帖除外）
-        if transcript is None and not known_gallery and not cached_is_gallery and downloader is not None and video_url:
-            try:
-                sub = downloader.download_subtitles(video_url)
-                if sub and sub.segments:
-                    if cleaned_section:
-                        sub = _slice_transcript_by_section(sub, cleaned_section)
-                    if sub and sub.segments:
-                        transcript = sub
-                        _atomic_write_json(transcript_cache_file, asdict(transcript))
-            except Exception as exc:
-                logger.warning(f"备料获取平台字幕失败，回退本地音频转写: {exc}")
-
-        # 2b. 下载音视频或图文图集
-        is_cached_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
-        if audio_meta and transcript is None and not is_cached_gallery and not Path(audio_meta.file_path or "").is_file():
-            audio_meta = None
-        if audio_meta is None:
-            if downloader is None or not video_url:
-                raise ValueError("缺少视频链接且本地无媒体缓存，无法执行备料。")
-            audio_meta = generator._download_media(
-                downloader=downloader,
-                video_url=video_url,
-                quality=quality_enum,
-                audio_cache_file=audio_cache_file,
-                status_phase=TaskStatus.DOWNLOADING,
-                platform=resolved_platform,
-                output_path=None,
-                screenshot=False,
-                video_understanding=bool(illustrated) and not known_gallery,
-                video_interval=0,
-                grid_size=[],
-                skip_download=transcript is not None,
-                section=cleaned_section,
-            )
-            if audio_meta is None:
-                raise RuntimeError("媒体下载未返回元信息。")
-            # 若 _download_media 下载了视频，同步写回 audio_meta.video_path
-            if getattr(generator, "video_path", None) and not audio_meta.video_path:
-                audio_meta.video_path = str(generator.video_path)
+            # 同样检查已有 audio_meta 缓存
+            audio_meta: Optional[AudioDownloadResult] = None
+            cached_audio_dict = _read_json_if_exists(audio_cache_file)
+            if cached_audio_dict:
+                audio_meta = _audio_meta_from_dict(cached_audio_dict, resolved_platform, resolved_task_id)
+            elif isinstance(existing_note_json.get("audio_meta"), dict) and existing_note_json["audio_meta"]:
+                audio_meta = _audio_meta_from_dict(existing_note_json["audio_meta"], resolved_platform, resolved_task_id)
                 _atomic_write_json(audio_cache_file, asdict(audio_meta))
 
-        is_image_post = bool((audio_meta.raw_info or {}).get("is_image_post"))
-        detected_kind = (
-            str((audio_meta.raw_info or {}).get("media_kind") or "gallery")
-            if is_image_post
-            else ("audio" if audio_only or (audio_meta.raw_info or {}).get("is_audio_only") else "video")
-        )
-        _set_status(
-            TaskStatus.DOWNLOADING,
-            message=None,
-            content_kind=detected_kind,
-        )
-        if is_image_post:
-            illustrated = True
+            # 2. 复用任务开始时的转写配置，只有实际需要处理音轨时才初始化引擎。
+            known_gallery = is_known_gallery_or_article_url(video_url, resolved_platform) if video_url else False
+            cached_is_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
 
-        # 2c. 若仍无转写：图文帖直接提取正文段落，视频走本地 FunASR 转写
-        if transcript is None:
-            if is_image_post:
-                transcript = build_post_transcript(audio_meta)
-                _atomic_write_json(transcript_cache_file, asdict(transcript))
-            else:
-                if not need_transcriber and getattr(generator, "transcriber", None) is None:
-                    generator = _create_note_generator(need_transcriber=True, suppress_status=was_already_success)
-                transcript = generator._get_transcript(
-                    audio_meta=audio_meta,
-                    transcript_cache_file=transcript_cache_file,
-                    allow_visual_only=illustrated,
+            # 2a. 若尚未拿到转写，先尝试平台原生字幕（图文帖除外）
+            if transcript is None and not known_gallery and not cached_is_gallery and downloader is not None and video_url:
+                try:
+                    sub = downloader.download_subtitles(video_url)
+                    if sub and sub.segments:
+                        if cleaned_section:
+                            sub = _slice_transcript_by_section(sub, cleaned_section)
+                        if sub and sub.segments:
+                            transcript = _RealNoteGenerator._validate_transcript(sub)
+                            _atomic_write_json(transcript_cache_file, asdict(transcript))
+                except Exception as exc:
+                    logger.warning(f"获取平台字幕失败，将使用所选转写引擎: {exc}")
+
+            # 2b. 下载音视频或图文图集
+            is_cached_gallery = bool(audio_meta and (audio_meta.raw_info or {}).get("is_image_post"))
+            if audio_meta and transcript is None and not is_cached_gallery and not Path(audio_meta.file_path or "").is_file():
+                audio_meta = None
+            if audio_meta is None or (reused and illustrated and not audio_meta.video_path):
+                if downloader is None or not video_url:
+                    raise ValueError("缺少视频链接且本地无媒体缓存，无法执行备料。")
+                audio_meta = generator._download_media(
+                    downloader=downloader,
+                    video_url=video_url,
+                    quality=quality_enum,
+                    audio_cache_file=audio_cache_file,
+                    status_phase=TaskStatus.DOWNLOADING,
+                    platform=resolved_platform,
+                    output_path=None,
+                    screenshot=False,
+                    video_understanding=bool(illustrated) and not known_gallery,
+                    video_interval=0,
+                    grid_size=[],
+                    skip_download=transcript is not None,
+                    section=cleaned_section,
                 )
+                if audio_meta is None:
+                    raise RuntimeError("媒体下载未返回元信息。")
+                # 若 _download_media 下载了视频，同步写回 audio_meta.video_path
+                if getattr(generator, "video_path", None) and not audio_meta.video_path:
+                    audio_meta.video_path = str(generator.video_path)
+                    _atomic_write_json(audio_cache_file, asdict(audio_meta))
+
+            is_image_post = bool((audio_meta.raw_info or {}).get("is_image_post"))
+            detected_kind = (
+                str((audio_meta.raw_info or {}).get("media_kind") or "gallery")
+                if is_image_post
+                else ("audio" if audio_only or (audio_meta.raw_info or {}).get("is_audio_only") else "video")
+            )
+            _set_status(
+                TaskStatus.DOWNLOADING,
+                message=None,
+                content_kind=detected_kind,
+            )
+            if is_image_post:
+                illustrated = True
+
+            # 2c. 无可用字幕时，图文提取正文，音视频使用所选转写引擎
             if transcript is None:
-                raise RuntimeError("语音转写未返回有效内容。")
+                if is_image_post:
+                    transcript = build_post_transcript(audio_meta)
+                    _atomic_write_json(transcript_cache_file, asdict(transcript))
+                else:
+                    transcript = generator._get_transcript(
+                        audio_meta=audio_meta,
+                        transcript_cache_file=transcript_cache_file,
+                        allow_visual_only=illustrated,
+                    )
+                if transcript is None:
+                    raise RuntimeError("语音转写未返回有效内容。")
 
         visual_only = not transcript.segments and not transcript.full_text.strip()
         # 3. 输出带时间戳的完整转写（或图文原文）
@@ -801,20 +805,7 @@ def prepare_note_materials(
             raise ValueError("没有有效语音或可用画面，请检查视频或调整课程片段。")
 
         # 5. 保存/合并 .request.json 快照（兼容 RetryTaskForm 与风格重写复用）
-        request_snapshot = {
-            **existing_req,
-            "task_id": resolved_task_id,
-            "video_url": video_url or existing_req.get("video_url") or "",
-            "platform": resolved_platform,
-            "quality": quality_enum.value,
-            "style": resolved_style,
-            "section": cleaned_section,
-            "group_id": effective_group_id,
-            "image_recognition": bool(illustrated),
-            "visual_mode": existing_req.get("visual_mode") or "keyframes",
-            "model_name": existing_req.get("model_name") or "",
-            "provider_id": existing_req.get("provider_id") or "",
-        }
+        request_snapshot["image_recognition"] = bool(illustrated)
         _atomic_write_json(note_dir / f"{resolved_task_id}.request.json", request_snapshot)
 
         final_status = TaskStatus.SUCCESS.value if was_already_success else TaskStatus.PREPARED.value
@@ -908,7 +899,7 @@ def get_prepared_manifest(task_id: str) -> Dict[str, Any]:
     if manifest is None:
         raise LookupError(f"未找到任务 {valid_id} 的备料清单")
 
-    note = library_dao.get_note(valid_id)
+    note = library_dao.get_note_metadata(valid_id)
     if note:
         manifest["status"] = note.get("status") or manifest.get("status")
         if note.get("title"):
@@ -1045,7 +1036,7 @@ def commit_note_content(
     existing_req = _read_json_if_exists(note_dir / f"{valid_id}.request.json") or {}
     existing_audio = _read_json_if_exists(note_dir / f"{valid_id}_audio.json")
     existing_transcript = _read_json_if_exists(note_dir / f"{valid_id}_transcript.json")
-    existing_db = library_dao.get_note(valid_id)
+    existing_db = library_dao.get_note_metadata(valid_id)
 
     # 1. 保留完整的 audio_meta 与 transcript
     audio_meta: Dict[str, Any] = {}
@@ -1255,12 +1246,8 @@ def commit_note_content(
     )
 
     # 6. 刷新 ChromaDB 向量索引（失败不阻断写入）
-    try:
-        from app.services.vector_store import VectorStoreManager
-
-        VectorStoreManager().index_task(valid_id)
-    except Exception as exc:
-        logger.warning(f"提交笔记后刷新向量索引失败 (task_id={valid_id}): {exc}")
+    from app.services.vector_store import refresh_index
+    refresh_index(valid_id)
 
     return {
         "task_id": valid_id,
@@ -1344,7 +1331,7 @@ def illustrate_existing_note(
                 section = str(existing_req.get("section") or "").strip() or None
                 if source_url:
                     resolved_url, resolved_platform = resolve_prepare_source(source_url, platform=platform or "auto")
-                    helper = _create_note_generator(need_transcriber=False, suppress_status=True)
+                    helper = _create_note_generator(suppress_status=True)
                     downloader = helper._get_downloader(resolved_platform)
                     dl_video = _call_with_section(downloader.download_video, resolved_url, section=section, high_detail=True)
                     if dl_video and Path(dl_video).is_file() and Path(dl_video).suffix.lower() in _VIDEO_SUFFIXES:

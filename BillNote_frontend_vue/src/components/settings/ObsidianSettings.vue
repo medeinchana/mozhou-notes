@@ -61,7 +61,7 @@ const detectedVaults = computed<ApiObsidianDetectedVault[]>(() => config.value?.
 
 const pathPreview = computed(() => {
   const sep = form.vault_path.includes('\\') ? '\\' : '/'
-  const root = (form.vault_path || 'C:\\Notes\\学习仓库').replace(/[\\/]+$/, '')
+  const root = (form.vault_path || 'F:\\obsidian\\学习仓库').replace(/[\\/]+$/, '')
   const parts = [root]
   const cleanSub = form.subfolder.trim().replace(/^[\\/]+|[\\/]+$/g, '')
   if (cleanSub) parts.push(cleanSub.replace(/[\\/]+/g, sep))
@@ -278,7 +278,7 @@ onMounted(() => {
               v-model="form.vault_path"
               type="text"
               spellcheck="false"
-              placeholder="例如：C:\Notes\学习仓库"
+              placeholder="例如：F:\obsidian\学习仓库"
               class="h-10 min-w-[240px] flex-1 rounded-xl border border-line bg-surface px-3.5 font-mono text-[12.5px] text-ink outline-none focus:border-accent"
             />
             <button

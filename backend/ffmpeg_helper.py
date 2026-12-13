@@ -1,6 +1,10 @@
 import os
+import shutil
 import subprocess
 import sys
+from functools import lru_cache
+from pathlib import Path
+from threading import Lock
 from dotenv import load_dotenv
 
 from app.utils.logger import get_logger
@@ -36,31 +40,42 @@ def _load_dotenv_from_multiple_paths():
 
 
 _load_dotenv_from_multiple_paths()
+
+_probe_lock = Lock()
+
+
+@lru_cache(maxsize=4)
+def _probe(executable: str, size: int, modified_ns: int) -> bool:
+    subprocess.run([executable, "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True, timeout=5)
+    return True
+
+
 def check_ffmpeg_exists() -> bool:
-    """
-    检查 ffmpeg 是否可用。优先使用 FFMPEG_BIN_PATH 环境变量指定的路径。
-    """
-    ffmpeg_bin_path = os.getenv("FFMPEG_BIN_PATH")
-    logger.info(f"FFMPEG_BIN_PATH: {ffmpeg_bin_path}")
-    if ffmpeg_bin_path and os.path.isdir(ffmpeg_bin_path):
-        os.environ["PATH"] = ffmpeg_bin_path + os.pathsep + os.environ.get("PATH", "")
-        logger.info(f"使用FFMPEG_BIN_PATH: {ffmpeg_bin_path}")
-    else:
-        # 遍历系统PATH寻找ffmpeg.exe
-        system_path = os.environ.get("PATH", "")
-        path_dirs = system_path.split(os.pathsep)
-        for path_dir in path_dirs:
-            ffmpeg_exe_path = os.path.join(path_dir, "ffmpeg.exe")
-            if os.path.isfile(ffmpeg_exe_path):
-                os.environ["PATH"] = path_dir + os.pathsep + system_path
-                logger.info(f"在系统PATH中找到ffmpeg: {path_dir}")
-                break
+    """按实际二进制文件缓存成功的检查，安装、更新或删除后下次检查立即生效。"""
+    configured = os.getenv("FFMPEG_BIN_PATH", "").strip()
     try:
-        subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        logger.info("ffmpeg 已安装")
-        return True
-    except (FileNotFoundError, OSError, subprocess.CalledProcessError):
-        logger.info("ffmpeg 未安装")
+        tool = None
+        if configured:
+            path = Path(configured)
+            if path.is_file() and path.stem.lower() == "ffmpeg":
+                tool = str(path)
+            elif path.is_dir():
+                tool = shutil.which("ffmpeg", path=configured)
+        custom_dir = os.path.dirname(os.path.abspath(tool)) if tool else None
+        tool = tool or shutil.which("ffmpeg")
+        if not tool:
+            return False
+        stat = os.stat(tool)
+        with _probe_lock:
+            ready = _probe(tool, stat.st_size, stat.st_mtime_ns)
+            if custom_dir:
+                # 兼容按名称启动 ffmpeg/ffprobe 的子进程，不重复追加同一目录。
+                current = os.environ.get("PATH", "")
+                if os.path.normcase(custom_dir) not in {os.path.normcase(os.path.normpath(p)) for p in current.split(os.pathsep)}:
+                    os.environ["PATH"] = os.pathsep.join(filter(None, (custom_dir, current)))
+            return ready
+    except (OSError, subprocess.SubprocessError):
         return False
 
 

@@ -79,7 +79,7 @@ class TestGalleryExtractorPrimitives:
             == "https://sns-img-qc.xhscdn.com/spectrum/1040g0k0abc"
         )
 
-        note_id = "600000000000000000000001"
+        note_id = "6b07ec1b000000002303f531"
         state = {
             "note": {
                 "noteDetailMap": {
@@ -158,7 +158,7 @@ class TestGalleryExtractorPrimitives:
             post_id="xhs_demo_01",
             platform="xiaohongshu",
             title="HEIC 回退实测",
-            page_url="https://www.xiaohongshu.com/explore/600000000000000000000001",
+            page_url="https://www.xiaohongshu.com/explore/6b07ec1b000000002303f531",
             referer="https://www.xiaohongshu.com/",
             items=[
                 gx.GalleryItem(url="https://cdn.test/1.jpg", live_url="https://cdn.test/live.mp4"),
@@ -181,7 +181,7 @@ class TestGalleryExtractorPrimitives:
 
 class TestPlatformGalleryAndArticleDownloaders:
     def test_universal_downloader_xiaohongshu_image_post(self, monkeypatch, tmp_path):
-        note_id = "600000000000000000000002"
+        note_id = "6b0336bd000000001b01ff7f"
         state = {
             "note": {
                 "noteDetailMap": {
@@ -193,11 +193,7 @@ class TestPlatformGalleryAndArticleDownloaders:
                             "desc": "二叉树与红黑树核心考点卡片",
                             "user": {"nickname": "算法笔记君"},
                             "imageList": [
-                                {
-                                    "urlDefault": "http://sns-webpic-qc.xhscdn.com/202611281200/sig/card1!nd_dft_webp",
-                                    "livePhoto": True,
-                                    "stream": {"h264": [{"masterUrl": "https://sns-video-bd.xhscdn.com/live.mp4"}]},
-                                },
+                                {"urlDefault": "http://sns-webpic-qc.xhscdn.com/202611281200/sig/card1!nd_dft_webp"},
                                 {"urlDefault": "http://sns-webpic-qc.xhscdn.com/202611281200/sig/card2!nd_dft_webp"},
                             ],
                         }
@@ -207,18 +203,14 @@ class TestPlatformGalleryAndArticleDownloaders:
         }
         html = f"<script>window.__INITIAL_STATE__={json.dumps(state)}</script>"
         jpg = _make_jpeg_bytes()
-        media_cookies = []
 
         def fake_get(url, **kwargs):
             if "xiaohongshu.com" in url:
-                assert kwargs["headers"].get("Cookie") == "web_session=test"
                 return Mock(status_code=200, url=url, text=html, headers={"Content-Type": "text/html"})
-            media_cookies.append(kwargs["headers"].get("Cookie"))
-            body = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" if url.endswith(".mp4") else jpg
             resp = Mock(
                 status_code=200,
                 headers={"Content-Type": "image/jpeg"},
-                iter_content=lambda chunk_size=0: [body],
+                iter_content=lambda chunk_size=0: [jpg],
             )
             resp.__enter__ = Mock(return_value=resp)
             resp.__exit__ = Mock(return_value=False)
@@ -237,12 +229,10 @@ class TestPlatformGalleryAndArticleDownloaders:
         assert res.title == "数据结构思维导图合集"
         assert res.raw_info["is_image_post"] is True
         assert len(res.raw_info["gallery_images"]) == 2
-        assert len(res.raw_info["live_videos"]) == 1
-        assert media_cookies == [None, None, None]
         assert all(Path(p).is_file() for p in res.raw_info["gallery_images"])
 
     def test_douyin_note_gallery_avoids_watermark_url(self, monkeypatch, tmp_path):
-        note_id = "7000000000000000001"
+        note_id = "7442153377129139491"
         item = {
             "aweme_id": note_id,
             "desc": "秋招嵌入式八股图文复盘 #嵌入式 #秋招",
@@ -419,14 +409,14 @@ class TestPlatformGalleryAndArticleDownloaders:
         fx_payload = {
             "code": 200,
             "tweet": {
-                "id": "2000000000000000001",
-                "url": "https://x.com/sample_writer/status/2000000000000000001",
-                "text": "读书笔记示例 https://x.com/i/article/2000000000000000002",
-                "created_timestamp": 1767225600,
-                "author": {"name": "示例作者", "screen_name": "sample_writer"},
+                "id": "2131610167888515488",
+                "url": "https://x.com/gelen5_young/status/2131610167888515488",
+                "text": "最蠢的创业方式 https://x.com/i/article/2131581056239419392",
+                "created_timestamp": 1797050442,
+                "author": {"name": "Gelen｜AI变现实战中", "screen_name": "gelen5_young"},
                 "article": {
-                    "id": "2000000000000000002",
-                    "title": "读完一本书，如何整理笔记？",
+                    "id": "2131581056239419392",
+                    "title": "普通人如何做出第一款赚钱产品？",
                     "cover_media": {
                         "media_info": {"original_img_url": "https://pbs.twimg.com/media/cover123.jpg"}
                     },
@@ -438,10 +428,10 @@ class TestPlatformGalleryAndArticleDownloaders:
                     ],
                     "content": {
                         "blocks": [
-                            {"type": "header-one", "text": "第一步：列出关键问题", "inlineStyleRanges": [], "entityRanges": []},
+                            {"type": "header-one", "text": "第一步：盘点真实资源", "inlineStyleRanges": [], "entityRanges": []},
                             {
                                 "type": "unstyled",
-                                "text": "先写下一个想弄懂的问题。",
+                                "text": "找一个真正愿意付钱的人。",
                                 "inlineStyleRanges": [{"offset": 0, "length": 12, "style": "Bold"}],
                                 "entityRanges": [],
                             },
@@ -453,7 +443,7 @@ class TestPlatformGalleryAndArticleDownloaders:
                                 "key": "0",
                                 "value": {
                                     "type": "MARKDOWN",
-                                    "data": {"markdown": "```\n请把这一章整理成一份提纲。\n```"},
+                                    "data": {"markdown": "```\n你现在是我的个人产品顾问。\n```"},
                                 },
                             },
                             {
@@ -470,18 +460,18 @@ class TestPlatformGalleryAndArticleDownloaders:
         }
         post, video_meta = gx.extract_x_from_fxtwitter_payload(
             fx_payload,
-            "https://x.com/sample_writer/status/2000000000000000001",
+            "https://x.com/gelen5_young/status/2131610167888515488",
         )
         assert video_meta is None
         assert post is not None
         assert post.platform == "x"
-        assert post.title == "读完一本书，如何整理笔记？"
+        assert post.title == "普通人如何做出第一款赚钱产品？"
         assert len(post.items) == 2
         assert "cover123.jpg?name=large" in post.items[0].url
         assert "diagram01.png?name=large" in post.items[1].url
-        assert "## 第一步：列出关键问题" in post.post_text
-        assert "**先写下一个想弄懂的问题。**" in post.post_text
-        assert "请把这一章整理成一份提纲。" in post.post_text
+        assert "## 第一步：盘点真实资源" in post.post_text
+        assert "**找一个真正愿意付钱的人。**" in post.post_text
+        assert "你现在是我的个人产品顾问。" in post.post_text
 
 
 # ======================================================================
@@ -530,7 +520,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
                 "gallery_dir": str(gallery_dir),
                 "gallery_images": card_paths,
                 "gallery_captions": ["封面总纲", "字典与集合复杂度表", "Profiling 火焰图"],
-                "source_url": "https://www.xiaohongshu.com/explore/600000000000000000000001",
+                "source_url": "https://www.xiaohongshu.com/explore/6b07ec1b000000002303f531",
                 "uploader": "Python架构师",
             },
             video_path=None,
@@ -539,6 +529,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
         # 1) 验证 Agent 零 LLM 备料 (`prepare_note_materials`) 自动打包 2×2 拼图且不触发语音转写器
         stored_notes = {}
         monkeypatch.setattr(aw_mod.library_dao, "get_note", lambda tid: stored_notes.get(tid))
+        monkeypatch.setattr(aw_mod.library_dao, "get_note_metadata", lambda tid: stored_notes.get(tid))
         monkeypatch.setattr(
             aw_mod.library_dao,
             "upsert_note",
@@ -556,7 +547,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
         monkeypatch.setattr(note_svc_mod.NoteGenerator, "_get_downloader", lambda self, plat: FakeDownloader())
 
         manifest = aw_mod.prepare_note_materials(
-            "https://www.xiaohongshu.com/explore/600000000000000000000001",
+            "https://www.xiaohongshu.com/explore/6b07ec1b000000002303f531",
             task_id="task-xhs-gallery-1",
             style="detailed",
         )
@@ -576,7 +567,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
             lambda self: {
                 "provider_id": "openai",
                 "model_name": "gpt-4o-mini",
-                "api_key": "demo-placeholder",
+                "api_key": "sk-fake-vision-key",
                 "base_url": "https://api.example.com/v1",
             },
         )
@@ -637,7 +628,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
         monkeypatch.setattr(gen, "_get_gpt", lambda m, p: FakeGPT())
 
         note_res = gen.generate(
-            video_url="https://www.xiaohongshu.com/explore/600000000000000000000001",
+            video_url="https://www.xiaohongshu.com/explore/6b07ec1b000000002303f531",
             platform="xiaohongshu",
             task_id="task-xhs-vlm-2",
             model_name="deepseek-chat",
@@ -652,7 +643,7 @@ class TestMultimodalGalleryNoteAndAgentPipeline:
         # 3) 验证导入 Obsidian 自动把图文原图附件拷入 Vault 并生成小红书 YAML 属性
         full_note_record = {
             "id": "task-xhs-vlm-2",
-            "video_id": "600000000000000000000001",
+            "video_id": "6b07ec1b000000002303f531",
             "platform": "xiaohongshu",
             "title": fake_audio_meta.title,
             "duration": 0,

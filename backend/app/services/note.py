@@ -3,12 +3,17 @@ import json
 import logging
 import re
 from app.services.task_recovery import NoSpeechError, run_with_retry
+from app.services.material_cache import reuse_materials
+from app.services.vector_store import refresh_index
+from app.utils.atomic_file import atomic_json, atomic_text
+from app.services.transcriber_config_manager import PAID_TRANSCRIBER_TYPES, TranscriberConfigManager
 import os
 from dataclasses import asdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union, Any
 
 from fastapi import HTTPException
+from filelock import FileLock
 from pydantic import HttpUrl
 from dotenv import load_dotenv
 
@@ -41,6 +46,7 @@ from app.services.provider import ProviderService
 from app.transcriber.base import Transcriber
 from app.transcriber.transcriber_provider import get_transcriber, _transcribers
 from app.transcriber.bcut import BcutQueryBlocked, BcutTaskFailed
+from app.transcriber.online import TranscriptionProgress
 from app.utils.note_helper import prepend_source_link, prose_lines, replace_content_markers, replace_time_markers
 from app.utils.screenshot_marker import extract_screenshot_timestamps
 from app.utils.status_code import StatusCode
@@ -77,21 +83,13 @@ class NoteGenerator:
     """
 
     def __init__(self):
-        from app.services.transcriber_config_manager import TranscriberConfigManager
-        config_manager = TranscriberConfigManager()
-        self.model_size: str = (
-            config_manager.get_whisper_model_size()
-            if hasattr(config_manager, "get_whisper_model_size")
-            else ""
-        )
-        self.hotwords: str = (
-            config_manager.get_hotwords()
-            if hasattr(config_manager, "get_hotwords")
-            else config_manager.get_config().get("hotwords", "")
-        )
+        config = TranscriberConfigManager().get_config()
+        self.model_size: str = config["whisper_model_size"]
+        self.hotwords: str = config["hotwords"]
         self.device: Optional[str] = None
-        self.transcriber_type: str = config_manager.get_transcriber_type()
-        self.transcriber: Transcriber = self._init_transcriber()
+        self.transcriber_type: str = config["transcriber_type"]
+        self.fallback_type: str = config["fallback_type"]
+        self.transcriber: Optional[Transcriber] = None
         self.video_path: Optional[Path] = None
         self.video_img_urls=[]
         logger.info("NoteGenerator 初始化完成")
@@ -166,85 +164,85 @@ class NoteGenerator:
             audio_cache_file = NOTE_OUTPUT_DIR / f"{task_id}_audio.json"
             transcript_cache_file = NOTE_OUTPUT_DIR / f"{task_id}_transcript.json"
             markdown_cache_file = NOTE_OUTPUT_DIR / f"{task_id}_markdown.md"
-            # 1. 获取字幕/转写：优先缓存 → 平台字幕 → 音频转写
-            transcript = None
+            with reuse_materials(
+                NOTE_OUTPUT_DIR, task_id, self, downloader, video_url, platform, quality, section,
+            ) as reused:
+                if reused:
+                    self._update_status(task_id, TaskStatus.PARSING, message="已复用同一来源的字幕和媒体信息。")
+                # 1. 获取字幕/转写：优先缓存 → 平台字幕 → 音频转写
+                transcript = None
 
-            # 尝试读取缓存
-            if transcript_cache_file.exists():
-                logger.info(f"检测到转写缓存 ({transcript_cache_file})，尝试读取")
-                try:
-                    data = json.loads(transcript_cache_file.read_text(encoding="utf-8"))
-                    segments = [TranscriptSegment(**seg) for seg in data.get("segments", [])]
-                    transcript = self._validate_transcript(TranscriptResult(
-                        language=data.get("language"),
-                        full_text=data["full_text"],
-                        segments=segments,
-                    ))
-                    logger.info(f"已从缓存加载转写结果，共 {len(segments)} 段")
-                except Exception as e:
-                    logger.warning(f"加载转写缓存失败: {e}")
+                # 尝试读取缓存
+                if transcript_cache_file.exists():
+                    logger.info(f"检测到转写缓存 ({transcript_cache_file})，尝试读取")
+                    try:
+                        data = json.loads(transcript_cache_file.read_text(encoding="utf-8"))
+                        segments = [TranscriptSegment(**seg) for seg in data.get("segments", [])]
+                        transcript = self._validate_transcript(TranscriptResult(
+                            language=data.get("language"),
+                            full_text=data["full_text"],
+                            segments=segments,
+                        ))
+                        logger.info(f"已从缓存加载转写结果，共 {len(segments)} 段")
+                    except Exception as e:
+                        logger.warning(f"加载转写缓存失败: {e}")
 
-            # 缓存没有，尝试获取平台字幕（已知纯图文/长文/纯音频直接跳过字幕探测）
-            if transcript is None and initial_kind not in ("article", "gallery", "audio"):
-                logger.info("尝试获取平台字幕（优先于音频下载）...")
-                try:
-                    transcript = downloader.download_subtitles(video_url)
-                    if transcript and transcript.segments:
-                        if section:
-                            transcript = _slice_transcript_by_section(transcript, section)
+                # 缓存没有，尝试获取平台字幕（已知纯图文/长文/纯音频直接跳过字幕探测）
+                if transcript is None and initial_kind not in ("article", "gallery", "audio"):
+                    logger.info("尝试获取平台字幕（优先于音频下载）...")
+                    try:
+                        transcript = downloader.download_subtitles(video_url)
                         if transcript and transcript.segments:
-                            logger.info(f"成功获取平台字幕，共 {len(transcript.segments)} 段")
-                            transcript_cache_file.write_text(
-                                json.dumps(asdict(transcript), ensure_ascii=False, indent=2),
-                                encoding="utf-8",
-                            )
+                            if section:
+                                transcript = _slice_transcript_by_section(transcript, section)
+                            if transcript and transcript.segments:
+                                transcript = self._validate_transcript(transcript)
+                                logger.info(f"成功获取平台字幕，共 {len(transcript.segments)} 段")
+                                atomic_json(transcript_cache_file, transcript)
+                            else:
+                                transcript = None
+                                logger.info("指定时间段内无可用平台字幕，将截取音频后转写")
                         else:
                             transcript = None
-                            logger.info("指定时间段内无可用平台字幕，将截取音频后转写")
-                    else:
+                            logger.info("平台无可用字幕，将下载音频后转写")
+                    except Exception as e:
+                        logger.warning(f"获取平台字幕失败: {e}，将下载音频后转写")
                         transcript = None
-                        logger.info("平台无可用字幕，将下载音频后转写")
-                except Exception as e:
-                    logger.warning(f"获取平台字幕失败: {e}，将下载音频后转写")
-                    transcript = None
 
-            # 2. 下载图文/长文或音视频资源
-            audio_meta = self._download_media(
-                downloader=downloader,
-                video_url=video_url,
-                quality=quality,
-                audio_cache_file=audio_cache_file,
-                status_phase=TaskStatus.DOWNLOADING,
-                platform=platform,
-                output_path=output_path,
-                screenshot=screenshot,
-                video_understanding=video_understanding or image_recognition,
-                video_interval=video_interval,
-                grid_size=grid_size,
-                skip_download=transcript is not None,
-                section=section,
-            )
+                # 2. 下载图文/长文或音视频资源
+                audio_meta = self._download_media(
+                    downloader=downloader,
+                    video_url=video_url,
+                    quality=quality,
+                    audio_cache_file=audio_cache_file,
+                    status_phase=TaskStatus.DOWNLOADING,
+                    platform=platform,
+                    output_path=output_path,
+                    screenshot=screenshot,
+                    video_understanding=video_understanding or image_recognition,
+                    video_interval=video_interval,
+                    grid_size=grid_size,
+                    skip_download=transcript is not None,
+                    section=section,
+                )
 
-            # 3. 如果前面没拿到字幕，走转写或图文正文提取流程
-            is_image_post = bool((audio_meta.raw_info or {}).get("is_image_post")) if audio_meta else False
-            detected_kind = (
-                str((audio_meta.raw_info or {}).get("media_kind") or "gallery")
-                if is_image_post
-                else ("audio" if audio_meta and (audio_meta.raw_info or {}).get("is_audio_only") else "video")
-            )
-            if transcript is None:
-                if is_image_post:
-                    transcript = build_post_transcript(audio_meta)
-                    transcript_cache_file.write_text(
-                        json.dumps(asdict(transcript), ensure_ascii=False, indent=2),
-                        encoding="utf-8",
-                    )
-                else:
-                    transcript = self._get_transcript(
-                        audio_meta=audio_meta,
-                        transcript_cache_file=transcript_cache_file,
-                        allow_visual_only=image_recognition and visual_mode == "keyframes",
-                    )
+                # 3. 如果前面没拿到字幕，走转写或图文正文提取流程
+                is_image_post = bool((audio_meta.raw_info or {}).get("is_image_post")) if audio_meta else False
+                detected_kind = (
+                    str((audio_meta.raw_info or {}).get("media_kind") or "gallery")
+                    if is_image_post
+                    else ("audio" if audio_meta and (audio_meta.raw_info or {}).get("is_audio_only") else "video")
+                )
+                if transcript is None:
+                    if is_image_post:
+                        transcript = build_post_transcript(audio_meta)
+                        atomic_json(transcript_cache_file, transcript)
+                    else:
+                        transcript = self._get_transcript(
+                            audio_meta=audio_meta,
+                            transcript_cache_file=transcript_cache_file,
+                            allow_visual_only=image_recognition and visual_mode == "keyframes",
+                        )
 
             visual_only = False
             illustrated_done = False
@@ -345,8 +343,9 @@ class NoteGenerator:
                     video = self.video_path
                 if video is None:
                     video = Path(_call_with_section(downloader.download_video, video_url, section=section, high_detail=True))
-                audio_meta.video_path = str(video)
-                audio_cache_file.write_text(json.dumps(asdict(audio_meta), ensure_ascii=False), encoding='utf-8')
+                if audio_meta.video_path != str(video):
+                    audio_meta.video_path = str(video)
+                    atomic_json(audio_cache_file, asdict(audio_meta))
                 visual_only = not transcript.segments and not transcript.full_text.strip()
                 visual = analyze(video, task_id, mode=visual_mode, transcript=asdict(transcript), caption=audio_meta.title,
                                  public_upload_consent=visual_public_upload_consent, course_detail=style == "skill" or visual_only)
@@ -386,7 +385,7 @@ class NoteGenerator:
             )
             if image_recognition or illustrated_done:
                 markdown = _ensure_illustrated_markdown_has_images(markdown, task_id, visual_payload_for_fallback)
-                markdown_cache_file.write_text(markdown, encoding="utf-8")
+                atomic_text(markdown_cache_file, markdown)
 
             # 5. 截图 & 链接替换（仅视频/音频）
             if effective_formats and not is_image_post:
@@ -399,16 +398,21 @@ class NoteGenerator:
                     section=section,
                 )
 
+            if not markdown or not markdown.strip():
+                raise ValueError("没有生成笔记正文，请检查模型输出后重试。")
             markdown = prepend_source_link(markdown, str(video_url))
+            result = NoteResult(markdown=markdown, transcript=transcript, audio_meta=audio_meta)
 
-            # 5. 保存记录到数据库
+            # 任务列表和轮询接口只在正文完整可读之后才能报告成功。
             self._update_status(task_id, TaskStatus.SAVING)
-            self._save_metadata(task_id=task_id, audio_meta=audio_meta, platform=platform)
+            if task_id:
+                atomic_json(NOTE_OUTPUT_DIR / f"{task_id}.json", {**vars(result), "style": style})
+                self._save_metadata(task_id=task_id, audio_meta=audio_meta, platform=platform)
 
             # 6. 完成
             self._update_status(task_id, TaskStatus.SUCCESS)
             logger.info(f"笔记生成成功 (task_id={task_id})")
-            return NoteResult(markdown=markdown, transcript=transcript, audio_meta=audio_meta)
+            return result
 
         except Exception as exc:
             logger.error(f"生成笔记流程异常 (task_id={task_id})：{exc}", exc_info=True)
@@ -564,7 +568,9 @@ class NoteGenerator:
         """
         task_id = audio_cache_file.stem.removesuffix("_audio")
         initial_kind = infer_initial_content_kind(str(video_url), platform)
-        if initial_kind == "article":
+        if audio_cache_file.is_file():
+            dl_msg = "正在检查已保存的媒体文件…"
+        elif initial_kind == "article":
             dl_msg = "正在提取长文正文、代码块与配图资源…"
         elif initial_kind == "gallery":
             dl_msg = "正在并发抓取无损原图与图文配文…"
@@ -597,7 +603,7 @@ class NoteGenerator:
 
         frame_interval = video_interval if video_interval and video_interval > 0 else 6
 
-        if audio is not None and (not need_video or (self.video_path is not None and audio.video_path == str(self.video_path))):
+        if audio is not None and (not need_video or (self.video_path is not None and not grid_size)):
             self._sync_live_task_meta(task_id, audio, status_phase)
             return audio
 
@@ -614,7 +620,7 @@ class NoteGenerator:
         try:
             if audio is None:
                 media_options = {}
-                if isinstance(downloader, LocalDownloader) and getattr(self, "transcriber_type", None) == "funasr":
+                if isinstance(downloader, LocalDownloader):
                     media_options["direct_video"] = True
                 audio = run_with_retry(
                     lambda: _call_with_section(
@@ -674,7 +680,7 @@ class NoteGenerator:
         if audio is not None:
             if self.video_path:
                 audio.video_path = str(self.video_path)
-            audio_cache_file.write_text(json.dumps(asdict(audio), ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_json(audio_cache_file, audio)
             logger.info(f"媒体信息已缓存 ({audio_cache_file})")
             self._sync_live_task_meta(task_id, audio, status_phase)
         return audio
@@ -703,20 +709,17 @@ class NoteGenerator:
             self._update_status(task_id, status_phase, content_kind=detected_kind)
 
         try:
-            from app.db.library_dao import get_note, upsert_note
+            from app.db.library_dao import update_note_media
 
-            existing = get_note(task_id)
-            if existing and audio.title:
-                upsert_note(
+            if audio.title:
+                update_note_media(
                     task_id,
                     {
-                        "video_id": audio.video_id or existing.get("video_id") or task_id,
-                        "platform": audio.platform or existing.get("platform") or "",
+                        "video_id": audio.video_id,
+                        "platform": audio.platform,
                         "title": audio.title,
                         "duration": audio.duration,
-                        "cover_url": audio.cover_url or existing.get("cover_url"),
-                        "status": existing.get("status") or status_phase.value,
-                        "group_id": existing.get("group_id"),
+                        "cover_url": audio.cover_url,
                     },
                 )
         except Exception as exc:
@@ -756,6 +759,10 @@ class NoteGenerator:
         :return: TranscriptResult 对象
         """
         task_id = transcript_cache_file.stem.removesuffix("_transcript")
+        with FileLock(transcript_cache_file.with_name(f"{task_id}.asr.lock")):
+            return self._transcribe_locked(audio_file, transcript_cache_file, status_phase, task_id)
+
+    def _transcribe_locked(self, audio_file, transcript_cache_file, status_phase, task_id):
         self._update_status(task_id, status_phase)
 
         # 已有缓存，尝试加载
@@ -769,30 +776,56 @@ class NoteGenerator:
                 logger.warning(f"加载转写缓存失败，将重新转写：{e}")
 
         # 调用转写器
+        progress = None
         try:
             logger.info("开始转写音频")
-            try:
-                transcript = run_with_retry(
-                    lambda: self.transcriber.transcript(file_path=audio_file),
-                    lambda attempt, delay: self._update_status(
-                        task_id, status_phase,
-                        message=f"在线转写暂时失败，{delay} 秒后自动重试（第 {attempt}/3 次）",
-                    ),
-                )
-            except (BcutQueryBlocked, BcutTaskFailed) as exc:
-                if isinstance(exc, BcutTaskFailed):
-                    from app.transcriber.funasr_transcriber import is_funasr_downloaded
-                    if not is_funasr_downloaded():
+            if self.transcriber is None:
+                self.transcriber = self._init_transcriber()
+            provider = getattr(self, "transcriber_type", None)
+            backup = getattr(self, "fallback_type", "")
+            if provider in ("bcut", "aliyun", "groq") and Path(audio_file).is_file():
+                progress = TranscriptionProgress(transcript_cache_file.with_name(f"{task_id}.asr.json"), audio_file)
+
+            def run(engine):
+                if progress and "progress" in inspect.signature(engine.transcript).parameters:
+                    return engine.transcript(file_path=audio_file, progress=progress)
+                return engine.transcript(file_path=audio_file)
+
+            previous = progress.data.get("provider") if progress else None
+            resume_backup = provider == "bcut" and backup in PAID_TRANSCRIBER_TYPES and previous == backup
+            if previous and (previous == provider or resume_backup):
+                message = "正在从已完成的分段继续转写。" if previous == "groq" else "正在查询上次已提交的转写任务。"
+                self._update_status(task_id, status_phase, message=message)
+            if resume_backup:
+                transcript = run(get_transcriber(backup))
+            elif provider == "bcut":
+                try:
+                    transcript = run_with_retry(
+                        lambda: run(self.transcriber),
+                        lambda attempt, delay: self._update_status(
+                            task_id, status_phase,
+                            message=f"必剪暂时不可用，{delay} 秒后重试（第 {attempt}/3 次）",
+                        ),
+                    )
+                except (BcutQueryBlocked, BcutTaskFailed, TimeoutError, ConnectionError):
+                    if self.fallback_type not in PAID_TRANSCRIBER_TYPES:
                         raise
-                self._update_status(task_id, status_phase, message="必剪未返回转写结果，已切换到本地 FunASR。")
-                local = get_transcriber("funasr")
-                transcript = local.transcript(file_path=audio_file)
+                    label = "阿里云百炼" if self.fallback_type == "aliyun" else "Groq"
+                    self._update_status(task_id, status_phase, message=f"必剪未完成转写，正在使用备用服务{label}。")
+                    transcript = run(get_transcriber(self.fallback_type))
+            else:
+                # A timed-out paid request may already have been accepted and billed.
+                transcript = run(self.transcriber)
             transcript = self._validate_transcript(transcript)
-            transcript_cache_file.write_text(json.dumps(asdict(transcript), ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_json(transcript_cache_file, transcript)
+            if progress:
+                progress.clear()
             logger.info(f"转写并缓存成功 ({transcript_cache_file})")
             return transcript
         except NoSpeechError:
             # The caller can continue with keyframes when the course has no speech.
+            if progress:
+                progress.clear()
             raise
         except Exception as exc:
             logger.error(f"音频转写失败：{exc}")
@@ -859,7 +892,7 @@ class NoteGenerator:
 
         try:
             markdown = gpt.summarize(source)
-            markdown_cache_file.write_text(markdown, encoding="utf-8")
+            atomic_text(markdown_cache_file, markdown)
             logger.info(f"GPT 总结并缓存成功 ({markdown_cache_file})")
             return markdown
         except Exception as exc:
@@ -965,6 +998,7 @@ class NoteGenerator:
             logger.info(f"已保存任务记录到数据库 (video_id={audio_meta.video_id}, platform={platform}, task_id={task_id})")
         except Exception as e:
             logger.error(f"保存任务记录失败：{e}")
+            raise
 
     @staticmethod
     def merge_visual_into_note(
@@ -1206,20 +1240,11 @@ def merge_visual_into_note(
     new_markdown = _ensure_illustrated_markdown_has_images(new_markdown, task_id, visual_data)
 
     note_data["markdown"] = new_markdown
-    tmp_json = note_json_path.with_suffix(".tmp")
-    tmp_json.write_text(json.dumps(note_data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_json.replace(note_json_path)
-
+    atomic_json(note_json_path, note_data)
     md_path = note_dir / f"{task_id}_markdown.md"
-    tmp_md = md_path.with_suffix(".tmp")
-    tmp_md.write_text(new_markdown, encoding="utf-8")
-    tmp_md.replace(md_path)
+    atomic_text(md_path, new_markdown)
 
-    try:
-        from app.services.vector_store import VectorStoreManager
-        VectorStoreManager().index_task(task_id)
-    except Exception as exc:
-        logger.warning(f"画面融合后刷新向量索引失败 (task_id={task_id}): {exc}")
+    refresh_index(task_id)
 
     return {
         "markdown": new_markdown,
@@ -1700,20 +1725,11 @@ def rewrite_note_with_style(
 
     note_data["markdown"] = new_markdown
     note_data["style"] = cleaned_style
-    tmp_json = note_json_path.with_suffix(".tmp")
-    tmp_json.write_text(json.dumps(note_data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_json.replace(note_json_path)
-
+    atomic_json(note_json_path, note_data)
     md_path = note_dir / f"{task_id}_markdown.md"
-    tmp_md = md_path.with_suffix(".tmp")
-    tmp_md.write_text(new_markdown, encoding="utf-8")
-    tmp_md.replace(md_path)
+    atomic_text(md_path, new_markdown)
 
-    try:
-        from app.services.vector_store import VectorStoreManager
-        VectorStoreManager().index_task(task_id)
-    except Exception as exc:
-        logger.warning(f"风格重写后刷新向量索引失败 (task_id={task_id}): {exc}")
+    refresh_index(task_id)
 
     return {
         "markdown": new_markdown,

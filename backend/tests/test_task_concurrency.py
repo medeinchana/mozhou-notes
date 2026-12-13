@@ -1,3 +1,4 @@
+import asyncio
 import json
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -26,7 +27,7 @@ def test_single_and_batch_share_slots(monkeypatch, tmp_path, batch_limit, expect
     monkeypatch.setattr(note, 'task_serial_executor', executor)
     monkeypatch.setattr(note, 'NOTE_OUTPUT_DIR', str(tmp_path))
     monkeypatch.setattr(note, 'update_status', lambda *args: None)
-    monkeypatch.setattr(note, 'upsert_note', lambda *args: None)
+    monkeypatch.setattr(note, 'upsert_notes', lambda *args: None)
     monkeypatch.setattr(TranscriberConfigManager, 'is_model_ready', lambda _: {'ready': True})
 
     lock = threading.Condition()
@@ -49,13 +50,14 @@ def test_single_and_batch_share_slots(monkeypatch, tmp_path, batch_limit, expect
     queue = BackgroundTasks()
     response = note.generate_batch(batch, queue)
     assert json.loads(response.body)['data']['count'] == 5
+    assert len(list(tmp_path.glob("*.request.json"))) == 5
     with ThreadPoolExecutor(max_workers=2) as callers:
         try:
             single = callers.submit(note.run_note_task, 'single', url, 'bilibili', 'medium',
                                     model_name='model', provider_id='provider')
             with lock:
                 assert lock.wait_for(lambda: len(seen) == 1, timeout=2)
-            jobs = callers.submit(queue.tasks[0].func)
+            jobs = callers.submit(asyncio.run, queue())
             with lock:
                 assert lock.wait_for(lambda: len(seen) >= expected_peak, timeout=2)
                 assert not lock.wait_for(lambda: len(seen) > expected_peak, timeout=.3)
@@ -94,7 +96,7 @@ def test_visual_batch_uses_free_slots_only(monkeypatch):
     # 已有一项工作占用共享池，配图只能同时启动两项。
     executor.submit(release.wait, 5)
     with ThreadPoolExecutor(max_workers=1) as caller:
-        jobs = caller.submit(queue.tasks[0].func)
+        jobs = caller.submit(asyncio.run, queue())
         try:
             started.wait(timeout=3)
             assert [item['status'] for item in library._visual_batch] == ['running', 'running', 'queued', 'queued']

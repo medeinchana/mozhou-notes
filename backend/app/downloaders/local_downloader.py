@@ -523,7 +523,7 @@ class LocalDownloader(Downloader, ABC):
         if need_video:
             from app.services.visual_scout import probe_video_info
             media_info = probe_video_info(effective_video, ffprobe_bin=_resolve_media_bin("ffprobe"))
-        # FunASR can decode the video directly. Avoid a lossy MP3 round-trip.
+        # Each transcriber can extract its own audio track. Avoid encoding twice.
         no_audio = bool(media_info.get("duration_seconds")) and not media_info["has_audio"]
         if direct_video or no_audio:
             audio_file = str(effective_video)

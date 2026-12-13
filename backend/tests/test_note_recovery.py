@@ -97,27 +97,28 @@ def test_empty_cached_transcript_is_replaced_by_new_recognition(tmp_path):
     assert json.loads(cache.read_text(encoding='utf-8'))['segments']
 
 
-def test_repeated_platform_transcription_failure_recovers_locally(tmp_path, monkeypatch):
+def test_repeated_platform_failure_uses_only_selected_backup(tmp_path, monkeypatch):
     from app.services import note, task_recovery
-    from app.transcriber import funasr_transcriber
-    from app.transcriber.bcut import BcutTranscriber
+    from app.transcriber.bcut import BcutTaskFailed
 
     generator = NoteGenerator.__new__(NoteGenerator)
     generator._update_status = Mock()
-    generator.transcriber = BcutTranscriber()
-    generator.transcriber._upload = Mock()
-    generator.transcriber._create_task = Mock()
-    generator.transcriber._query_result = Mock(return_value={"state": 3})
-    local = Mock()
-    local.transcript.return_value = TranscriptResult("zh", "本地结果", [TranscriptSegment(0, 1, "本地结果")])
-    monkeypatch.setattr(note, "get_transcriber", Mock(return_value=local))
-    monkeypatch.setattr(funasr_transcriber, "is_funasr_downloaded", lambda: True)
+    generator.transcriber_type = "bcut"
+    generator.fallback_type = "aliyun"
+    generator.transcriber = Mock()
+    generator.transcriber.transcript.side_effect = BcutTaskFailed("B站ASR任务失败，状态码: 3")
+    backup = Mock()
+    backup.transcript.return_value = TranscriptResult("zh", "备用结果", [TranscriptSegment(0, 1, "备用结果")])
+    monkeypatch.setattr(note, "get_transcriber", Mock(return_value=backup))
     monkeypatch.setattr(task_recovery.time, "sleep", Mock())
     cache = tmp_path / "retry_transcript.json"
     result = generator._transcribe_audio("lecture.mp3", cache, TaskStatus.TRANSCRIBING)
-    assert generator.transcriber._query_result.call_count == 3
-    assert result.full_text == "本地结果"
-    local.transcript.assert_called_once_with(file_path="lecture.mp3")
+    assert generator.transcriber.transcript.call_count == 3
+    assert result.full_text == "备用结果"
+    note.get_transcriber.assert_called_once_with("aliyun")
+    backup.transcript.assert_called_once_with(file_path="lecture.mp3")
+    generator._transcribe_audio("lecture.mp3", cache, TaskStatus.TRANSCRIBING)
+    backup.transcript.assert_called_once()
 
 
 def test_full_text_without_timestamps_is_preserved():
@@ -161,5 +162,9 @@ def test_retry_cannot_reuse_cache_for_another_part(tmp_path, monkeypatch):
     (tmp_path / f'{task_id}.request.json').write_text(json.dumps({'video_url': 'https://www.bilibili.com/video/BV1DMxj6wEEN?p=22'}))
     queue = BackgroundTasks()
     request = router.VideoRequest(task_id=task_id, video_url='https://www.bilibili.com/video/BV1DMxj6wEEN?p=24', platform='bilibili', quality='medium', model_name='test', provider_id='test')
+    assert json.loads(router.generate_note(request, queue).body)['code'] == 400
+    assert not queue.tasks
+    request.video_url = "https://www.bilibili.com/video/BV1DMxj6wEEN?p=22"
+    request.section = "30-60"
     assert json.loads(router.generate_note(request, queue).body)['code'] == 400
     assert not queue.tasks

@@ -1,17 +1,19 @@
 """笔记库 / 自定义分组的数据访问层。"""
-import json
 import os
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from sqlalchemy import func
+from pydantic_core import from_json
+from sqlalchemy import func, or_
 
 from app.db.engine import SessionLocal
 from app.db.models.note_groups import NoteGroup
 from app.db.models.video_tasks import VideoTask
 from app.utils.logger import get_logger
+from app.utils.note_helper import parse_for_response
 
 logger = get_logger(__name__)
 
@@ -132,10 +134,18 @@ def delete_group(group_id: str) -> None:
         db.close()
 
 
+@lru_cache(maxsize=2)
+def _unpublished_requests(root: Path, modified_ns: int) -> frozenset[str]:
+    """目录增删时只枚举一次。无请求文件的旧版纯元数据导入不受影响。"""
+    names = set(os.listdir(root))
+    requests = (name.removesuffix(".request.json") for name in names if name.endswith(".request.json"))
+    return frozenset(key for key in requests if f"{key}.json" not in names)
+
+
 def list_notes(
     q: Optional[str] = None,
     group_id: Optional[str] = None,
-    status: Optional[str] = None,
+    status: str | tuple[str, ...] | None = None,
     page: int = 1,
     page_size: int = 50,
 ) -> Tuple[List[Dict[str, Any]], int]:
@@ -149,60 +159,90 @@ def list_notes(
             query = query.filter(VideoTask.group_id.is_(None))
         elif group_id:
             query = query.filter(VideoTask.group_id == group_id)
-        if status:
+        missing = frozenset()
+        if not status or status in ("SUCCESS", "FAILED"):
+            try:
+                missing = _unpublished_requests(NOTE_OUTPUT_DIR, NOTE_OUTPUT_DIR.stat().st_mtime_ns)
+            except OSError:
+                pass
+        if missing and status == "SUCCESS":
+            query = query.filter(VideoTask.status == status, VideoTask.task_id.notin_(missing))
+        elif missing and status == "FAILED":
+            query = query.filter(or_(
+                VideoTask.status == status, (VideoTask.status == "SUCCESS") & VideoTask.task_id.in_(missing),
+            ))
+        elif isinstance(status, tuple):
+            query = query.filter(VideoTask.status.in_(status))
+        elif status:
             query = query.filter(VideoTask.status == status)
 
         page_size = max(1, min(page_size, 200))
-        total = query.count()
+        total = query.with_entities(func.count(VideoTask.id)).scalar()
         rows = (
             query.order_by(VideoTask.created_at.desc(), VideoTask.id.desc())
             .offset(max(0, (page - 1) * page_size))
             .limit(page_size)
             .all()
         )
-        return [_note_dict(row) for row in rows], total
+        items = [_note_dict(row) for row in rows]
+        for item in items:
+            if item["status"] == "SUCCESS" and item["id"] in missing:
+                item["status"] = "FAILED"
+        return items, total
     finally:
         db.close()
 
 
-def get_note(task_id: str) -> Optional[Dict[str, Any]]:
+def get_note_metadata(task_id: str) -> Optional[Dict[str, Any]]:
     db = SessionLocal()
     try:
         task = db.query(VideoTask).filter(VideoTask.task_id == task_id).first()
-        if not task:
-            return None
-        data = _note_dict(task)
-        result_path = NOTE_OUTPUT_DIR / f"{task_id}.json"
-        if result_path.exists():
-            try:
-                content = json.loads(result_path.read_text(encoding="utf-8"))
-                data.update(
-                    {
-                        "markdown": content.get("markdown", ""),
-                        "transcript": content.get("transcript", {}),
-                        "audio_meta": content.get("audio_meta", {}),
-                        "style": content.get("style"),
-                    }
-                )
-            except Exception as exc:
-                logger.warning(f"读取笔记内容失败 {result_path}: {exc}")
-        return data
+        return _note_dict(task) if task else None
     finally:
         db.close()
+
+
+def read_result(task_id: str, *, for_response: bool = False) -> dict:
+    result_path = NOTE_OUTPUT_DIR / f"{task_id}.json"
+    try:
+        raw = result_path.read_bytes()
+        content = parse_for_response(raw) if for_response else from_json(raw)
+        return content if isinstance(content, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        logger.warning(f"读取笔记内容失败 {result_path}: {exc}")
+        return {}
+
+
+def get_note(task_id: str, *, for_response: bool = False) -> Optional[Dict[str, Any]]:
+    data = get_note_metadata(task_id)
+    if data and (content := read_result(task_id, for_response=for_response)):
+        data.update(
+            markdown=content.get("markdown", ""),
+            transcript=content.get("transcript", {}),
+            audio_meta=content.get("audio_meta", {}),
+            style=content.get("style"),
+        )
+    elif data and data["status"] == "SUCCESS" and (NOTE_OUTPUT_DIR / f"{task_id}.request.json").is_file():
+        data["status"] = "FAILED"
+    return data
+
+
+def update_note_media(task_id: str, fields: Dict[str, Any]) -> None:
+    """只更新下载得到的元数据，保留生成期间的状态与分组变更。"""
+    values = {key: fields[key] for key in ("video_id", "platform", "title", "duration", "cover_url") if fields.get(key)}
+    if values:
+        with SessionLocal.begin() as db:
+            db.query(VideoTask).filter(VideoTask.task_id == task_id).update(values, synchronize_session=False)
 
 
 def set_note_status(task_id: str, status: str) -> bool:
     """只更新已存在的任务状态，避免内部缓存 ID（xxx_markdown）生成记录。"""
-    db = SessionLocal()
-    try:
-        task = db.query(VideoTask).filter(VideoTask.task_id == task_id).first()
-        if not task:
-            return False
-        task.status = status
-        db.commit()
-        return True
-    finally:
-        db.close()
+    with SessionLocal.begin() as db:
+        return bool(db.query(VideoTask).filter(VideoTask.task_id == task_id).update(
+            {VideoTask.status: status}, synchronize_session=False
+        ))
 
 
 def update_note_group(task_id: str, group_id: Optional[str]) -> Dict[str, Any]:
@@ -221,44 +261,79 @@ def update_note_group(task_id: str, group_id: Optional[str]) -> Dict[str, Any]:
         db.close()
 
 
+def delete_by_source(video_id: str, platform: str) -> None:
+    """兼容旧接口。不同分 P 或不同风格可能共享来源，不能批量误删。"""
+    with SessionLocal() as db:
+        matches = db.query(VideoTask.task_id).filter_by(video_id=video_id, platform=platform).limit(2).all()
+    if not matches:
+        raise LookupError("笔记不存在")
+    if len(matches) > 1:
+        raise ValueError("该来源有多份笔记，请在笔记库中选择具体笔记。")
+    delete_note(matches[0][0])
+
+
 def delete_note(task_id: str) -> None:
     db = SessionLocal()
     try:
         task = db.query(VideoTask).filter(VideoTask.task_id == task_id).first()
         if not task:
             raise LookupError("笔记不存在")
+        if task.status not in ("SUCCESS", "FAILED", "PREPARED"):
+            raise ValueError("该任务正在处理，完成后再删除。")
         db.delete(task)
         db.commit()
     finally:
         db.close()
 
-    for suffix in (".json", ".status.json", ".prepared.json", "_audio.json", "_transcript.json", "_transcript.txt", "_markdown.md"):
+    had_result = (NOTE_OUTPUT_DIR / f"{task_id}.json").is_file()
+    for suffix in (".json", ".request.json", ".status.json", ".prepared.json", ".asr.json", "_audio.json", "_transcript.json", "_transcript.txt", "_markdown.md"):
         path = NOTE_OUTPUT_DIR / f"{task_id}{suffix}"
         if path.exists():
             try:
                 path.unlink()
             except OSError as exc:
                 logger.warning(f"删除笔记文件失败 {path}: {exc}")
+    if had_result:
+        from app.services.vector_store import VECTOR_DB_DIR, VectorStoreManager
+        if (Path(VECTOR_DB_DIR) / "chroma.sqlite3").is_file():
+            try:
+                VectorStoreManager().delete_index(task_id)
+            except Exception as exc:
+                logger.warning("清理已删除笔记的索引失败 (task_id=%s): %s", task_id, exc)
+
+
+def _apply_note(task: VideoTask, payload: Dict[str, Any]) -> None:
+    task.video_id = payload.get("video_id") or task.video_id or task.task_id
+    task.platform = payload.get("platform") or task.platform or "bilibili"
+    task.title = payload.get("title") or task.title
+    task.duration = int(payload.get("duration") or task.duration or 0)
+    task.cover_url = payload.get("cover_url") or task.cover_url
+    task.status = payload.get("status") or task.status or "SUCCESS"
+    if "group_id" in payload:
+        task.group_id = payload.get("group_id")
+
+
+def upsert_notes(records: List[Tuple[str, Dict[str, Any]]]) -> None:
+    """批量导入时分批查询已存在的任务，整批只提交一次。"""
+    with SessionLocal.begin() as db:
+        for start in range(0, len(records), 400):
+            batch = records[start:start + 400]
+            rows = db.query(VideoTask).filter(VideoTask.task_id.in_([key for key, _ in batch]))
+            tasks = {task.task_id: task for task in rows}
+            for key, payload in batch:
+                if key not in tasks:
+                    tasks[key] = VideoTask(task_id=key)
+                    db.add(tasks[key])
+                _apply_note(tasks[key], payload)
+            db.flush()
 
 
 def upsert_note(task_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-    """供生成任务保存元数据 / 旧数据导入使用。"""
-    db = SessionLocal()
-    try:
+    with SessionLocal.begin() as db:
         task = db.query(VideoTask).filter(VideoTask.task_id == task_id).first()
         if not task:
-            task = VideoTask(task_id=task_id, video_id=payload.get("video_id") or task_id, platform="bilibili")
+            task = VideoTask(task_id=task_id)
             db.add(task)
-        task.video_id = payload.get("video_id") or task.video_id or task_id
-        task.platform = payload.get("platform") or task.platform
-        task.title = payload.get("title") or task.title
-        task.duration = int(payload.get("duration") or task.duration or 0)
-        task.cover_url = payload.get("cover_url") or task.cover_url
-        task.status = payload.get("status") or task.status or "SUCCESS"
-        if "group_id" in payload:
-            task.group_id = payload.get("group_id")
-        db.commit()
-        db.refresh(task)
+        _apply_note(task, payload)
+        db.flush()
         return _note_dict(task)
-    finally:
-        db.close()

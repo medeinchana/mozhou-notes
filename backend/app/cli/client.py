@@ -599,6 +599,7 @@ class ShizhiClient:
                 tcfg = self._api_request("GET", "/api/transcriber_config", base_url=live_url, timeout=5.0) or {}
                 health["transcriber_summary"] = {
                     "type": tcfg.get("transcriber_type"),
+                    "fallback_type": tcfg.get("fallback_type", ""),
                     "cuda_available": tcfg.get("cuda_available"),
                     "gpu_name": tcfg.get("gpu_name"),
                     "funasr_ready": tcfg.get("funasr_ready"),
@@ -612,14 +613,16 @@ class ShizhiClient:
                     from app.transcriber.funasr_transcriber import get_cuda_info, is_funasr_downloaded
 
                     tcfg = TranscriberConfigManager().get_config()
-                    cuda = get_cuda_info()
+                    local = tcfg["transcriber_type"] == "funasr"
+                    cuda = get_cuda_info() if local else {}
                     health = {
                         "backend": "offline",
                         "transcriber_summary": {
                             "type": tcfg.get("transcriber_type"),
+                            "fallback_type": tcfg.get("fallback_type", ""),
                             "cuda_available": cuda.get("cuda_available"),
                             "gpu_name": cuda.get("gpu_name"),
-                            "funasr_ready": is_funasr_downloaded(),
+                            "funasr_ready": is_funasr_downloaded() if local else None,
                         },
                     }
                 except Exception:
@@ -1630,7 +1633,8 @@ class ShizhiClient:
                     raise ShizhiClientError(str(exc)) from exc
 
             try:
-                with contextlib.redirect_stdout(sys.stderr):
+                from app.services.task_recovery import worker_guard
+                with contextlib.redirect_stdout(sys.stderr), worker_guard(agent_workflow._get_note_output_dir()):
                     manifest = agent_workflow.prepare_note_materials(
                         eff_source,
                         task_id=tid,

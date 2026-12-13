@@ -5,13 +5,13 @@ description: >-
   即使只发链接，也先请用户选择风格，再下载、分析画面和讲解、写入笔记库并回读核验。
   适用于大学课程、网课、Python 录屏、PCB 演示、板书推导等。
   Use for video notes from B站/Bilibili、抖音、小红书、YouTube、快手、X、TikTok,
-  downloads and clips, FunASR transcription, visual analysis, note rewriting, library search,
+  downloads and clips, online or local transcription, visual analysis, note rewriting, library search,
   questions, groups, styles, hotwords and exports via the global shizhi CLI or MCP server.
 ---
 
 # ShizhiHouse（拾知小屋）`shizhi` 全局 CLI & MCP 使用规范
 
-`shizhi` 是拾知小屋的全局命令行与 stdio MCP 工具，可在**任意工作目录**直接调用，与拾知小屋 Web/桌面端共享同一套数据库、模型配置、RTX 4060 FunASR 引擎与完整笔记管线。
+`shizhi` 是墨舟笔记的全局命令行与 stdio MCP 工具，可在任意工作目录调用。生成笔记时与工作台共享笔记库、模型和转写设置。
 
 ## 对话收到链接时
 
@@ -25,6 +25,8 @@ description: >-
 ## 选好风格后自动完成整篇笔记
 
 1. **下载、转写、提取画面**
+   - 优先复用当前任务的转写和平台字幕。没有可用字幕时，`prepare` 和 `note` 使用工作台所选引擎处理完整音轨。除非用户指定范围，否则不要截取开头代替整段内容。图文和长文直接提取正文。
+   - 在线转写会把音轨发送给所选服务。必剪失败时只使用用户在设置中已启用的备用服务。阿里云百炼和 Groq 可能收费，遇到超时先检查任务状态与缓存，避免重复提交。不要自行切换引擎或启用付费服务。
    - 调用 `shizhi prepare "<原链接或本地文件>" --style <所选值> --json`（或 `shizhi_prepare`）。有分组或范围时传 `--group`、`--section`。视频默认保留画面，仅要求口述或纯音频时可用 `--no-illustrated`。如返回 `needs_style`，按返回选项提问并等用户回答。
    - 续作时按 `task_id` 从 `shizhi pending --json` 读取 `manifest_file`，沿用原风格和材料。为已完成的文字笔记补图用 `shizhi prepare --task-id <task_id> --json`。
 2. **核对证据并撰写正文**
@@ -42,7 +44,7 @@ description: >-
 ## 双模式自动路由（无需手工切目录）
 1. **在线联动模式**按顺序检查 `SHIZHI_API_URL`、本机开发后端 `8484`、桌面端 `38484` 和 DeepSeek Harness 工作台 `38485`。
 2. **离线 / 自动拉起模式**：
-   - `prepare` / `pending` / `commit` / `list` / `search` / `read` / `groups` / `styles` / `hotwords` / `export` / `transcribe` / `status` / `skill` 均支持**零依赖离线直跑**本地 SQLite、文件、FFmpeg/YuNet 抽帧与 RTX 4060 FunASR。
+   - `prepare` / `pending` / `commit` / `list` / `search` / `read` / `groups` / `styles` / `hotwords` / `export` / `transcribe` / `status` / `skill` 可在工作台后端未启动时运行。下载远程媒体和在线转写仍需联网。
    - `note` / `download` / `vision` / `rewrite` / `ask` 在后端未启动时，会**静默后台拉起本地后端**（不弹窗）并自动完成任务。
 3. **实时界面预览**可用 `shizhi open`。加 `--no-browser --json` 仅检查或启动服务，使用返回的 `frontend_url`，不要写死开发端口。
 
@@ -58,7 +60,7 @@ description: >-
 | 查看本规范全文 | `shizhi skill` |
 | 自动模型全托管生成笔记 | `shizhi note <source> [--style <style>] [--section 10:00-25:00] [--vision] [--vision-mode keyframes\|agent-clips] [--consent] [--group <分组>] [--model <模型>] [--wait] [--timeout 600] [--json]` |
 | 独立下载视频或音频 | `shizhi download <url> [--audio-only] [--quality fast\|medium\|slow] [--section 01:00-03:00] [--wait] [--json]` |
-| 本地 RTX 4060 FunASR 极速转写 | `shizhi transcribe <file> [--hotwords "词1 词2"] [--srt out.srt] [--out out.txt] [--json]` |
+| 独立本地转写（FunASR） | `shizhi transcribe <file> [--hotwords "词1 词2"] [--srt out.srt] [--out out.txt] [--json]` |
 | 画面识别（及融合主笔记） | `shizhi vision <note_id> [--mode keyframes\|agent-clips] [--consent] [--merge] [--wait] [--json]` |
 | 按新风格重写已有笔记 | `shizhi rewrite <note_id> --style <style> [--no-visual] [--model <模型>] [--json]` |
 | 列出笔记 | `shizhi list [--q <关键词>] [--group <分组名或ID>] [--status SUCCESS\|PREPARED] [--limit 20] [--json]` |
@@ -77,7 +79,7 @@ description: >-
 - **跨目录路径自动解析**：本地媒体文件（`prepare <本地视频>`、`note <本地视频>`、`transcribe <音频>`）、提交稿件（`commit --file <md>`）和输出路径（`--out`、`--srt`）均按调用者当前工作目录解析。
 - 单独运行命令行可沿用默认风格。对话中的新笔记须先按上文选风格。
 - 查库复习可用 `shizhi search "<主题>" --json`、`shizhi read <id> --tab note --json` 和 `shizhi ask <id> "<问题>" --json`。
-- 仅提取字幕用 `shizhi transcribe "<本地音视频>" --srt out.srt --json`。
+- 提取已有笔记的字幕时用 `shizhi read <id> --tab transcript --json`。独立命令 `shizhi transcribe "<本地音视频>" --srt out.srt --json` 只使用本地 FunASR。用户要求在线转写时，请勿调用该命令。
 
 ## 安全与隐私边界（强制遵守）
 - **禁止破坏性操作**：CLI 与 MCP（共 17 个安全工具）均**故意不提供**任何删除笔记、删除分组、删除风格或清空媒体缓存的接口；如需删除必须由用户在网页端手动操作。

@@ -1,4 +1,6 @@
 """媒体文件管理：列出下载的视频/音频/截图、支持独立媒体下载队列及清理释放磁盘。"""
+import os
+import stat
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -43,49 +45,52 @@ def _kind(suffix: str) -> str | None:
     return None
 
 
-def _url_for(path: Path) -> str:
-    for root in _roots():
+def _media_files(root: Path):
+    # Windows 的目录项已包含大小与修改时间，无需再为每个文件解析根目录或单独 stat。
+    pending = [root]
+    while pending:
         try:
-            relative = path.relative_to(root)
-        except ValueError:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if os.name == "nt" and entry.stat(follow_symlinks=False).st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                                continue
+                            pending.append(entry.path)
+                            continue
+                        kind = _kind(os.path.splitext(entry.name)[1])
+                        if kind and entry.is_file(follow_symlinks=False):
+                            yield entry.path, entry.name, kind, entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue  # 下载器或清理操作可能已移动文件
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
             continue
-        if root.name == "screenshots":
-            return f"/static/screenshots/{relative.as_posix()}"
-        if root.name == "uploads":
-            return f"/uploads/{relative.as_posix()}"
-        return f"/media/{relative.as_posix()}"
-    return ""
 
 
 def _scan() -> List[Dict[str, Any]]:
     items: List[Dict[str, Any]] = []
     seen = set()
-    for root in _roots():
-        if not root.exists():
-            continue
-        for path in root.rglob("*"):
-            if not path.is_file():
+    for root, prefix in zip(_roots(), ("/media/", "/uploads/", "/static/screenshots/")):
+        # scandir 使用传入的根路径构建绝对路径，只需为每个根目录计算一次相对前缀。
+        root_prefix = os.path.join(os.fspath(root), "")
+        try:
+            base = root.relative_to(PROJECT_ROOT)
+        except ValueError:
+            base = root
+        base_prefix = base.as_posix().rstrip("/") + "/" if base.parts else ""
+        for path, name, kind, info in _media_files(root):
+            if path in seen:
                 continue
-            kind = _kind(path.suffix)
-            if not kind:
-                continue
-            key = str(path)
-            if key in seen:
-                continue
-            seen.add(key)
-            stat = path.stat()
-            try:
-                rel_path = path.relative_to(PROJECT_ROOT).as_posix()
-            except ValueError:
-                rel_path = path.as_posix()
+            seen.add(path)
+            relative = path.removeprefix(root_prefix).replace(os.sep, "/")
             items.append(
                 {
-                    "path": rel_path,
-                    "name": path.name,
+                    "path": base_prefix + relative,
+                    "name": name,
                     "kind": kind,
-                    "size": stat.st_size,
-                    "modified": stat.st_mtime,
-                    "url": _url_for(path),
+                    "size": info.st_size,
+                    "modified": info.st_mtime,
+                    "url": prefix + relative,
                 }
             )
     items.sort(key=lambda item: item["modified"], reverse=True)
@@ -148,15 +153,11 @@ def clean_all_media():
         deleted = 0
         freed = 0
         for root in _roots():
-            if not root.exists():
-                continue
-            for path in list(root.rglob("*")):
-                if not path.is_file() or not _kind(path.suffix):
-                    continue
+            for path, _, _, info in _media_files(root):
                 try:
-                    freed += path.stat().st_size
-                    path.unlink()
+                    os.unlink(path)
                     deleted += 1
+                    freed += info.st_size
                 except OSError:
                     continue
         return R.success(data={"deleted": deleted, "freed": freed}, msg="已清理媒体文件")
@@ -176,7 +177,7 @@ def delete_media(file_path: str):
                 break
             except ValueError:
                 continue
-        if not allowed or not target.is_file():
+        if not allowed or not _kind(target.suffix) or not target.is_file():
             return R.error(msg="文件不存在或不允许删除", code=404)
         size = target.stat().st_size
         target.unlink()

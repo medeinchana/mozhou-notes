@@ -1,6 +1,6 @@
-import io
 import json
 import re
+import tempfile
 import threading
 import uuid
 import zipfile
@@ -14,6 +14,8 @@ from pydantic import BaseModel, Field
 
 from app.db import library_dao
 from app.enmus.task_status_enums import TaskStatus
+from app.utils.atomic_file import atomic_json
+from app.utils.note_helper import latest_markdown
 from app.services.task_serial_executor import task_serial_executor
 from app.utils.response import ResponseWrapper as R
 
@@ -57,11 +59,8 @@ def _course_detail(task_id: str, note: dict) -> bool:
 
 
 def _reindex_task_safe(task_id: str) -> None:
-    try:
-        from app.services.vector_store import VectorStoreManager
-        VectorStoreManager().index_task(task_id)
-    except Exception:
-        pass
+    from app.services.vector_store import refresh_index
+    refresh_index(task_id)
 
 
 @router.get('/visual_batch')
@@ -153,13 +152,8 @@ def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTas
         with _visual_batch_lock:
             item.update(result)
 
-    def work():
-        futures = [task_serial_executor.submit(process, *job) for job in jobs]
-        for future in futures:
-            future.result()
-
     if jobs:
-        background_tasks.add_task(work)
+        background_tasks.add_task(task_serial_executor.run_batch, process, jobs)
     return R.success(data=snapshot)
 
 
@@ -257,7 +251,7 @@ def analyze_note_video(task_id: str, background_tasks: BackgroundTasks, data: Vi
         except ValueError:
             return
         _reindex_task_safe(task_id)
-    background_tasks.add_task(lambda: task_serial_executor.run(work))
+    background_tasks.add_task(task_serial_executor.run_async, work)
     return R.success(data={'status': 'queued'})
 
 
@@ -390,6 +384,8 @@ def list_notes(
     page_size: int = 50,
 ):
     try:
+        page = max(1, page)
+        page_size = min(200, max(1, page_size))
         items, total = library_dao.list_notes(q, group_id, status, page, page_size)
         return R.success(data={"items": items, "total": total, "page": page, "page_size": page_size})
     except Exception as exc:
@@ -425,31 +421,39 @@ def export_notes(group_id: Optional[str] = None):
                 group_name = group["name"]
                 break
 
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        buffer = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
+        with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED, compresslevel=3) as archive:
             used = set()
             written = 0
             for item in items:
-                note = library_dao.get_note(item["id"])
-                markdown = (note or {}).get("markdown") or ""
+                markdown = latest_markdown(library_dao.read_result(item["id"]).get("markdown"))
                 if not markdown.strip():
                     continue
                 safe_title = re.sub(r'[\\/:*?"<>|]', " ", _clean_export_title(item.get("title") or item["id"]))
                 safe_title = re.sub(r"\s+", " ", safe_title).strip() or item["id"]
                 filename = f"{safe_title}.md"
-                if filename in used:
-                    filename = f"{safe_title}-{item['id'][:6]}.md"
-                used.add(filename)
+                number = 1
+                while filename.casefold() in used:
+                    number += 1
+                    filename = f"{safe_title}-{number}.md"
+                used.add(filename.casefold())
                 archive.writestr(filename, markdown.strip() + "\n")
                 written += 1
         if not written:
+            buffer.close()
             return R.error(msg="该分组没有可导出的笔记正文", code=404)
+        size = buffer.tell()
         buffer.seek(0)
+
+        def chunks():
+            with buffer:
+                yield from iter(lambda: buffer.read(256 * 1024), b"")
+
         filename = quote(f"{group_name}-笔记.zip")
         return StreamingResponse(
-            buffer,
+            chunks(),
             media_type="application/zip",
-            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+            headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}", "Content-Length": str(size)},
         )
     except Exception as exc:
         return R.error(msg=exc)
@@ -458,39 +462,29 @@ def export_notes(group_id: Optional[str] = None):
 @router.post("/notes/import")
 def import_notes(data: NoteImportRequest):
     try:
-        imported = 0
+        records = []
         for item in data.notes:
-            task_id = item.get("task_id") or item.get("id")
+            task_id = str(item.get("task_id") or item.get("id") or "").strip()
             if not task_id:
                 continue
-            library_dao.upsert_note(
-                task_id,
-                {
-                    "video_id": item.get("video_id"),
-                    "title": item.get("title"),
-                    "duration": item.get("duration"),
-                    "cover_url": item.get("cover_url"),
-                    "status": item.get("status", "SUCCESS"),
-                    "group_id": item.get("group_id"),
-                },
-            )
+            if not re.fullmatch(r"[\w-]+", task_id):
+                return R.error(msg="无效任务 ID", code=400)
+            records.append((task_id, {
+                **item, "duration": int(item.get("duration") or 0),
+                "status": item.get("status", "SUCCESS"), "group_id": item.get("group_id"),
+            }))
+        library_dao.NOTE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        for task_id, item in records:
             if item.get("markdown") or item.get("transcript"):
-                result_path = Path(library_dao.NOTE_OUTPUT_DIR) / f"{task_id}.json"
-                result_path.parent.mkdir(parents=True, exist_ok=True)
-                result_path.write_text(
-                    json.dumps(
-                        {
-                            "markdown": item.get("markdown", ""),
-                            "transcript": item.get("transcript", {}),
-                            "audio_meta": item.get("audio_meta", {}),
-                        },
-                        ensure_ascii=False,
-                        indent=2,
-                    ),
-                    encoding="utf-8",
-                )
-            imported += 1
-        return R.success(data={"imported": imported}, msg="导入完成")
+                result_path = library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json"
+                atomic_json(result_path, {
+                    "markdown": item.get("markdown", ""),
+                    "transcript": item.get("transcript", {}),
+                    "audio_meta": item.get("audio_meta", {}),
+                    "style": item.get("style"),
+                })
+        library_dao.upsert_notes(records)
+        return R.success(data={"imported": len(records)}, msg="导入完成")
     except Exception as exc:
         return R.error(msg=exc)
 
@@ -541,45 +535,38 @@ def prepare_note(data: NotePrepareRequest, background_tasks: BackgroundTasks):
                 platform=resolved_platform,
             )
 
-        if data.task_id and data.task_id.strip():
-            task_id = agent_workflow._validate_task_id(data.task_id)
-            existing = library_dao.get_note(task_id)
-            if not existing and not resolved_source:
-                return R.error(msg="笔记不存在", code=404)
-            was_already_success = bool(existing and existing.get("status") == TaskStatus.SUCCESS.value)
-            if not was_already_success:
-                update_status(
-                    task_id,
-                    TaskStatus.PENDING,
-                    message="已加入素材处理队列…",
-                    output_dir=agent_workflow._get_note_output_dir(),
-                )
-                library_dao.set_note_status(task_id, TaskStatus.PENDING.value)
-            initial_status = TaskStatus.SUCCESS.value if was_already_success else TaskStatus.PENDING.value
-        else:
-            task_id = str(uuid.uuid4())
-            video_id = extract_video_id(resolved_source, resolved_platform) if resolved_source else task_id
-            update_status(
-                task_id,
-                TaskStatus.PENDING,
-                message="已加入素材处理队列…",
-                output_dir=agent_workflow._get_note_output_dir(),
-            )
-            library_dao.upsert_note(
-                task_id,
-                {
-                    "video_id": video_id or task_id,
+        task_id = agent_workflow._validate_task_id(data.task_id) if (data.task_id or "").strip() else str(uuid.uuid4())
+        root = agent_workflow._get_note_output_dir()
+        existing = library_dao.get_note_metadata(task_id) if data.task_id else None
+        if not existing and not resolved_source:
+            return R.error(msg="笔记不存在", code=404)
+        if existing and existing["status"] not in (TaskStatus.SUCCESS, TaskStatus.PREPARED, TaskStatus.FAILED):
+            return R.error(msg="该任务正在处理，请勿重复提交。", code=409)
+        already_saved = bool(existing and existing["status"] == TaskStatus.SUCCESS)
+        initial_status = TaskStatus.SUCCESS.value if already_saved else TaskStatus.PENDING.value
+        if not already_saved:
+            request_path = root / f"{task_id}.request.json"
+            if not request_path.exists() and resolved_source:
+                atomic_json(request_path, {
+                    "task_id": task_id, "video_url": resolved_source, "platform": resolved_platform,
+                    "quality": data.quality, "style": data.style, "section": data.section,
+                    "group_id": data.group_id, "image_recognition": data.illustrated,
+                })
+            update_status(task_id, TaskStatus.PENDING, message="已加入素材处理队列…", output_dir=root)
+            if existing:
+                library_dao.set_note_status(task_id, initial_status)
+            else:
+                library_dao.upsert_note(task_id, {
+                    "video_id": extract_video_id(resolved_source, resolved_platform) or task_id,
                     "platform": resolved_platform,
-                    "title": f"正在解析 {agent_workflow._platform_label(resolved_platform)} 视频…",
-                    "status": TaskStatus.PENDING.value,
+                    "title": f"正在解析 {agent_workflow._platform_label(resolved_platform)} 内容…",
+                    "status": initial_status,
                     "group_id": data.group_id,
-                },
-            )
-            initial_status = TaskStatus.PENDING.value
+                })
 
-        def _run_prepare():
+        async def _run_prepare():
             try:
-                task_serial_executor.run(
+                await task_serial_executor.run_async(
                     agent_workflow.prepare_note_materials,
                     resolved_source,
                     task_id=task_id,
@@ -590,9 +577,12 @@ def prepare_note(data: NotePrepareRequest, background_tasks: BackgroundTasks):
                     group_id=data.group_id,
                     illustrated=data.illustrated,
                 )
-            except Exception:
-                # prepare_note_materials 已记录日志并在非 SUCCESS 情况下置为 FAILED
-                return
+            except Exception as exc:
+                # 来源/风格校验可能在生成器接管状态之前失败。
+                row = library_dao.get_note_metadata(task_id)
+                if not already_saved and row and row["status"] == TaskStatus.PENDING:
+                    update_status(task_id, TaskStatus.FAILED, message=str(exc), output_dir=root)
+                    library_dao.set_note_status(task_id, TaskStatus.FAILED.value)
 
         background_tasks.add_task(_run_prepare)
         return R.success(
@@ -625,7 +615,7 @@ def list_prepared_notes(limit: int = 50):
 @router.get("/notes/{task_id}")
 def get_note(task_id: str):
     try:
-        note = library_dao.get_note(task_id)
+        note = library_dao.get_note(task_id, for_response=True)
         if not note:
             return R.error(msg="笔记不存在", code=404)
         return R.success(data=note)
@@ -652,6 +642,8 @@ def delete_note(task_id: str):
         return R.success(msg="笔记已删除")
     except LookupError as exc:
         return R.error(msg=exc, code=404)
+    except ValueError as exc:
+        return R.error(msg=exc, code=409)
     except Exception as exc:
         return R.error(msg=exc)
 

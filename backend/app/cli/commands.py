@@ -68,7 +68,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_open.add_argument("--no-browser", action="store_true", help="仅拉起服务，不自动打开浏览器")
 
     # status
-    sub.add_parser("status", parents=[common], help="查看后端连通性、本地 FunASR/GPU 与全局安装状态")
+    sub.add_parser("status", parents=[common], help="查看后端连通性、转写引擎与全局安装状态")
 
     # skill
     sub.add_parser("skill", parents=[common], help="打印拾知小屋全局 SKILL.md 规范全文")
@@ -244,10 +244,15 @@ def _format_human(command: str, data: Any) -> str:
             f"Safety: delete_disabled={data.get('delete_disabled')} | secrets_protected={data.get('secrets_protected')} | audit={data.get('audit_count')}",
         ]
         tsum = (data.get("health") or {}).get("transcriber_summary") or {}
-        if tsum:
+        if tsum.get("type") == "funasr":
             lines.append(
                 f"ASR: {tsum.get('type')} | CUDA={tsum.get('cuda_available')} ({tsum.get('gpu_name') or 'CPU'}) | funasr_ready={tsum.get('funasr_ready')}"
             )
+        elif tsum.get("type"):
+            names = {"bcut": "必剪", "aliyun": "阿里云百炼", "groq": "Groq"}
+            label = names.get(tsum["type"], tsum["type"])
+            backup = names.get(tsum.get("fallback_type"), "未启用")
+            lines.append(f"笔记转写优先使用字幕 | 在线转写 {label} | 备用服务 {backup}")
         return "\n".join(lines)
 
     if command == "open" and isinstance(data, dict):

@@ -1,16 +1,20 @@
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Dict, Optional
 
-VALID_TRANSCRIBER_TYPES = ("funasr", "bcut", "kuaishou", "groq")
-LEGACY_TRANSCRIBER_TYPES = ("fast-whisper", "mlx-whisper")
+PAID_TRANSCRIBER_TYPES = ("aliyun", "groq")
+VALID_TRANSCRIBER_TYPES = ("funasr", "bcut", *PAID_TRANSCRIBER_TYPES)
+LEGACY_TRANSCRIBER_TYPES = ("fast-whisper", "mlx-whisper", "kuaishou")
 FUNASR_DEFAULT_MODEL_NAME = "seaco-paraformer-zh"
 
 
 def _normalize_transcriber_type(raw_type: Optional[str]) -> str:
     value = (raw_type or "").strip()
+    if value == "kuaishou":
+        return "bcut"
     if value in VALID_TRANSCRIBER_TYPES:
         return value
     return "funasr"
@@ -42,26 +46,36 @@ class TranscriberConfigManager:
 
     def _write(self, data: Dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False, suffix=".tmp") as f:
+            pending = Path(f.name)
+        try:
+            pending.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            pending.replace(self.path)
+        finally:
+            pending.unlink(missing_ok=True)
 
     def get_config(self) -> Dict[str, Any]:
-        """获取当前转写器配置；若旧配置文件仍含已移除的本地引擎，透明迁移为 funasr。"""
+        """旧本地引擎保留本地处理，旧快手转写迁移到必剪。"""
         data = self._read()
         raw_type = data.get("transcriber_type")
         if raw_type is None:
-            raw_type = os.getenv("TRANSCRIBER_TYPE", "funasr")
+            # An unreadable existing file must not change local processing into an upload.
+            raw_type = "funasr" if self.path.exists() else os.getenv("TRANSCRIBER_TYPE", "bcut")
 
         ttype = _normalize_transcriber_type(raw_type)
         raw_hotwords = data.get("hotwords", os.getenv("FUNASR_HOTWORDS", ""))
         hotwords = _normalize_hotwords(raw_hotwords)
 
-        # Auto-migrate legacy config/transcriber.json transparently to funasr
+        fallback = data.get("fallback_type", "")
+        if raw_type != "bcut" or fallback not in PAID_TRANSCRIBER_TYPES:
+            fallback = ""
         if self.path.exists() and (
             data.get("transcriber_type") in LEGACY_TRANSCRIBER_TYPES
             or "whisper_model_size" in data
         ):
             migrated = {"transcriber_type": ttype, "hotwords": hotwords}
+            if fallback:
+                migrated["fallback_type"] = fallback
             try:
                 self._write(migrated)
             except Exception:
@@ -69,6 +83,7 @@ class TranscriberConfigManager:
 
         return {
             "transcriber_type": ttype,
+            "fallback_type": fallback,
             "hotwords": hotwords,
             "whisper_model_size": "",
         }
@@ -78,11 +93,18 @@ class TranscriberConfigManager:
         transcriber_type: str,
         hotwords: Optional[str] = None,
         whisper_model_size: Optional[str] = None,
+        fallback_type: Optional[str] = None,
     ) -> Dict[str, Any]:
         """更新转写器配置并持久化（兼容忽略 whisper_model_size）。"""
         _ = whisper_model_size
-        existing = self._read()
+        if transcriber_type not in VALID_TRANSCRIBER_TYPES:
+            raise ValueError("不支持该转写引擎，请重新选择。")
+        existing = self.get_config()
         ttype = _normalize_transcriber_type(transcriber_type)
+        if fallback_type is None:
+            fallback_type = existing["fallback_type"] if ttype == "bcut" else ""
+        if fallback_type and (ttype != "bcut" or fallback_type not in PAID_TRANSCRIBER_TYPES):
+            raise ValueError("只有必剪可以指定阿里云百炼或 Groq 作为备用。")
         if hotwords is None:
             final_hotwords = _normalize_hotwords(existing.get("hotwords", ""))
         else:
@@ -91,6 +113,7 @@ class TranscriberConfigManager:
         self._write(
             {
                 "transcriber_type": ttype,
+                "fallback_type": fallback_type,
                 "hotwords": final_hotwords,
             }
         )
@@ -110,7 +133,7 @@ class TranscriberConfigManager:
         """当前转写器是否就绪可用。
 
         返回 {ready, transcriber_type, model_size, downloading, reason}：
-          - 在线引擎 (groq/bcut/kuaishou)：永远 ready（不需要本地模型）
+          - 在线引擎不依赖本地模型，密钥在真正需要音轨时校验，避免拦截已有字幕
           - funasr：检查 seaco_paraformer / fsmn_vad / ct_punc 三个子目录权重落盘
         """
         cfg = self.get_config()

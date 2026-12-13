@@ -1,14 +1,28 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { Cpu, Download, LoaderCircle, CheckCircle2, AlertCircle } from 'lucide-vue-next'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { AudioLines, Captions, Cloud, Cpu, Download, LoaderCircle, CheckCircle2, AlertCircle, Languages } from 'lucide-vue-next'
 import { api, type ApiFunASRModelStatus, type ApiTranscriberConfig } from '@/services/api'
 
-defineEmits<{ 'open-models': [] }>()
+defineEmits<{ 'open-models': [id: string] }>()
+
+const details: Record<string, { icon: typeof Cpu; hint: string }> = {
+  bcut: { icon: AudioLines, hint: '无需密钥，适合日常听课' },
+  aliyun: { icon: Cloud, hint: '中文长课 · Paraformer-v2' },
+  groq: { icon: Languages, hint: '多语言课程 · Whisper' },
+  funasr: { icon: Cpu, hint: '在电脑上识别，支持自定义热词' },
+}
+const backups = [
+  { value: '', label: '不启用' },
+  { value: 'aliyun', label: '阿里云百炼' },
+  { value: 'groq', label: 'Groq' },
+]
 
 const config = ref<ApiTranscriberConfig | null>(null)
-const engine = ref('funasr')
+const engine = ref('bcut')
+const fallback = ref('')
+const savedFallback = ref('')
 const hotwords = ref('')
-const savedEngine = ref('funasr')
+const savedEngine = ref('bcut')
 const savedHotwords = ref('')
 const funasrStatus = ref<ApiFunASRModelStatus | null>(null)
 const loading = ref(true)
@@ -20,6 +34,8 @@ let timer: number | undefined
 let disposed = false
 
 const isFunASR = computed(() => engine.value === 'funasr')
+const paidEngine = computed(() => engine.value === 'bcut' ? fallback.value : isFunASR.value ? '' : engine.value)
+const credentialError = computed(() => config.value?.credential_errors?.[paidEngine.value] || '')
 const funasrReady = computed(() => Boolean(funasrStatus.value?.downloaded ?? config.value?.funasr_ready))
 const isDownloading = computed(() => Boolean(downloading.value || funasrStatus.value?.downloading))
 const cudaAvailable = computed(() => Boolean(config.value?.cuda_available || funasrStatus.value?.device === 'cuda'))
@@ -34,36 +50,30 @@ const hardwareBadge = computed(() => {
   return 'CPU 模式'
 })
 const hasChanges = computed(
-  () => engine.value !== savedEngine.value || hotwords.value.trim() !== savedHotwords.value.trim(),
+  () => engine.value !== savedEngine.value || fallback.value !== savedFallback.value ||
+    hotwords.value.trim() !== savedHotwords.value.trim(),
 )
 
 async function refreshStatus() {
+  window.clearTimeout(timer)
   const result = await api.getTranscriberModelsStatus()
+  if (disposed || !isFunASR.value) return
   if (result?.funasr) {
     funasrStatus.value = result.funasr
     if (config.value) {
       config.value.funasr_ready = Boolean(result.funasr.downloaded)
     }
+    if (result.funasr.downloading) timer = window.setTimeout(retry, 3000)
   }
 }
 
 async function retry() {
-  if (!config.value) return load()
+  if (!config.value || !isFunASR.value) return load()
   error.value = ''
   try {
     await refreshStatus()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
-  }
-}
-
-async function pollStatus() {
-  try {
-    await refreshStatus()
-  } catch (cause) {
-    if (!config.value) error.value = cause instanceof Error ? cause.message : String(cause)
-  } finally {
-    if (!disposed) timer = window.setTimeout(pollStatus, 3000)
   }
 }
 
@@ -73,9 +83,9 @@ async function load() {
   try {
     const result = await api.getTranscriberConfig()
     config.value = result
-    engine.value = savedEngine.value = result.transcriber_type || 'funasr'
+    engine.value = savedEngine.value = result.transcriber_type || 'bcut'
+    fallback.value = savedFallback.value = result.fallback_type || ''
     hotwords.value = savedHotwords.value = result.hotwords ?? ''
-    await refreshStatus()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -91,12 +101,15 @@ async function save() {
     const normalizedHotwords = hotwords.value.trim()
     const saved = await api.saveTranscriberConfig({
       transcriber_type: engine.value,
+      fallback_type: fallback.value,
       hotwords: normalizedHotwords,
     })
     savedEngine.value = saved.transcriber_type || engine.value
+    fallback.value = savedFallback.value = saved.fallback_type || ''
     savedHotwords.value = saved.hotwords ?? normalizedHotwords
     hotwords.value = savedHotwords.value
     message.value = '转写配置已保存，下次生成笔记时立即生效。'
+    window.dispatchEvent(new Event('transcriber-changed'))
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -122,10 +135,15 @@ async function downloadFunASR() {
   }
 }
 
-onMounted(async () => {
-  await load()
-  if (!disposed) timer = window.setTimeout(pollStatus, 3000)
+watch(engine, () => {
+  window.clearTimeout(timer)
+  if (engine.value !== 'bcut') fallback.value = ''
+  if (isFunASR.value) void retry()
 })
+watch([engine, fallback, hotwords], () => {
+  if (!saving.value) message.value = ''
+})
+onMounted(load)
 
 onUnmounted(() => {
   disposed = true
@@ -135,34 +153,33 @@ onUnmounted(() => {
 
 <template>
   <section class="space-y-4" aria-labelledby="transcriber-heading">
-    <div class="flex flex-wrap items-center justify-between gap-2">
-      <div>
-        <h2 id="transcriber-heading" class="text-[16px] font-semibold">转写引擎</h2>
-        <p class="mt-1 text-[12px] leading-6 text-muted">
-          默认使用本地 FunASR 中文极速语音转写（支持 GPU 加速与专业热词增强），也可切换在线转写引擎。
-        </p>
-      </div>
-      <span
-        v-if="config"
-        class="inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11.5px] font-medium"
-        :class="cudaAvailable ? 'border-success/25 bg-success/10 text-success' : 'border-line bg-surface-2 text-muted'"
-      >
-        <Cpu :size="13" />
-        {{ hardwareBadge }}
-      </span>
+    <div>
+      <h2 id="transcriber-heading" class="font-serif !text-[24px] font-bold text-ink">转写引擎</h2>
+      <p class="mt-2 flex items-center gap-2 text-[12.5px] leading-6 text-muted">
+        <Captions :size="17" class="shrink-0 text-accent" />
+        优先使用已有文字和平台字幕。缺少字幕时，才会转写音轨。
+      </p>
     </div>
 
     <p v-if="loading" class="text-sm text-muted" role="status">正在读取转写配置…</p>
 
     <template v-else-if="config">
       <fieldset class="grid grid-cols-1 gap-2 sm:grid-cols-2" :disabled="saving || downloading">
-        <legend class="mb-2 text-[12px] text-muted">选择转写方式</legend>
+        <legend class="sr-only">选择转写方式</legend>
         <label
           v-for="item in config.available_types"
           :key="item.value"
-          class="flex cursor-pointer items-center gap-3 rounded-xl border p-4 text-[12px] transition-colors"
+          class="flex cursor-pointer items-center gap-3 rounded-xl border p-4 text-[13px] transition-colors focus-within:ring-2 focus-within:ring-accent/40"
           :class="engine === item.value ? 'border-accent bg-accent-soft' : 'border-line bg-surface hover:border-accent/40'"
         >
+          <span class="grid size-9 shrink-0 place-items-center rounded-xl bg-surface-2 text-accent">
+            <component :is="details[item.value]?.icon || AudioLines" :size="18" />
+          </span>
+          <span class="min-w-0 flex-1">
+            <span class="font-semibold text-ink">{{ item.label }}</span>
+            <small v-if="item.value === savedEngine" class="ml-1.5 text-accent">当前</small>
+            <small class="mt-0.5 block text-[11.5px] leading-5 text-muted">{{ details[item.value]?.hint }}</small>
+          </span>
           <input
             v-model="engine"
             type="radio"
@@ -170,10 +187,6 @@ onUnmounted(() => {
             :value="item.value"
             class="accent-[var(--color-accent)]"
           />
-          <span class="min-w-0 flex-1">
-            <span class="font-medium text-ink">{{ item.label }}</span>
-            <small v-if="item.value === savedEngine" class="ml-2 text-accent">当前已保存</small>
-          </span>
         </label>
       </fieldset>
 
@@ -260,12 +273,28 @@ onUnmounted(() => {
       </div>
 
       <!-- 在线转写说明 -->
-      <div v-else class="rounded-xl border border-line bg-surface p-4 text-[12px] leading-6 text-muted">
-        <template v-if="engine === 'groq'">
-          Groq 需要先在<button type="button" class="mx-1 text-accent underline" @click="$emit('open-models')">模型服务</button>中配置 Groq 供应商的 API Key。
-        </template>
+      <div v-else class="space-y-2.5 rounded-xl border border-line bg-surface p-4 text-[12px] leading-6 text-muted">
+        <fieldset v-if="engine === 'bcut'" :disabled="saving" class="flex flex-wrap gap-2">
+          <legend class="mb-2 text-[13px] font-semibold text-ink">必剪失败后的备用服务</legend>
+          <label v-for="item in backups" :key="item.value"
+            class="cursor-pointer rounded-full border px-3 py-1 focus-within:ring-2 focus-within:ring-accent/40"
+            :class="fallback === item.value ? 'border-accent bg-accent text-white' : 'border-line hover:border-accent/40'">
+            <input v-model="fallback" type="radio" name="transcriber-backup" :value="item.value" class="sr-only" />
+            {{ item.label }}
+          </label>
+        </fieldset>
+        <p v-if="!paidEngine">只向必剪发送音轨。失败后会提示你重试，不会切换到本地模型。</p>
         <template v-else>
-          此引擎通过在线服务转写，无需下载本地模型。转写时会上传视频音频，请确保网络可用；若遇到在线服务限流，系统会自动回退到本地 FunASR。
+          <p>
+            {{ engine === 'bcut' ? '必剪失败后，会自动把完整音轨发给备用服务。' : '转写时会把完整音轨发给所选服务。' }}
+            {{ paidEngine === 'aliyun' ? '百炼使用北京地域的临时存储，文件链接有效期为 48 小时。' : '长视频会分段转写并合并为完整字幕。' }}
+            使用该服务可能产生费用。
+          </p>
+          <p v-if="credentialError" role="alert" class="flex flex-wrap items-center gap-1.5 text-ink">
+            <AlertCircle :size="15" class="text-warning" />{{ credentialError }}
+            <button type="button" class="text-accent underline" @click="$emit('open-models', paidEngine === 'aliyun' ? 'qwen' : 'groq')">去配置</button>
+          </p>
+          <p v-else class="flex items-center gap-1.5 text-accent"><CheckCircle2 :size="15" />已检测到密钥，尚未验证额度和权限。</p>
         </template>
       </div>
 
@@ -273,7 +302,7 @@ onUnmounted(() => {
         <button
           type="button"
           class="rounded-lg bg-accent px-4 py-2.5 text-[12px] text-white disabled:opacity-50"
-          :disabled="saving || downloading || !hasChanges"
+          :disabled="saving || downloading || !hasChanges || Boolean(credentialError)"
           @click="save"
         >
           {{ saving ? '保存中…' : '保存转写配置' }}

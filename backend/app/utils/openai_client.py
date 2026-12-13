@@ -7,9 +7,10 @@
     `httpx.LocalProtocolError: Illegal header value b'Bearer '` 这种天书报错。
     在入口挡掉，给用户「xxx 的 API Key 未配置」这种能看懂的提示。
 """
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
-from openai import OpenAI
+if TYPE_CHECKING:
+    from openai import OpenAI
 
 from app.services.proxy_config_manager import ProxyConfigManager
 from app.utils.logger import get_logger
@@ -23,13 +24,15 @@ def build_openai_client(
     *,
     key_label: str = "API Key",
     timeout: Optional[float] = None,
-) -> OpenAI:
+) -> "OpenAI":
     """构造 OpenAI 客户端。api_key 为空直接抛清晰错误；代理已配置则注入。
 
     key_label 用于错误提示，例如 "Groq 的 API Key" / "OpenAI 供应商的 API Key"。
     """
     if not api_key or not str(api_key).strip():
         raise ValueError(f"{key_label} 未配置，请先在「设置」里填写后再使用")
+
+    from openai import OpenAI
 
     kwargs = {"api_key": str(api_key).strip(), "base_url": base_url}
     if timeout is not None:
@@ -40,6 +43,6 @@ def build_openai_client(
         # 延迟 import httpx：仅在确实要走代理时才需要
         import httpx
         kwargs["http_client"] = httpx.Client(proxy=proxy_url, timeout=timeout or 600.0)
-        logger.info(f"OpenAI 客户端走代理: {proxy_url}")
+        logger.info("OpenAI 客户端已启用代理")
 
     return OpenAI(**kwargs)

@@ -2,10 +2,12 @@ import os
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks
+from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
 from app.services.cookie_manager import CookieConfigManager
-from app.services.transcriber_config_manager import TranscriberConfigManager
+from app.services.transcriber_config_manager import PAID_TRANSCRIBER_TYPES, TranscriberConfigManager
+from app.transcriber.online import credential_error
 from app.transcriber import model_download_state as dl_state
 from app.transcriber.funasr_transcriber import (
     FUNASR_DOWNLOAD_KEY,
@@ -48,31 +50,34 @@ def update_cookie(data: CookieUpdateRequest):
 
 class TranscriberConfigRequest(BaseModel):
     transcriber_type: str
+    fallback_type: Optional[str] = None
     hotwords: Optional[str] = None
     whisper_model_size: Optional[str] = None
 
 
 AVAILABLE_TRANSCRIBER_TYPES = [
-    {"value": "funasr", "label": "FunASR 极速中文（本地 GPU）"},
     {"value": "bcut", "label": "必剪（在线）"},
-    {"value": "kuaishou", "label": "快手（在线）"},
+    {"value": "aliyun", "label": "阿里云百炼（在线）"},
     {"value": "groq", "label": "Groq（在线）"},
+    {"value": "funasr", "label": "FunASR（本地）"},
 ]
 
 
 @router.get("/transcriber_config")
 def get_transcriber_config():
     config = transcriber_config_manager.get_config()
-    cuda_info = get_cuda_info()
-    funasr_ready = is_funasr_downloaded()
+    local = config["transcriber_type"] == "funasr"
+    cuda_info = get_cuda_info() if local else {"cuda_available": False, "gpu_name": None}
     return R.success(
         data={
             "transcriber_type": config["transcriber_type"],
+            "fallback_type": config["fallback_type"],
+            "credential_errors": {engine: credential_error(engine) for engine in PAID_TRANSCRIBER_TYPES},
             "hotwords": config["hotwords"],
             "available_types": AVAILABLE_TRANSCRIBER_TYPES,
             "cuda_available": cuda_info["cuda_available"],
             "gpu_name": cuda_info["gpu_name"],
-            "funasr_ready": funasr_ready,
+            "funasr_ready": is_funasr_downloaded() if local else False,
             "whisper_model_size": "",
             "whisper_model_sizes": [],
             "mlx_whisper_available": False,
@@ -82,11 +87,20 @@ def get_transcriber_config():
 
 @router.post("/transcriber_config")
 def update_transcriber_config(data: TranscriberConfigRequest):
-    config = transcriber_config_manager.update_config(
-        transcriber_type=data.transcriber_type,
-        hotwords=data.hotwords,
-        whisper_model_size=data.whisper_model_size,
-    )
+    for engine in (data.transcriber_type, data.fallback_type):
+        if engine in PAID_TRANSCRIBER_TYPES:
+            error = credential_error(engine)
+            if error:
+                return R.error(msg=error, code=400)
+    try:
+        config = transcriber_config_manager.update_config(
+            transcriber_type=data.transcriber_type,
+            fallback_type=data.fallback_type,
+            hotwords=data.hotwords,
+            whisper_model_size=data.whisper_model_size,
+        )
+    except ValueError as exc:
+        return R.error(msg=exc, code=400)
     return R.success(data=config)
 
 
@@ -234,6 +248,10 @@ def download_transcriber_model(
 @router.get("/sys_health")
 async def sys_health():
     """结构化健康状态——任何子项异常都不应让整个 endpoint 5xx。"""
+    return await run_in_threadpool(_health_report)
+
+
+def _health_report():
     ffmpeg_status = "ok"
     try:
         ensure_ffmpeg_or_raise()
@@ -287,6 +305,10 @@ async def sys_check():
 @router.get("/deploy_status")
 async def deploy_status():
     """返回部署监控所需的所有状态信息。"""
+    return await run_in_threadpool(_deployment_report)
+
+
+def _deployment_report():
     cuda_raw = get_cuda_info()
     cuda_info = {
         "available": cuda_raw["cuda_available"],

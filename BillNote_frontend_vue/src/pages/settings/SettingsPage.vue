@@ -198,6 +198,12 @@ async function loadProviders() {
   }
 }
 
+function openTranscriberProvider(id: string) {
+  active.value = 'model'
+  selectedId.value = id
+  void selectProvider(providers.value.find(provider => provider.id === id))
+}
+
 async function selectProvider(provider?: ApiProvider) {
   if (!provider) return
   selectedId.value = provider.id
@@ -597,7 +603,7 @@ async function removeModel(model: ApiModel) {
           </div>
 
           <!-- 转写引擎 -->
-          <TranscriberSettings v-else-if="active === 'transcriber'" @open-models="active = 'model'" />
+          <TranscriberSettings v-else-if="active === 'transcriber'" @open-models="openTranscriberProvider" />
           <VisualSettings v-else-if="active === 'visual'" @open-models="active = 'model'" />
           <NoteStyleSettings v-else-if="active === 'style'" />
           <AgentSettings v-else-if="active === 'agent'" />

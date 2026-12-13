@@ -629,6 +629,7 @@ class UniversalDownloader(Downloader):
         output_dir: str,
         *,
         platform: str,
+        cookie: Optional[str] = None,
         skip_download: bool = False,
         require_images: bool = True,
     ) -> AudioDownloadResult:
@@ -663,6 +664,7 @@ class UniversalDownloader(Downloader):
         downloaded: DownloadedGallery = download_gallery_post(
             post,
             dest_dir=gallery_dir,
+            cookie=cookie,
             proxy=self._get_proxy(),
             require_images=require_images,
         )
@@ -738,6 +740,7 @@ class UniversalDownloader(Downloader):
             post,
             output_dir,
             platform=post.platform or platform,
+            cookie=cookie_str,
             skip_download=skip_download,
             require_images=False,
         )
@@ -808,6 +811,7 @@ class UniversalDownloader(Downloader):
                                 gallery_post,
                                 output_dir,
                                 platform="xiaohongshu",
+                                cookie=cookie_str,
                                 skip_download=skip_download,
                                 require_images=True,
                             )
@@ -884,6 +888,7 @@ class UniversalDownloader(Downloader):
                         meta_gallery,
                         output_dir,
                         platform="xiaohongshu",
+                        cookie=cookie_str,
                         skip_download=skip_download,
                         require_images=True,
                     )
@@ -1175,6 +1180,7 @@ class UniversalDownloader(Downloader):
                         x_post,
                         target_dir,
                         platform="x",
+                        cookie=self._get_cookie("x"),
                         skip_download=skip_download,
                         require_images=False,
                     )

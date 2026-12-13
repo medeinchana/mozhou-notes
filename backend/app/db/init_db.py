@@ -27,6 +27,9 @@ def _ensure_video_task_columns(engine) -> None:
         for column, ddl in _VIDEO_TASK_COLUMNS.items():
             if column not in existing:
                 conn.exec_driver_sql(f"ALTER TABLE video_tasks ADD COLUMN {column} {ddl}")
+        # create_all 不会给已有表建新索引，先补齐旧表字段再创建。
+        for index in VideoTask.__table__.indexes:
+            index.create(bind=conn, checkfirst=True)
 
 
 def init_db():

@@ -58,7 +58,9 @@ export interface ApiGenerateNoteRequest {
 }
 
 export interface ApiTranscriberConfig {
-  transcriber_type: 'funasr' | 'bcut' | 'kuaishou' | 'groq' | string
+  transcriber_type: string
+  fallback_type?: string
+  credential_errors?: Record<string, string>
   hotwords: string
   available_types: { value: string; label: string }[]
   cuda_available: boolean
@@ -610,8 +612,8 @@ export const api = {
   getDownloaderCookie: (platform: string) => request<{ cookie: string } | null>(`/get_downloader_cookie/${platform}`),
   saveDownloaderCookie: (platform: string, cookie: string) => request<null>('/update_downloader_cookie', { method: 'POST', body: JSON.stringify({ platform, cookie }) }),
   getTranscriberConfig: () => request<ApiTranscriberConfig>('/transcriber_config'),
-  saveTranscriberConfig: (payload: { transcriber_type: string; hotwords?: string }) =>
-    request<{ transcriber_type: string; hotwords?: string }>('/transcriber_config', { method: 'POST', body: JSON.stringify(payload) }),
+  saveTranscriberConfig: (payload: { transcriber_type: string; fallback_type: string; hotwords?: string }) =>
+    request<{ transcriber_type: string; fallback_type: string; hotwords?: string }>('/transcriber_config', { method: 'POST', body: JSON.stringify(payload) }),
   getTranscriberModelsStatus: () => request<ApiTranscriberModelsStatus>('/transcriber_models_status'),
   downloadTranscriberModel: (payload: { transcriber_type?: string; model_size?: string } = { transcriber_type: 'funasr', model_size: 'seaco-paraformer-zh' }) =>
     request<unknown>('/transcriber_download', { method: 'POST', body: JSON.stringify(payload) }),

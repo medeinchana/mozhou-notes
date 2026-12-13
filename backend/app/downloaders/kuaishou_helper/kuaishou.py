@@ -14,6 +14,7 @@ headers = {
     'Accept-Language': 'zh-CN,zh;q=0.9',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
+    # 'Cookie': 'did=web_9e8cfa4403000587b9e7d67233e6b04c; didv=1719811812378; kpf=PC_WEB; clientid=3; kpn=KUAISHOU_VISION',
     'Origin': 'https://www.kuaishou.com',
     'Pragma': 'no-cache',
     'Referer': 'https://www.kuaishou.com/',

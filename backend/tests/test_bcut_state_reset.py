@@ -25,7 +25,8 @@ class _FakeSession:
         self.upload_urls_count = upload_urls_count
         self.commit_payloads = []
 
-    def post(self, url, data=None, headers=None):
+    def post(self, url, data=None, headers=None, timeout=None):
+        assert timeout
         if url == bcut_module.API_REQ_UPLOAD:
             body = json.loads(data)
             return _FakeResp({
@@ -43,7 +44,8 @@ class _FakeSession:
             return _FakeResp({"code": 0, "data": {"download_url": "http://fake/dl"}})
         raise AssertionError(f"unexpected post: {url}")
 
-    def put(self, url, data=None, headers=None):
+    def put(self, url, data=None, headers=None, timeout=None):
+        assert timeout
         return _FakeResp(etag=f"etag-{url[-1]}")
 
 
@@ -72,3 +74,24 @@ def test_first_upload_unchanged(tmp_path):
     commits = _upload_file(t, tmp_path, "a.mp3", b"aaa", chunks=1)
     assert commits[0]["Etags"] == "etag-0"
     assert commits[0]["UploadId"] == "up"
+
+
+def test_timeout_retries_only_current_part(tmp_path, monkeypatch):
+    audio = tmp_path / "lecture.mp3"
+    audio.write_bytes(b"123456789012")
+    t = BcutTranscriber()
+    t.session = _FakeSession(per_size=5, upload_urls_count=3)
+    parts = []
+    put = t.session.put
+
+    def flaky(url, data, **kwargs):
+        parts.append(data)
+        if len(parts) == 2:
+            raise bcut_module.requests.Timeout("timeout")
+        return put(url, data=data, **kwargs)
+
+    monkeypatch.setattr(t.session, "put", flaky)
+    monkeypatch.setattr(bcut_module.time, "sleep", lambda _: None)
+    t._upload(str(audio))
+    assert parts == [b"12345", b"67890", b"67890", b"12"]
+    assert t.session.commit_payloads[0]["Etags"] == "etag-0,etag-1,etag-2"

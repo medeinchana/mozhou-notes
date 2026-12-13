@@ -8,8 +8,9 @@ from app.gpt.gpt_factory import GPTFactory
 from app.models.model_config import ModelConfig
 from app.services.provider import ProviderService
 from app.services.vector_store import VectorStoreManager
-from app.services.chat_tools import TOOLS, execute_tool, _load_note_data
+from app.services.chat_tools import TOOLS, note_tool_runner, _load_note_data
 from app.utils.logger import get_logger
+from app.utils.note_helper import latest_markdown
 
 logger = get_logger(__name__)
 
@@ -29,7 +30,7 @@ SYSTEM_PROMPT = """你是一个视频笔记问答助手。你拥有以下能力�
 - 先用 1~3 句话给出结论，再给依据和必要的推导；不要一上来铺陈背景。
 - 回答关于视频具体原话、细节时，用 lookup_transcript 查询原文。
 - 回答关于作者、标题等基本信息时，用 get_video_info 查询。
-- 引用内容时在句末标注来源：`[来源: 转写 mm:ss]` 或 `[来源: 笔记 · 章节名]`。
+- 区分老师口述、屏幕内容和笔记总结。引用时标注 [来源: 转写 mm:ss]、[来源: 画面 mm:ss] 或 [来源: 笔记 · 章节名]。
 - 如果检索内容和工具结果都不足以回答，明确说“笔记中没有相关内容”，不要猜。
 - 请用中文回答，保持简洁准确；公式用 `$...$` 或 `$$...$$`。"""
 
@@ -42,7 +43,7 @@ CLI_AGENT_SYSTEM_PROMPT = """你是一个视频笔记问答助手。系统已为
 回答要求：
 - 先用 1~3 句话给出结论，再给依据和必要的推导；不要一上来铺陈背景。
 - 严格基于上方参考内容作答，不要调用任何外部工具或读取本地文件系统。
-- 引用内容时在句末标注来源：`[来源: 转写 mm:ss]` 或 `[来源: 笔记 · 章节名]`。
+- 区分老师口述、屏幕内容和笔记总结。引用时标注 [来源: 转写 mm:ss]、[来源: 画面 mm:ss] 或 [来源: 笔记 · 章节名]。
 - 如果参考内容不足以回答，明确说“笔记中没有相关内容”，不要猜。
 - 请用中文回答，保持简洁准确；公式用 `$...$` 或 `$$...$$`。"""
 
@@ -63,10 +64,7 @@ def _supplement_sparse_context(task_id: str, context: str, chunks: list[dict]) -
         if title:
             extras.append(f"[视频标题]\n{title}")
 
-    md = data.get("markdown") or ""
-    if isinstance(md, list):
-        md = md[-1].get("content", "") if md and isinstance(md[-1], dict) else ""
-    md_text = str(md).strip()
+    md_text = latest_markdown(data.get("markdown")).strip()
     if md_text:
         extras.append(f"[完整笔记正文]\n{md_text[:24000]}")
     else:
@@ -96,7 +94,8 @@ def _build_context(chunks: list[dict]) -> str:
         else:
             start = meta.get("start_time", 0)
             end = meta.get("end_time", 0)
-            label = f"[转录 - {start:.0f}s~{end:.0f}s]"
+            source = "画面" if source_type == "vision" else "转录"
+            label = f"[{source} - {start:.0f}s~{end:.0f}s]" if start or end else f"[{source}]"
         parts.append(f"{label}\n{chunk['text']}")
     return "\n\n".join(parts)
 
@@ -206,6 +205,7 @@ def stream_chat(
             yield _sse("error", {"message": str(exc)})
         return
 
+    run_tool = note_tool_runner(task_id)
     for round_i in range(3):
         content_parts: list[str] = []
         tool_calls: dict[int, dict] = {}
@@ -257,7 +257,7 @@ def stream_chat(
             except json.JSONDecodeError:
                 args = {}
             logger.info(f"Chat stream tool call [{round_i + 1}/3]: {call['function']['name']}({args})")
-            result = execute_tool(task_id, call["function"]["name"], args)
+            result = run_tool(call["function"]["name"], args)
             messages.append({
                 "role": "tool",
                 "tool_call_id": call["id"],
@@ -310,6 +310,7 @@ def chat(
         return {"answer": msg.content or "", "sources": sources}
 
     # 4. Tool calling 循环（最多 3 轮）
+    run_tool = note_tool_runner(task_id)
     max_rounds = 3
     for round_i in range(max_rounds):
         response = create_chat_completion(
@@ -338,7 +339,7 @@ def chat(
 
             logger.info(f"Tool call [{round_i+1}/{max_rounds}]: {fn_name}({fn_args})")
 
-            result = execute_tool(task_id, fn_name, fn_args)
+            result = run_tool(fn_name, fn_args)
 
             messages.append({
                 "role": "tool",

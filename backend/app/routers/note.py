@@ -2,31 +2,33 @@
 import json
 import os
 import re
+import shutil
 import uuid
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from pydantic_core import from_json
 from pathlib import Path
 from typing import List, Optional, Literal
 from urllib.parse import unquote, urlparse
 
-from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Form
-from pydantic import BaseModel, Field, validator, field_validator, model_validator
+from fastapi import APIRouter, HTTPException, BackgroundTasks, UploadFile, File, Form, Request
+from pydantic import BaseModel, Field, field_validator, model_validator
 from dataclasses import asdict
 
-from app.db.video_task_dao import get_task_by_video
 from app.enmus.exception import NoteErrorEnum
 from app.enmus.note_enums import DownloadQuality
 from app.exceptions.note import NoteError
-from app.db.library_dao import get_note, set_note_status, upsert_note
+from app.db.library_dao import delete_by_source, get_note, get_note_metadata, set_note_status, upsert_note, upsert_notes
 from app.services.note import NoteGenerator, infer_initial_content_kind, is_known_gallery_or_article_url, logger
 from app.services.task_serial_executor import MAX_TASK_WORKERS, task_serial_executor
 from app.services.task_status import update_status
+from app.utils.atomic_file import atomic_json
+from app.utils.note_helper import parse_for_response
 from app.utils.response import ResponseWrapper as R
 from app.utils.url_parser import extract_video_id, normalize_video_url
 from app.utils.douyin_url import normalize_douyin_url
 from app.validators.video_url_validator import is_supported_video_url
-from fastapi import APIRouter, Request, HTTPException
 from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 import httpx
 from app.enmus.task_status_enums import TaskStatus
 
@@ -131,6 +133,8 @@ class VideoRequest(BaseModel):
     def validate_local_path(self):
         platform = (self.platform or "").strip().lower()
         url = (self.video_url or "").strip()
+        if not url:
+            raise ValueError("请提供有效的链接或本地媒体文件")
         if platform == "local" or url.startswith(("/uploads/", "/media/")):
             if not url or "\x00" in url:
                 raise ValueError("本地媒体路径不能为空或包含非法字符")
@@ -152,6 +156,8 @@ class VideoRequest(BaseModel):
                 unquoted = unquote(url)
                 if "\x00" in unquoted or any(part == ".." for part in re.split(r"[/\\]", unquoted)):
                     raise ValueError("非法的本地路径：禁止路径穿越")
+        elif urlparse(url).scheme.lower() not in ("http", "https"):
+            raise ValueError("请输入有效的 HTTP 或 HTTPS 链接")
         return self
 
 
@@ -210,12 +216,6 @@ def _sanitize_upload_filename(raw_filename: Optional[str]) -> tuple[str, str]:
     return original_name, safe_name
 
 
-def save_note_to_file(task_id: str, note):
-    os.makedirs(NOTE_OUTPUT_DIR, exist_ok=True)
-    with open(os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.json"), "w", encoding="utf-8") as f:
-        json.dump(asdict(note), f, ensure_ascii=False, indent=2)
-
-
 def _persist_prefetched_transcript(task_id: str, transcript: dict, section: Optional[str] = None) -> None:
     """把客户端预取的字幕写到 NoteGenerator 期望的转写缓存文件里。
 
@@ -253,8 +253,7 @@ def _persist_prefetched_transcript(task_id: str, transcript: dict, section: Opti
 
     os.makedirs(NOTE_OUTPUT_DIR, exist_ok=True)
     target = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}_transcript.json")
-    with open(target, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    atomic_json(Path(target), payload)
     logger.info(f"已写入客户端预取字幕缓存: {target} ({len(payload['segments'])} 段)")
 
 
@@ -269,8 +268,6 @@ def run_note_task(task_id: str, video_url: str, platform: str, quality: Download
     if not model_name or not provider_id:
         raise HTTPException(status_code=400, detail="请选择模型和提供者")
 
-    request_path = Path(NOTE_OUTPUT_DIR) / f"{task_id}.request.json"
-    request_path.parent.mkdir(parents=True, exist_ok=True)
     request_data = VideoRequest(
         task_id=task_id, video_url=video_url, platform=platform, quality=quality,
         link=link, screenshot=screenshot, model_name=model_name, provider_id=provider_id,
@@ -280,87 +277,76 @@ def run_note_task(task_id: str, video_url: str, platform: str, quality: Download
         visual_mode=visual_mode, visual_public_upload_consent=visual_public_upload_consent,
         section=section,
     )
-    temporary_path = request_path.with_suffix('.tmp')
-    temporary_path.write_text(request_data.model_dump_json(exclude={'prefetched_transcript'}), encoding='utf-8')
-    temporary_path.replace(request_path)
+    _save_request(request_data)
+    (executor or task_serial_executor).run(_execute_note_task, request_data)
 
-    def _execute_note_task():
-        note = NoteGenerator().generate(
-            video_url=video_url,
-            platform=platform,
-            quality=quality,
-            task_id=task_id,
-            model_name=model_name,
-            provider_id=provider_id,
-            link=link,
-            _format=_format,
-            style=style,
-            extras=extras,
-            screenshot=screenshot,
-            video_understanding=video_understanding,
-            video_interval=video_interval,
-            grid_size=grid_size,
-            image_recognition=image_recognition,
-            visual_mode=visual_mode, visual_public_upload_consent=visual_public_upload_consent,
-            section=section,
-        )
 
-        logger.info(f"Note generated: {task_id}")
-        if not note or not note.markdown:
-            logger.warning(f"任务 {task_id} 执行失败，跳过保存")
-            return
-        save_note_to_file(task_id, note)
+def _save_request(job: VideoRequest) -> None:
+    path = Path(NOTE_OUTPUT_DIR) / f"{job.task_id}.request.json"
+    atomic_json(path, job.model_dump(mode="json", exclude={"prefetched_transcript"}))
 
-        # 自动建立向量索引（用于 AI 问答），失败不影响笔记生成
+
+def _execute_note_task(job: VideoRequest):
+    task_id = job.task_id
+    try:
+        options = job.model_dump(exclude={"prefetched_transcript", "group_id"})
+        options["_format"] = options.pop("format")
+        note = NoteGenerator().generate(**options)
+    except Exception as exc:
+        logger.exception("任务启动失败 (task_id=%s)", task_id)
         try:
-            from app.services.vector_store import VectorStoreManager
-            VectorStoreManager().index_task(task_id)
-        except Exception as e:
-            logger.warning(f"向量索引失败（不影响笔记）: {e}")
-
-    logger.info(f"任务进入执行队列 (task_id={task_id})")
-    (executor or task_serial_executor).run(_execute_note_task)
+            update_status(task_id, TaskStatus.FAILED, message=str(exc), output_dir=NOTE_OUTPUT_DIR)
+        finally:
+            set_note_status(task_id, TaskStatus.FAILED.value)
+        return
+    if not note or not note.markdown:
+        return  # generate 已记录具体原因
+    from app.services.vector_store import refresh_index
+    refresh_index(task_id)
 
 
 @router.post('/delete_task')
 def delete_task(data: RecordRequest):
     try:
-        # TODO: 待持久化完成
-        # NoteGenerator().delete_note(video_id=data.video_id, platform=data.platform)
+        delete_by_source(data.video_id, data.platform)
         return R.success(msg='删除成功')
+    except LookupError as exc:
+        return R.error(msg=exc, code=404)
+    except ValueError as exc:
+        return R.error(msg=exc, code=409)
     except Exception as e:
         return R.error(msg=e)
 
 
+def _copy_upload(file: UploadFile, destination: Path) -> int:
+    """在线程池中分块写入，避免文件还在上传时被媒体扫描或音视频处理读到。"""
+    tmp = destination.with_name(f".{uuid.uuid4().hex}.part")
+    try:
+        with tmp.open("xb") as stream:
+            shutil.copyfileobj(file.file, stream, length=UPLOAD_CHUNK_SIZE)
+            size = stream.tell()
+        if size == 0:
+            raise ValueError("上传文件为空，请重新选择。")
+        tmp.replace(destination)
+        return size
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 @router.post("/upload")
-async def upload(file: UploadFile = File(...)):
+def upload(file: UploadFile = File(...)):
     try:
         original_name, safe_name = _sanitize_upload_filename(file.filename)
+        upload_root = Path(UPLOAD_DIR).resolve()
+        upload_root.mkdir(parents=True, exist_ok=True)
+        file_location = (upload_root / safe_name).resolve()
+        if not file_location.is_relative_to(upload_root):
+            raise ValueError("非法的文件保存路径")
+        total_bytes = _copy_upload(file, file_location)
     except ValueError as exc:
-        await file.close()
         return R.error(msg=str(exc), code=400)
-
-    upload_root = Path(UPLOAD_DIR).resolve()
-    upload_root.mkdir(parents=True, exist_ok=True)
-    file_location = (upload_root / safe_name).resolve()
-    if not file_location.is_relative_to(upload_root):
-        await file.close()
-        return R.error(msg="非法的文件保存路径", code=400)
-
-    total_bytes = 0
-    try:
-        with open(file_location, "wb") as f:
-            while True:
-                chunk = await file.read(UPLOAD_CHUNK_SIZE)
-                if not chunk:
-                    break
-                f.write(chunk)
-                total_bytes += len(chunk)
-    except Exception:
-        file_location.unlink(missing_ok=True)
-        raise
     finally:
-        await file.close()
+        file.file.close()
 
     return R.success({
         "url": f"/uploads/{safe_name}",
@@ -371,71 +357,52 @@ async def upload(file: UploadFile = File(...)):
 
 
 @router.post("/upload_gallery")
-async def upload_gallery(
+def upload_gallery(
     files: List[UploadFile] = File(...),
     title: Optional[str] = Form(default=None),
 ):
-    """上传单张或多张本地图片（如小红书/抖音截图、PPT 课件页），生成本地图集清单供多模态分析。"""
-    if not files:
-        return R.error(msg="请至少选择一张图片", code=400)
-    if len(files) > 40:
-        for f in files:
-            await f.close()
-        return R.error(msg="单次最多支持上传 40 张图片", code=400)
-
-    upload_root = Path(UPLOAD_DIR).resolve()
-    batch_id = uuid.uuid4().hex[:10]
-    batch_dir = (upload_root / "galleries" / batch_id).resolve()
-    if not batch_dir.is_relative_to(upload_root):
-        return R.error(msg="非法的文件保存路径", code=400)
-    batch_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_urls: List[str] = []
-    first_stem = ""
-    total_bytes = 0
+    """按上传顺序保存课件图片，整批写入后再发布图集清单。"""
     try:
-        for idx, file in enumerate(files, start=1):
-            try:
-                original_name, safe_name = _sanitize_upload_filename(file.filename)
-                ext = Path(safe_name).suffix.lower()
-                if ext not in ALLOWED_IMAGE_UPLOAD_SUFFIXES:
-                    raise ValueError(f"多图上传仅支持 JPG / PNG / WebP 图片（检测到 {original_name}）")
-                if not first_stem:
-                    first_stem = Path(original_name).stem.strip()
-                ordered_name = f"{idx:02d}_{safe_name}"
-                dest = (batch_dir / ordered_name).resolve()
-                if not dest.is_relative_to(batch_dir):
-                    raise ValueError("非法的文件名")
-                with open(dest, "wb") as fp:
-                    while True:
-                        chunk = await file.read(UPLOAD_CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        fp.write(chunk)
-                        total_bytes += len(chunk)
-                saved_urls.append(f"/uploads/galleries/{batch_id}/{ordered_name}")
-            finally:
-                await file.close()
+        if not files or len(files) > 40:
+            raise ValueError("请选择 1 到 40 张图片")
+        names = [_sanitize_upload_filename(file.filename) for file in files]
+        for original_name, safe_name in names:
+            if Path(safe_name).suffix.lower() not in ALLOWED_IMAGE_UPLOAD_SUFFIXES:
+                raise ValueError(f"多图上传仅支持 JPG / PNG / WebP 图片（检测到 {original_name}）")
+
+        upload_root = Path(UPLOAD_DIR).resolve()
+        batch_id = uuid.uuid4().hex[:10]
+        batch_dir = (upload_root / "galleries" / batch_id).resolve()
+        if not batch_dir.is_relative_to(upload_root):
+            raise ValueError("非法的文件保存路径")
+        batch_dir.mkdir(parents=True, exist_ok=False)
+        saved = []
+        total_bytes = 0
+        try:
+            for idx, (file, (_, safe_name)) in enumerate(zip(files, names), start=1):
+                dest = batch_dir / f"{idx:02d}_{safe_name}"
+                total_bytes += _copy_upload(file, dest)
+                saved.append(dest)
+            saved_urls = [f"/uploads/galleries/{batch_id}/{dest.name}" for dest in saved]
+            first_stem = Path(names[0][0]).stem.strip() or "本地图文素材"
+            clean_title = (title or "").strip() or (
+                f"{first_stem}（共{len(saved)}张）" if len(saved) > 1 else first_stem
+            )
+            manifest_name = f"{batch_id}.gallery.json"
+            atomic_json(batch_dir.parent / manifest_name, {
+                "batch_id": batch_id, "title": clean_title, "images": saved_urls,
+            })
+        except Exception:
+            for dest in saved:
+                dest.unlink(missing_ok=True)
+            batch_dir.rmdir()
+            raise
     except ValueError as exc:
         return R.error(msg=str(exc), code=400)
+    finally:
+        for file in files:
+            file.file.close()
 
-    clean_title = (title or "").strip() or (
-        f"{first_stem}（共{len(saved_urls)}张）" if len(saved_urls) > 1 and first_stem else (first_stem or "本地图文素材")
-    )
-    manifest_name = f"{batch_id}.gallery.json"
-    manifest_path = (upload_root / "galleries" / manifest_name).resolve()
-    manifest_path.write_text(
-        json.dumps(
-            {
-                "batch_id": batch_id,
-                "title": clean_title,
-                "images": saved_urls,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
     return R.success({
         "url": f"/uploads/galleries/{manifest_name}",
         "title": clean_title,
@@ -462,7 +429,7 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
         # 就绪门禁：本地转写引擎（FunASR）必须等模型下载完才能跑视频，
         # 否则任务会卡在首次下载，用户只看到一个静默失败的任务。
         # 客户端已抓好字幕（prefetched_transcript）或明确为纯图文/公众号长文则不需要语音转写，跳过检查。
-        if not data.prefetched_transcript and not is_known_gallery_or_article_url(data.video_url, data.platform):
+        if data.prefetched_transcript is None and not is_known_gallery_or_article_url(data.video_url, data.platform):
             from app.services.transcriber_config_manager import TranscriberConfigManager
             readiness = TranscriberConfigManager().is_model_ready()
             if not readiness["ready"]:
@@ -478,22 +445,29 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                     },
                 )
 
+        if not data.model_name.strip() or not data.provider_id.strip():
+            return R.error(msg="请选择模型和供应商", code=400)
         video_id = extract_video_id(data.video_url, data.platform)
-        # if not video_id:
-        #     raise HTTPException(status_code=400, detail="无法提取视频 ID")
-        # existing = get_task_by_video(video_id, data.platform)
-        # if existing:
-        #     return R.error(
-        #         msg='笔记已生成，请勿重复发起',
-        #
-        #     )
+        task_id = str(uuid.UUID(data.task_id)) if data.task_id else str(uuid.uuid4())
+        job = data.model_copy(update={"task_id": task_id, "prefetched_transcript": None})
+
+        def stage_job():
+            if data.prefetched_transcript is not None:
+                _persist_prefetched_transcript(task_id, data.prefetched_transcript, section=data.section)
+            _save_request(job)
+
         if data.task_id:
-            # 如果传了task_id，说明是重试！
-            task_id = str(uuid.UUID(data.task_id))
             with _retry_submission_lock:
                 existing = get_note(task_id)
                 status_path = Path(NOTE_OUTPUT_DIR) / f"{task_id}.status.json"
-                status = json.loads(status_path.read_text(encoding='utf-8')).get('status') if status_path.exists() else existing and existing.get('status')
+                status = existing and existing.get("status")
+                if status_path.exists():
+                    try:
+                        status = from_json(status_path.read_bytes()).get("status") or status
+                    except (ValueError, AttributeError):
+                        pass
+                if status == TaskStatus.SUCCESS.value and existing and not (existing.get("markdown") or existing.get("transcript")):
+                    status = TaskStatus.FAILED.value
                 if not existing or status not in (TaskStatus.FAILED.value, TaskStatus.PREPARED.value):
                     return R.error(msg="只有失败或待精写的任务可以重试；任务可能已经在队列中。", code=409)
                 request_path = Path(NOTE_OUTPUT_DIR) / f"{task_id}.request.json"
@@ -501,29 +475,22 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                     previous = json.loads(request_path.read_text(encoding='utf-8'))
                     if previous['video_url'] != data.video_url:
                         return R.error(msg="重试请使用原视频链接；其他视频请新建任务。", code=400)
+                    from app.utils.link_router import parse_section
+                    if parse_section(previous.get("section")) != parse_section(data.section):
+                        return R.error(msg="重试请保留原时间范围，更换范围请新建任务。", code=400)
                 elif existing.get('video_id') != video_id:
                     return R.error(msg="视频链接与原任务不一致，请粘贴原视频分 P 链接。", code=400)
+                stage_job()
+                set_note_status(task_id, TaskStatus.PENDING.value)
                 update_status(
                     task_id,
                     TaskStatus.PENDING,
                     message="已重新加入队列，将复用有效的原图、正文或音视频转写缓存。",
                     content_kind=initial_kind,
                 )
-                try:
-                    set_note_status(task_id, TaskStatus.PENDING.value)
-                except Exception as exc:
-                    logger.warning(f"同步重试排队状态失败 (task_id={task_id}): {exc}")
-            logger.info(f"重试模式，复用已有 task_id={task_id}")
         else:
-            # 正常新建任务
-            task_id = str(uuid.uuid4())
-
-        # 统一先写入 PENDING，表示已进入队列等待执行
-        if not data.task_id:
+            stage_job()
             update_status(task_id, TaskStatus.PENDING, content_kind=initial_kind)
-
-        # 任务提交即入库：离开页面/刷新后，首页仍能看到「正在生成」的笔记
-        if not data.task_id:
             platform_labels = {
                 "bilibili": "B 站",
                 "douyin": "抖音",
@@ -540,34 +507,21 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
             }
             platform_label = platform_labels.get(data.platform, data.platform or "媒体")
             placeholder_noun = "图文" if initial_kind in ("article", "gallery") else ("内容" if initial_kind is None else "视频")
-            try:
-                upsert_note(
-                    task_id,
-                    {
-                        "video_id": video_id or task_id,
-                        "title": f"正在解析 {platform_label} {placeholder_noun}…",
-                        "platform": data.platform,
-                        "status": TaskStatus.PENDING.value,
-                        "group_id": data.group_id,
-                    },
-                )
-            except Exception as e:
-                logger.warning(f"写入待处理任务失败 (task_id={task_id}): {e}")
+            upsert_note(
+                task_id,
+                {
+                    "video_id": video_id or task_id,
+                    "title": f"正在解析 {platform_label} {placeholder_noun}…",
+                    "platform": data.platform,
+                    "status": TaskStatus.PENDING.value,
+                    "group_id": data.group_id,
+                },
+            )
 
-        # 客户端已经抓好字幕的话，写到转写缓存文件，NoteGenerator 的 cache-hit 逻辑会直接用上
-        if data.prefetched_transcript:
-            try:
-                _persist_prefetched_transcript(task_id, data.prefetched_transcript, section=data.section)
-            except Exception as e:
-                logger.warning(f"写入预取字幕失败 (task_id={task_id}): {e}")
-
-        background_tasks.add_task(run_note_task, task_id, data.video_url, data.platform, data.quality, data.link,
-                                  data.screenshot, data.model_name, data.provider_id, data.format, data.style,
-                                  data.extras, data.video_understanding, data.video_interval, data.grid_size,
-                                  image_recognition=data.image_recognition, visual_mode=data.visual_mode,
-                                  visual_public_upload_consent=data.visual_public_upload_consent,
-                                  section=data.section)
+        background_tasks.add_task(task_serial_executor.run_async, _execute_note_task, job)
         return R.success({"task_id": task_id})
+    except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+        return R.error(msg=f"请检查任务参数或预取字幕。{exc}", code=400)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -577,7 +531,7 @@ def generate_batch(data: BatchRequest, background_tasks: BackgroundTasks):
     """按 batch_concurrency 并发执行一批 B 站任务。"""
     if not data.items:
         return R.error(msg="批量列表为空")
-    if not data.model_name or not data.provider_id:
+    if not data.model_name.strip() or not data.provider_id.strip():
         return R.error(msg="请选择模型和供应商")
 
     if data.image_recognition:
@@ -596,62 +550,35 @@ def generate_batch(data: BatchRequest, background_tasks: BackgroundTasks):
     if not readiness["ready"]:
         return R.error(msg=readiness["reason"], code=300102)
 
-    task_ids = []
+    # 整批通过校验后再创建任务，避免无效链接留下永久排队的占位行。
+    options = data.model_dump(exclude={"items", "batch_concurrency"})
     jobs = []
-    for item in data.items:
+    rows = []
+    for index, item in enumerate(data.items, 1):
         task_id = str(uuid.uuid4())
-        video_id = extract_video_id(item.video_url, data.platform) or task_id
-        title = (item.title or "").strip() or "正在解析 B 站视频…"
-        update_status(task_id, TaskStatus.PENDING)
         try:
-            upsert_note(
-                task_id,
-                {
-                    "video_id": video_id,
-                    "platform": data.platform,
-                    "title": title,
-                    "status": TaskStatus.PENDING.value,
-                    "group_id": data.group_id,
-                },
-            )
-        except Exception as exc:
-            logger.warning(f"批量任务入库失败 (task_id={task_id}): {exc}")
-        task_ids.append(task_id)
-        jobs.append((task_id, item.video_url))
+            job = VideoRequest(task_id=task_id, video_url=item.video_url, **options)
+            video_id = extract_video_id(job.video_url, job.platform) or task_id
+        except (ValueError, NoteError) as exc:
+            return R.error(msg=f"第 {index} 项链接无效，请检查后重试。{exc}", code=400)
+        jobs.append(job)
+        rows.append((task_id, {
+            "video_id": video_id,
+            "platform": job.platform,
+            "title": (item.title or "").strip() or "正在解析 B 站视频…",
+            "status": TaskStatus.PENDING.value,
+            "group_id": data.group_id,
+        }))
 
-    def _run_batch():
-        # 这里只限制本批提交速度。每集仍由 run_note_task 进入全局任务池。
-        with ThreadPoolExecutor(max_workers=data.batch_concurrency) as pool:
-            futures = [
-                pool.submit(
-                    run_note_task,
-                    task_id,
-                    video_url,
-                    data.platform,
-                    data.quality,
-                    False,
-                    False,
-                    data.model_name,
-                    data.provider_id,
-                    data.format,
-                    data.style,
-                    None,
-                    False,
-                    0,
-                    [],
-                    image_recognition=data.image_recognition,
-                    visual_mode=data.visual_mode,
-                    visual_public_upload_consent=data.visual_public_upload_consent,
-                )
-                for task_id, video_url in jobs
-            ]
-            for future in futures:
-                try:
-                    future.result()
-                except Exception as exc:
-                    logger.error(f"批量任务执行失败: {exc}", exc_info=True)
+    for job in jobs:
+        _save_request(job)
+        update_status(job.task_id, TaskStatus.PENDING)
+    upsert_notes(rows)
+    task_ids = [job.task_id for job in jobs]
 
-    background_tasks.add_task(_run_batch)
+    background_tasks.add_task(
+        task_serial_executor.run_batch, _execute_note_task, ((job,) for job in jobs), data.batch_concurrency,
+    )
     return R.success({
         "task_ids": task_ids,
         "count": len(task_ids),
@@ -728,80 +655,45 @@ def _resolve_task_content_meta(task_id: str, status_content: Optional[dict] = No
 
 @router.get("/task_status/{task_id}")
 def get_task_status(task_id: str):
-    status_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.status.json")
-    result_path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.json")
+    base = Path(NOTE_OUTPUT_DIR)
+    status_path = base / f"{task_id}.status.json"
+    result_path = base / f"{task_id}.json"
+    try:
+        current = from_json(status_path.read_bytes())
+        if not isinstance(current, dict) or not current.get("status"):
+            raise ValueError("invalid status")
+    except FileNotFoundError:
+        current = {}
+    except (OSError, ValueError):
+        current = {"status": TaskStatus.FAILED.value, "message": "任务进度文件无法读取，请重试。"}
 
-    # 优先读状态文件
-    if os.path.exists(status_path):
-        with open(status_path, "r", encoding="utf-8") as f:
-            status_content = json.load(f)
+    status = current.get("status")
+    message = current.get("message", "")
+    result = None
+    if status == TaskStatus.SUCCESS.value or not status:
+        try:
+            data = parse_for_response(result_path.read_bytes())
+            if not isinstance(data, dict) or not (data.get("markdown") or data.get("transcript")):
+                raise ValueError("invalid result")
+            status = TaskStatus.SUCCESS.value
+            result = data
+        except FileNotFoundError:
+            if not status:
+                status = (get_note_metadata(task_id) or {}).get("status")
+            if status == TaskStatus.SUCCESS.value:
+                status, message = TaskStatus.FAILED.value, "笔记结果文件缺失，请重试原任务。"
+            elif not status:
+                status, message = TaskStatus.PENDING.value, "任务排队中"
+        except (OSError, ValueError):
+            status, message = TaskStatus.FAILED.value, "笔记结果文件无法读取，请重试原任务。"
 
-        status = status_content.get("status")
-        message = status_content.get("message", "")
-
-        if status == TaskStatus.SUCCESS.value:
-            # 成功状态的话，继续读取最终笔记内容
-            if os.path.exists(result_path):
-                with open(result_path, "r", encoding="utf-8") as rf:
-                    result_content = json.load(rf)
-                meta = _resolve_task_content_meta(task_id, status_content, result_content)
-                return R.success({
-                    "status": status,
-                    "result": result_content,
-                    "message": message,
-                    "logs": status_content.get("logs", []),
-                    "task_id": task_id,
-                    **meta,
-                })
-            else:
-                meta = _resolve_task_content_meta(task_id, status_content)
-                return R.success({
-                    "status": TaskStatus.PENDING.value,
-                    "message": "任务完成，但结果文件未找到",
-                    "logs": status_content.get("logs", []),
-                    "task_id": task_id,
-                    **meta,
-                })
-
-        if status == TaskStatus.FAILED.value:
-            meta = _resolve_task_content_meta(task_id, status_content)
-            return R.success({
-                "status": TaskStatus.FAILED.value,
-                "message": message or "任务失败",
-                "logs": status_content.get("logs", []),
-                "task_id": task_id,
-                **meta,
-            })
-
-        # 处理中状态
-        meta = _resolve_task_content_meta(task_id, status_content)
-        return R.success({
-            "status": status,
-            "message": message,
-            "logs": status_content.get("logs", []),
-            "task_id": task_id,
-            **meta,
-        })
-
-    # 没有状态文件，但有结果
-    if os.path.exists(result_path):
-        with open(result_path, "r", encoding="utf-8") as f:
-            result_content = json.load(f)
-        meta = _resolve_task_content_meta(task_id, None, result_content)
-        return R.success({
-            "status": TaskStatus.SUCCESS.value,
-            "result": result_content,
-            "task_id": task_id,
-            **meta,
-        })
-
-    # 什么都没有，默认PENDING
-    meta = _resolve_task_content_meta(task_id)
     return R.success({
-        "status": TaskStatus.PENDING.value,
-        "message": "任务排队中",
+        "status": status,
+        "message": message or ("任务失败" if status == TaskStatus.FAILED.value else ""),
+        "logs": current.get("logs", []),
         "task_id": task_id,
-        **meta,
+        **({"result": result} if result is not None else {}),
+        **_resolve_task_content_meta(task_id, current, result),
     })
 
 
@@ -812,21 +704,37 @@ async def image_proxy(request: Request, url: str):
         "User-Agent": request.headers.get("User-Agent", ""),
     }
 
+    if urlparse(url).scheme.lower() not in ("http", "https"):
+        raise HTTPException(status_code=400, detail="图片链接无效")
+    client = getattr(request.app.state, "image_client", None)
+    local_client = client is None
+    if local_client:
+        client = httpx.AsyncClient(timeout=10.0)
+    resp = None
+
+    async def close():
+        if resp is not None:
+            await resp.aclose()
+        if local_client:
+            await client.aclose()
+
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers=headers)
-
-            if resp.status_code != 200:
-                raise HTTPException(status_code=resp.status_code, detail="图片获取失败")
-
-            content_type = resp.headers.get("Content-Type", "image/jpeg")
-            return StreamingResponse(
-                resp.aiter_bytes(),
-                media_type=content_type,
-                headers={
-                    "Cache-Control": "public, max-age=86400",  #  缓存一天
-                    "Content-Type": content_type,
-                }
-            )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        # 复用连接，使用独立请求，避免沿用上个站点返回的 Cookie。
+        resp = await client.send(httpx.Request("GET", url, headers=headers), stream=True)
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail="图片获取失败")
+        return StreamingResponse(
+            resp.aiter_bytes(),
+            media_type=resp.headers.get("Content-Type", "image/jpeg"),
+            headers={"Cache-Control": "public, max-age=86400"},
+            background=BackgroundTask(close),
+        )
+    except httpx.TimeoutException as exc:
+        await close()
+        raise HTTPException(status_code=504, detail="图片获取超时") from exc
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        await close()
+        raise HTTPException(status_code=502, detail="图片获取失败") from exc
+    except BaseException:
+        await close()
+        raise

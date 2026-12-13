@@ -1,5 +1,30 @@
 import re
 from collections.abc import Callable, Iterator
+from functools import lru_cache
+
+from pydantic_core import from_json
+
+
+@lru_cache(maxsize=2)
+def _parse_snapshot(raw: bytes):
+    return from_json(raw)
+
+
+def parse_for_response(raw: bytes):
+    """仅供详情和进度接口只读序列化。按实际字节复用，避免同名覆盖后读到旧正文。"""
+    if 128 * 1024 <= len(raw) <= 2 * 1024 * 1024:
+        return _parse_snapshot(raw)
+    return from_json(raw)
+
+
+def latest_markdown(value) -> str:
+    """旧版笔记可能保存多个正文版本，读取最新一版。"""
+    if isinstance(value, list):
+        if value and isinstance(value[-1], dict):
+            value = value[-1].get("content")
+        else:
+            value = "\n\n".join(part for part in value if isinstance(part, str))
+    return value if isinstance(value, str) else ""
 
 
 def prose_lines(lines: list[str]) -> Iterator[tuple[int, int]]:

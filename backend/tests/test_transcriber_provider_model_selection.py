@@ -21,13 +21,13 @@ def _reset_provider_cache(monkeypatch):
     monkeypatch.setattr(provider, "_transcriber_configs", {k: None for k in provider._transcribers})
     monkeypatch.setattr(provider, "FunASRTranscriber", _FakeFunASR)
     monkeypatch.setattr(provider, "BcutTranscriber", _FakeOnline)
-    monkeypatch.setattr(provider, "KuaishouTranscriber", _FakeOnline)
+    monkeypatch.setattr(provider, "AliyunTranscriber", _FakeOnline)
     monkeypatch.setattr(provider, "GroqTranscriber", _FakeOnline)
 
 
 def test_transcriber_type_enum_contains_only_supported_engines():
     values = [item.value for item in provider.TranscriberType]
-    assert values == ["funasr", "bcut", "kuaishou", "groq"]
+    assert values == ["funasr", "bcut", "aliyun", "groq"]
     assert "fast-whisper" not in values
     assert "mlx-whisper" not in values
 
@@ -68,10 +68,10 @@ def test_changing_hotwords_rebuilds_cached_funasr_wrapper():
 
 def test_online_engines_remain_available():
     bcut = provider.get_transcriber("bcut")
-    kuaishou = provider.get_transcriber("kuaishou")
+    aliyun = provider.get_transcriber("aliyun")
     groq = provider.get_transcriber("groq")
 
     assert isinstance(bcut, _FakeOnline)
-    assert isinstance(kuaishou, _FakeOnline)
+    assert isinstance(aliyun, _FakeOnline)
     assert isinstance(groq, _FakeOnline)
     assert provider.get_transcriber("bcut") is bcut

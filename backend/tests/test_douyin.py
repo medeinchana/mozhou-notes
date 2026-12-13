@@ -20,8 +20,8 @@ VIDEO = 'https://www.douyin.com/video/7702855409094414202'
     (VIDEO + '?previous_page=web', VIDEO),
     ('https://www.douyin.com/user/test?modal_id=7702855409094414202', VIDEO),
     ('https://www.iesdouyin.com/share/video/7702855409094414202/', VIDEO),
-    ('https://www.douyin.com/note/7000000000000000001?previous_page=app', 'https://www.douyin.com/note/7000000000000000001'),
-    ('https://www.iesdouyin.com/share/slides/7000000000000000001/', 'https://www.douyin.com/note/7000000000000000001'),
+    ('https://www.douyin.com/note/7442153377129139491?previous_page=app', 'https://www.douyin.com/note/7442153377129139491'),
+    ('https://www.iesdouyin.com/share/slides/7442153377129139491/', 'https://www.douyin.com/note/7442153377129139491'),
 ])
 def test_normalize_share_and_video_shapes(text, expected):
     assert normalize_douyin_url(text) == expected

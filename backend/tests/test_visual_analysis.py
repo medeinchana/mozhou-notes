@@ -1,3 +1,4 @@
+import asyncio
 import json
 import subprocess
 from pathlib import Path
@@ -334,6 +335,19 @@ def test_focus_keeps_pauses_and_before_after_samples_within_budget():
     assert (busy[0], busy[-1]) == (baseline[0], baseline[-1])
 
 
+def test_long_video_scan_filters_before_decoding_and_reports_timeout(monkeypatch, tmp_path):
+    monkeypatch.setattr(visual_scout, "find_media_tool", lambda _: "ffmpeg")
+    run = Mock(return_value=SimpleNamespace(returncode=0, stdout=""))
+    monkeypatch.setattr(visual_scout.subprocess, "run", run)
+    assert visual_scout.detect_scene_timestamps(tmp_path / "long.mp4", duration=1366) == []
+    args = run.call_args.args[0]
+    assert args[args.index("-discard"):args.index("-i")] == ["-discard", "nokey"]
+    assert visual_scout.detect_scene_timestamps(tmp_path / "short.mp4", duration=30) == []
+    assert "-discard" not in run.call_args.args[0]
+    run.side_effect = subprocess.TimeoutExpired("ffmpeg", 45)
+    assert visual_scout.detect_scene_timestamps(tmp_path / "long.mp4", duration=1366) is None
+
+
 def test_silent_short_edit_between_samples_keeps_source_resolution(tmp_path):
     ffmpeg = visual_scout.find_media_tool("ffmpeg")
     if not ffmpeg or not visual_scout.find_media_tool("ffprobe"):
@@ -497,6 +511,29 @@ def test_contact_sheet_analysis_uses_inline_base64_and_reuses_cache(environment)
     visual.analyze(video, "local-cache-test")
     assert scout_mock.call_count == 2
     assert chat_mock.call_count == 2
+
+
+def test_shared_keyframe_observations_follow_source_and_model(environment, monkeypatch, tmp_path):
+    video, scout_mock, chat, _ = environment
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path / "notes"))
+    scout = scout_mock.side_effect
+
+    def cached_frames(*args, **kwargs):
+        data = scout(*args, **kwargs)
+        data["cache_key"] = "same-frame-content"
+        return data
+
+    scout_mock.side_effect = cached_frames
+    first = visual.analyze(video, "first")
+    second = visual.analyze(video, "second")
+    assert chat.call_count == 1
+    assert second["markdown"] == first["markdown"].replace("/vision/first/", "/vision/second/")
+    assert all("/vision/second/" in item["url"] for item in second["frames"])
+    original = VisualConfigManager.resolve_vision_endpoint
+    monkeypatch.setattr(VisualConfigManager, "resolve_vision_endpoint",
+                        lambda self: {**original(self), "model_name": "different-vision"})
+    visual.analyze(video, "third")
+    assert chat.call_count == 2
 
 
 def test_smart_review_pairs_hd_frames_without_mixing_versions(environment, monkeypatch):
@@ -863,7 +900,7 @@ def test_existing_note_analysis_triggers_reindex_and_blocks_duplicate(environmen
     assert visual.status("existing-test")["status"] == "queued"
     assert len(queue.tasks) == 1
     assert json.loads(library_router.analyze_note_video("existing-test", BackgroundTasks()).body)["code"] == 409
-    queue.tasks[0].func()
+    asyncio.run(queue())
     assert visual.status("existing-test")["status"] == "done"
     reindex_mock.assert_called_once_with("existing-test")
 
@@ -880,7 +917,7 @@ def test_course_visual_merge_is_indexed_only_once(environment, monkeypatch):
     monkeypatch.setattr(library_router, "_reindex_task_safe", reindex)
     queue = BackgroundTasks()
     library_router.analyze_note_video("existing-course", queue)
-    queue.tasks[0].func()
+    asyncio.run(queue())
     assert run.call_args.kwargs["course_detail"] is True
     merge.assert_called_once()
     reindex.assert_not_called()
@@ -960,7 +997,7 @@ def test_merge_visual_into_note_persists_and_reindexes(environment, monkeypatch,
 
 
 # ---------------------------------------------------------------------------
-# 7. note.py & routers/note.py 编排测试（section、link_router、bcut->funasr）
+# 7. note.py & routers/note.py 编排测试（section、link_router、必剪限流）
 # ---------------------------------------------------------------------------
 
 def test_retry_snapshot_preserves_visual_opt_in_and_section(monkeypatch, tmp_path):
@@ -1104,24 +1141,23 @@ def test_visual_config_api_roundtrip_and_no_secret_leak(monkeypatch, tmp_path):
     assert cleared["data"]["mode_ready"]["agent-clips"] is False
 
 
-def test_bcut_blocked_falls_back_to_funasr(monkeypatch, tmp_path):
-    from app.models.transcriber_model import TranscriptResult, TranscriptSegment
+def test_bcut_blocked_never_falls_back_without_consent(monkeypatch, tmp_path):
     from app.transcriber.bcut import BcutQueryBlocked
     from app.enmus.task_status_enums import TaskStatus
 
     generator = note_service.NoteGenerator.__new__(note_service.NoteGenerator)
     generator._update_status = Mock()
     generator._handle_exception = Mock()
+    generator.transcriber_type = "bcut"
+    generator.fallback_type = ""
     generator.transcriber = Mock()
     generator.transcriber.transcript.side_effect = BcutQueryBlocked("rate limited")
 
-    funasr_mock = Mock()
-    funasr_mock.transcript.return_value = TranscriptResult("zh", "本地 FunASR 结果", [TranscriptSegment(0.0, 2.0, "本地 FunASR 结果")])
-    get_transcriber_mock = Mock(return_value=funasr_mock)
+    get_transcriber_mock = Mock()
     monkeypatch.setattr(note_service, "get_transcriber", get_transcriber_mock)
 
     cache = tmp_path / "bcut-fallback_transcript.json"
-    result = generator._transcribe_audio("audio.m4a", cache, TaskStatus.TRANSCRIBING)
-    assert result.full_text == "本地 FunASR 结果"
-    get_transcriber_mock.assert_called_once_with("funasr")
-    funasr_mock.transcript.assert_called_once_with(file_path="audio.m4a")
+    with pytest.raises(BcutQueryBlocked):
+        generator._transcribe_audio("audio.m4a", cache, TaskStatus.TRANSCRIBING)
+    get_transcriber_mock.assert_not_called()
+    assert not cache.exists()

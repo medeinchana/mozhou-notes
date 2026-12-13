@@ -425,8 +425,10 @@ def test_config_manager_persists_hotwords_and_checks_readiness(tmp_path, monkeyp
 
 def test_config_router_http_contract(tmp_path, monkeypatch):
     cfg_mgr = TranscriberConfigManager(filepath=str(tmp_path / "transcriber.json"))
+    cfg_mgr.update_config("funasr")
     ck_mgr = CookieConfigManager(filepath=str(tmp_path / "downloader.json"))
     monkeypatch.setattr(config_router, "transcriber_config_manager", cfg_mgr)
+    monkeypatch.setattr(config_router, "credential_error", lambda _: "")
     monkeypatch.setattr(config_router, "cookie_manager", ck_mgr)
     monkeypatch.setattr(
         config_router,
@@ -443,10 +445,10 @@ def test_config_router_http_contract(tmp_path, monkeypatch):
 
     # AVAILABLE_TRANSCRIBER_TYPES exact contract
     assert config_router.AVAILABLE_TRANSCRIBER_TYPES == [
-        {"value": "funasr", "label": "FunASR 极速中文（本地 GPU）"},
         {"value": "bcut", "label": "必剪（在线）"},
-        {"value": "kuaishou", "label": "快手（在线）"},
+        {"value": "aliyun", "label": "阿里云百炼（在线）"},
         {"value": "groq", "label": "Groq（在线）"},
+        {"value": "funasr", "label": "FunASR（本地）"},
     ]
 
     # GET /api/transcriber_config

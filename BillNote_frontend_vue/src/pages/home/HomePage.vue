@@ -168,7 +168,7 @@ async function loadTranscriberStatus() {
       const gpu = shortGpuName(config.gpu_name)
       transcriberGpuBadge.value = config.cuda_available ? (gpu ? `${gpu} CUDA` : 'CUDA 加速') : 'CPU 模式'
     } else {
-      transcriberReady.value = true
+      transcriberReady.value = !config.credential_errors?.[config.transcriber_type]
       transcriberCuda.value = false
       transcriberGpuBadge.value = ''
     }

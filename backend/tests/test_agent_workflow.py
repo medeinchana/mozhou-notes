@@ -435,6 +435,36 @@ def test_prepare_new_source_and_commit_illustrated_note_end_to_end(isolated_env,
     assert agent_workflow.list_prepared_notes() == []
 
 
+@pytest.mark.parametrize("has_subtitle", [True, False])
+def test_prepare_reuses_subtitles_before_configured_online_asr(isolated_env, monkeypatch, has_subtitle):
+    from app.services.transcriber_config_manager import TranscriberConfigManager
+
+    settings = TranscriberConfigManager(str(isolated_env["tmp_path"] / "asr.json"))
+    settings.update_config("bcut", fallback_type="aliyun")
+    monkeypatch.setattr(note_service, "TranscriberConfigManager", lambda: settings)
+    downloader = Mock()
+    lesson = TranscriptResult("zh", "课程内容", [TranscriptSegment(0, 42, "课程内容")])
+    downloader.download_subtitles.return_value = lesson if has_subtitle else None
+    monkeypatch.setattr(note_service.NoteGenerator, "_get_downloader", lambda *_: downloader)
+    metadata = AudioDownloadResult("class.mp4", "课堂", 42, None, "bilibili", "BV1nativeDemo1", {})
+    download = Mock(return_value=metadata)
+    monkeypatch.setattr(note_service.NoteGenerator, "_download_media", download)
+    engine = Mock()
+    engine.transcript.return_value = lesson
+    select = Mock(return_value=engine)
+    monkeypatch.setattr(note_service, "get_transcriber", select)
+    result = agent_workflow.prepare_note_materials(
+        "https://www.bilibili.com/video/BV1nativeDemo1", style="detailed", illustrated=False)
+    assert "课程内容" in Path(result["transcript_file"]).read_text(encoding="utf-8")
+    assert download.call_args.kwargs["skip_download"] is has_subtitle
+    if has_subtitle:
+        select.assert_not_called()
+    else:
+        select.assert_called_once()
+        assert select.call_args.kwargs["transcriber_type"] == "bcut"
+        engine.transcript.assert_called_once_with(file_path="class.mp4")
+
+
 def test_course_preparation_skips_video_path_for_audio_files(isolated_env, monkeypatch):
     from app.downloaders import local_downloader
 
@@ -451,6 +481,44 @@ def test_course_preparation_skips_video_path_for_audio_files(isolated_env, monke
     assert result["illustrated"] is False and not result["frames"]
     assert "纯音频" in result["visual_warning"]
     assert "概念定义" in Path(result["transcript_file"]).read_text(encoding="utf-8")
+
+
+def test_prepare_and_workbench_share_transcript_but_keep_tasks_independent(isolated_env, monkeypatch):
+    calls, _ = _install_fake_pipeline(monkeypatch, isolated_env["tmp_path"])
+    url = "https://www.bilibili.com/video/BV1nativeDemo1?p=2"
+    first = agent_workflow.prepare_note_materials(source=url, style="skill", illustrated=False)
+    generator = note_service.NoteGenerator.__new__(note_service.NoteGenerator)
+    downloader = Mock()
+    generator._get_downloader = Mock(return_value=downloader)
+    generator._get_gpt = generator._save_metadata = generator._update_status = Mock()
+    generator._summarize_text = Mock(return_value="另一篇笔记")
+    result = generator.generate(url, "bilibili", task_id="second-note", style="detailed")
+    assert result and "注意力" in result.transcript.full_text
+    downloader.download_subtitles.assert_not_called()
+    downloader.download.assert_not_called()
+    assert len(calls["get_transcript"]) == 1
+    assert library_dao.get_note(first["task_id"])["status"] == "PREPARED"
+    with pytest.raises(ValueError, match="原链接"):
+        agent_workflow.prepare_note_materials(task_id=first["task_id"], source=url.replace("p=2", "p=1"))
+    with pytest.raises(ValueError, match="时间范围"):
+        agent_workflow.prepare_note_materials(task_id=first["task_id"], section="1-5")
+
+
+def test_recover_transcription_keeps_progress_through_restart(isolated_env):
+    from app.services.task_recovery import recover_transcriptions
+    from app.services.task_status import update_status
+
+    task_id = "paused-task"
+    root = isolated_env["note_dir"]
+    library_dao.upsert_note(task_id, {"status": "TRANSCRIBING", "title": "课程"})
+    update_status(task_id, TaskStatus.TRANSCRIBING, output_dir=root)
+    progress = root / f"{task_id}.asr.json"
+    progress.write_text('{"job":"original"}')
+    recover_transcriptions()
+    assert library_dao.get_note(task_id)["status"] == "FAILED"
+    assert json.loads(progress.read_bytes())["job"] == "original"
+    library_dao.delete_note(task_id)
+    assert not progress.exists()
 
 
 def test_prepare_existing_success_task_reuses_cache_and_never_downgrades_status(isolated_env, monkeypatch):

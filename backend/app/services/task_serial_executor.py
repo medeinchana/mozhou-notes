@@ -1,6 +1,7 @@
+import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor, Future
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 MAX_TASK_WORKERS = 3
 
@@ -18,6 +19,30 @@ class ConcurrentTaskExecutor:
 
     def run(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         return self.submit(fn, *args, **kwargs).result()
+
+    async def run_async(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        # 后台长任务等待全局线程池时，不占用 FastAPI 的请求线程。
+        return await asyncio.shield(asyncio.wrap_future(self.submit(fn, *args, **kwargs)))
+
+    async def run_batch(self, fn: Callable[..., Any], jobs: Iterable[tuple], limit: int = MAX_TASK_WORKERS) -> None:
+        """按空位补充本批任务，避免整批占满全局等待队列。"""
+        remaining = iter(jobs)
+        limit = max(1, min(limit, self._max_workers))
+        first_error = None
+
+        async def consume():
+            nonlocal first_error
+            for args in remaining:
+                try:
+                    await self.run_async(fn, *args)
+                except Exception as exc:
+                    # 单节意外失败也要继续取下一节，不能让其余任务永久停在排队状态。
+                    if first_error is None:
+                        first_error = exc
+
+        await asyncio.gather(*(consume() for _ in range(limit)))
+        if first_error is not None:
+            raise first_error
 
     def shutdown(self, wait: bool = True):
         self._pool.shutdown(wait=wait)

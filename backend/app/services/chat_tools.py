@@ -5,9 +5,13 @@ Chat function calling 工具定义与执行。
 
 import json
 import os
+from pathlib import Path
 from typing import Optional
 
+from pydantic_core import from_json
+
 from app.utils.logger import get_logger
+from app.utils.note_helper import latest_markdown
 
 logger = get_logger(__name__)
 
@@ -15,11 +19,10 @@ NOTE_OUTPUT_DIR = os.getenv("NOTE_OUTPUT_DIR", "note_results")
 
 
 def _load_note_data(task_id: str) -> Optional[dict]:
-    path = os.path.join(NOTE_OUTPUT_DIR, f"{task_id}.json")
-    if not os.path.exists(path):
+    try:
+        return from_json((Path(NOTE_OUTPUT_DIR) / f"{task_id}.json").read_bytes())
+    except FileNotFoundError:
         return None
-    with open(path, "r", encoding="utf-8") as f:
-        return json.load(f)
 
 
 # ── 工具定义（OpenAI function calling 格式）──────────────────────
@@ -84,9 +87,23 @@ TOOLS = [
 
 # ── 工具执行 ──────────────────────────────────────────────────
 
-def execute_tool(task_id: str, tool_name: str, arguments: dict) -> str:
+def note_tool_runner(task_id: str):
+    """按问题共享一次笔记读取，新问题仍会读到最新改写。"""
+    data = None
+
+    def run(tool_name: str, arguments: dict) -> str:
+        nonlocal data
+        if data is None:
+            data = _load_note_data(task_id) or {}
+        return execute_tool(task_id, tool_name, arguments, data=data)
+
+    return run
+
+
+def execute_tool(task_id: str, tool_name: str, arguments: dict, *, data: Optional[dict] = None) -> str:
     """执行工具调用，返回结果字符串。"""
-    data = _load_note_data(task_id)
+    if data is None:
+        data = _load_note_data(task_id)
     if not data:
         return json.dumps({"error": "笔记数据不存在"}, ensure_ascii=False)
 
@@ -101,8 +118,20 @@ def execute_tool(task_id: str, tool_name: str, arguments: dict) -> str:
 
 
 def _lookup_transcript(data: dict, args: dict) -> str:
-    segments = data.get("transcript", {}).get("segments", [])
+    transcript = data.get("transcript") or {}
+    segments = transcript.get("segments") or []
     if not segments:
+        text = (transcript.get("full_text") or "").strip()
+        if text:
+            keyword = (args.get("keyword") or "").strip()
+            offset = max(0, len(text) - 5000) if args.get("position") == "end" else 0
+            if keyword:
+                match = text.lower().find(keyword.lower())
+                if match < 0:
+                    return json.dumps({"text": "", "timestamped": False})
+                offset = max(0, match - 1000)
+            return json.dumps({"text": text[offset:offset + 5000], "timestamped": False,
+                               "truncated": len(text) > 5000}, ensure_ascii=False)
         return json.dumps({"error": "没有转录数据"}, ensure_ascii=False)
 
     position = args.get("position")
@@ -174,10 +203,7 @@ def _get_video_info(data: dict) -> str:
 
 
 def _get_note_content(data: dict) -> str:
-    md = data.get("markdown", "")
-    if isinstance(md, list):
-        # 多版本，取最新
-        md = md[-1].get("content", "") if md else ""
+    md = latest_markdown(data.get("markdown"))
     # 限制长度
     if len(md) > 5000:
         md = md[:5000] + "\n\n... (内容过长已截断)"

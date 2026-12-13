@@ -2,13 +2,18 @@
 
 独立于 NoteGenerator，避免为了写一个 PENDING 状态就加载转写器/模型。
 """
-import json
 import os
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Optional, Union
 
+import orjson
+
 from app.enmus.task_status_enums import TaskStatus
+from app.utils.atomic_file import atomic_json
+
+_status_locks = [threading.Lock() for _ in range(32)]
 
 
 def _status_dir(output_dir: Optional[Union[str, Path]] = None) -> Path:
@@ -27,20 +32,24 @@ def update_status(
         return
 
     base = _status_dir(output_dir)
-    base.mkdir(parents=True, exist_ok=True)
-
     status_value = status.value if isinstance(status, TaskStatus) else status
     status_file = base / f"{task_id}.status.json"
+    # 同一任务的进度回调会并发到达，读取、追加日志、替换文件必须串行。
+    with _status_locks[hash(task_id) % len(_status_locks)]:
+        _write_status(status_file, status_value, message, content_kind)
 
+
+def _write_status(status_file: Path, status_value: str, message: Optional[str], content_kind: Optional[str]) -> None:
     existing: dict = {}
-    if status_file.exists():
-        try:
-            existing = json.loads(status_file.read_text(encoding="utf-8"))
-        except Exception:
-            existing = {}
+    try:
+        data = orjson.loads(status_file.read_bytes())
+        if isinstance(data, dict):
+            existing = data
+    except (ValueError, OSError):
+        pass
 
     resolved_kind = content_kind or existing.get("content_kind")
-    logs = list(existing.get("logs") or [])
+    logs = [entry for entry in existing.get("logs") or [] if isinstance(entry, dict)]
     entry = {
         "time": datetime.now().strftime("%H:%M:%S"),
         "status": status_value,
@@ -65,14 +74,11 @@ def update_status(
         "logs": logs[-200:],
         "updated_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if status_value not in (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.PREPARED):
+        payload["worker_pid"] = os.getpid()
     if resolved_kind:
         payload["content_kind"] = resolved_kind
     if effective_message:
         payload["message"] = effective_message
 
-    temp_file = status_file.with_suffix(".tmp")
-    temp_file.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    temp_file.replace(status_file)
+    atomic_json(status_file, payload)

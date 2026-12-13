@@ -1,10 +1,15 @@
-from sqlalchemy import Column, Integer, String, DateTime, func
+from sqlalchemy import Column, Index, Integer, String, DateTime, func
 
 from app.db.engine import Base
 
 
 class VideoTask(Base):
     __tablename__ = "video_tasks"
+    __table_args__ = (
+        Index("ix_video_tasks_recent", "created_at", "id"),
+        Index("ix_video_tasks_status_recent", "status", "created_at", "id"),
+        Index("ix_video_tasks_group_recent", "group_id", "created_at", "id"),
+    )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
     video_id = Column(String, nullable=False)

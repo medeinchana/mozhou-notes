@@ -1,70 +1,64 @@
-from abc import ABC
+import hashlib
 import os
+from dataclasses import asdict
 
-from app.decorators.timeit import timeit
+import httpx
+
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
-from app.services.provider import ProviderService
+from app.services.task_recovery import NoSpeechError
+from app.transcriber import online
 from app.transcriber.base import Transcriber
-from app.utils.openai_client import build_openai_client
-import ffmpeg
-import tempfile
-from dotenv import load_dotenv
-load_dotenv()
-MAX_SIZE_MB = 18
-MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024
-def compress_audio(input_path: str, target_bitrate='64k') -> str:
-    output_fd, output_path = tempfile.mkstemp(suffix=".mp3")  # 临时输出文件
-    os.close(output_fd)  # 关闭文件描述符，ffmpeg 会用路径操作
-    ffmpeg.input(input_path).output(output_path, audio_bitrate=target_bitrate).run(quiet=True, overwrite_output=True)
-    return output_path
-
-class GroqTranscriber(Transcriber, ABC):
 
 
-    @timeit
-    def transcript(self, file_path: str) -> TranscriptResult:
-        file_size = os.path.getsize(file_path)
-        if file_size > MAX_SIZE_BYTES:
-            print(f"文件超过 {MAX_SIZE_MB}MB，开始压缩（当前 {round(file_size / (1024 * 1024), 2)}MB）...")
-            file_path = compress_audio(file_path)
-            print(f"压缩完成，临时路径：{file_path}")
-        provider = ProviderService.get_provider_by_id('groq')
-
-        if not provider:
-            raise Exception("Groq 供应商未配置,请配置以后使用。")
-        # build_openai_client 会校验 api_key 非空（空 key 会抛天书般的
-        # `Illegal header value b'Bearer '`），并自动注入全局代理
-        client = build_openai_client(
-            api_key=provider.get('api_key'),
-            base_url=provider.get('base_url'),
-            key_label="Groq 转写引擎的 API Key",
-        )
-        filename = file_path
-
-        with open(filename, "rb") as file:
-            transcription = client.audio.transcriptions.create(
-                file=(filename, file.read()),
-                model=os.getenv('GROQ_TRANSCRIBER_MODEL'),
-                response_format="verbose_json",
-            )
-            print(transcription.text)
-        print(transcription)
+class GroqTranscriber(Transcriber):
+    def transcript(self, file_path: str, *, progress: online.TranscriptionProgress | None = None) -> TranscriptResult:
+        token, base = online.credentials("groq")
+        model = os.getenv("GROQ_TRANSCRIBER_MODEL", "").strip() or "whisper-large-v3-turbo"
         segments = []
-        full_text = ""
-
-        for seg in transcription.segments:
-            text = seg.text.strip()
-            full_text += text + " "
-            segments.append(TranscriptSegment(
-                start=seg.start,
-                end=seg.end,
-                text=text
-            ))
-
-        result = TranscriptResult(
-            language=transcription.language,
-            full_text=full_text.strip(),
-            segments=segments,
-            raw=transcription.to_dict()
-        )
-        return result
+        language = None
+        saved = progress.data if progress and progress.data.get("provider") == "groq" else {}
+        completed = saved.get("completed", [])
+        with online.audio_files(file_path, split=True) as parts, online.client() as client:
+            if saved and (saved.get("model") != model or saved.get("count") != len(parts)):
+                raise RuntimeError("Groq 模型或分段已变化，请核对已有用量后新建任务。")
+            for index, (path, offset) in enumerate(parts, 1):
+                try:
+                    if progress and len(parts) > 1:
+                        with path.open("rb") as stream:
+                            checksum = hashlib.file_digest(stream, "sha256").hexdigest()
+                        if index <= len(completed):
+                            previous = completed[index - 1]
+                            if previous["offset"] != offset or previous["checksum"] != checksum:
+                                raise RuntimeError("Groq 已完成分段与当前音轨不匹配，已停止重复提交。")
+                            language = language or previous["language"]
+                            segments.extend(TranscriptSegment(**s) for s in previous["segments"])
+                            continue
+                    with path.open("rb") as audio:
+                        response = client.post(
+                            f"{base}/audio/transcriptions",
+                            headers={"Authorization": f"Bearer {token}"},
+                            data={"model": model, "response_format": "verbose_json"},
+                            files={"file": ("audio.mp3", audio, "audio/mpeg")},
+                        )
+                    online.check_response(response, f"Groq 转写（{index}/{len(parts)}）")
+                    result = response.json()
+                    language = language or result.get("language")
+                    previous_count = len(segments)
+                    for item in result["segments"]:
+                        text = item["text"].strip()
+                        if text:
+                            segments.append(TranscriptSegment(offset + item["start"], offset + item["end"], text))
+                    if len(segments) == previous_count and (result.get("text") or "").strip():
+                        raise ValueError("missing timestamps")
+                    if progress and len(parts) > 1:
+                        completed.append({"offset": offset, "checksum": checksum, "language": language,
+                                          "segments": [asdict(s) for s in segments[previous_count:]]})
+                        progress.save("groq", model=model, count=len(parts), completed=completed)
+                except httpx.HTTPError:
+                    raise RuntimeError(f"Groq 转写连接中断（{index}/{len(parts)}），未重复提交。") from None
+                except (KeyError, TypeError, ValueError):
+                    raise RuntimeError(f"Groq 未返回有效的分段字幕（{index}/{len(parts)}）。") from None
+        if not segments:
+            raise NoSpeechError("Groq 未识别到有效语音。")
+        return TranscriptResult(language, " ".join(s.text for s in segments), segments,
+                                raw={"engine": "groq", "model": model})

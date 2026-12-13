@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { BookOpen, Clapperboard, ListChecks, Home, Pencil, Settings, ArrowUpRight } from 'lucide-vue-next'
 import { currentTheme } from '@/design/themes'
@@ -9,7 +9,7 @@ import { api } from '@/services/api'
 const route = useRoute()
 const library = useLibraryStore()
 
-const engineText = ref('本地引擎')
+const engineText = ref('转写引擎')
 const engineReady = ref(true)
 
 const activeTaskCount = computed(() =>
@@ -38,7 +38,7 @@ const items = computed(() => [
   },
 ])
 
-onMounted(async () => {
+async function refreshEngine() {
   try {
     const cfg = await api.getTranscriberConfig()
     if (cfg.transcriber_type === 'funasr') {
@@ -46,13 +46,19 @@ onMounted(async () => {
       const gpu = (cfg.gpu_name || '').replace(/^NVIDIA\s+GeForce\s+/i, '').replace(/\s+Laptop\s+GPU$/i, '').trim()
       engineText.value = cfg.cuda_available && gpu ? `${gpu} · FunASR` : 'FunASR 本地引擎'
     } else {
-      engineReady.value = true
+      engineReady.value = !cfg.credential_errors?.[cfg.transcriber_type]
       engineText.value = cfg.available_types.find(i => i.value === cfg.transcriber_type)?.label || cfg.transcriber_type
     }
   } catch {
-    engineReady.value = true
+    engineReady.value = false
+    engineText.value = '状态未知'
   }
+}
+onMounted(() => {
+  void refreshEngine()
+  window.addEventListener('transcriber-changed', refreshEngine)
 })
+onUnmounted(() => window.removeEventListener('transcriber-changed', refreshEngine))
 </script>
 
 <template>

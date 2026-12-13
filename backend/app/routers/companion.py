@@ -136,7 +136,7 @@ def companion_ping():
 @router.post("/companion/submit")
 def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks):
     """供已配对的手机端直接投递抖音 / B 站 / 小红书 / YouTube 分享文案或链接到电脑后台生成图文笔记。"""
-    from app.routers.note import VideoRequest, run_note_task
+    from app.routers.note import VideoRequest, _save_request, _execute_note_task, task_serial_executor
     from app.services.note import is_known_gallery_or_article_url
     from app.services.transcriber_config_manager import TranscriberConfigManager
     from app.services.visual_analysis import configuration as visual_configuration
@@ -181,6 +181,8 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
 
     task_id = str(uuid.uuid4())
     video_id = extract_video_id(validated.video_url, validated.platform) or task_id
+    validated.task_id = task_id
+    _save_request(validated)
     update_status(task_id, TaskStatus.PENDING, message="已从手机端投递，进入电脑生成队列…")
 
     platform_labels = {
@@ -193,41 +195,17 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
         "x": "X",
     }
     plabel = platform_labels.get(validated.platform, validated.platform or "视频")
-    try:
-        library_dao.upsert_note(
-            task_id,
-            {
-                "video_id": video_id,
-                "title": f"手机投递 · 正在解析 {plabel} 视频…",
-                "platform": validated.platform,
-                "status": TaskStatus.PENDING.value,
-                "group_id": validated.group_id,
-            },
-        )
-    except Exception:
-        pass
-
-    background_tasks.add_task(
-        run_note_task,
+    library_dao.upsert_note(
         task_id,
-        validated.video_url,
-        validated.platform,
-        validated.quality,
-        False,
-        False,
-        validated.model_name,
-        validated.provider_id,
-        validated.format,
-        validated.style,
-        None,
-        False,
-        0,
-        [],
-        image_recognition=validated.image_recognition,
-        visual_mode="keyframes",
-        visual_public_upload_consent=False,
-        section=validated.section,
+        {
+            "video_id": video_id,
+            "title": f"手机投递 · 正在解析 {plabel} 视频…",
+            "platform": validated.platform,
+            "status": TaskStatus.PENDING.value,
+            "group_id": validated.group_id,
+        },
     )
+    background_tasks.add_task(task_serial_executor.run_async, _execute_note_task, validated)
 
     return R.success(
         data={

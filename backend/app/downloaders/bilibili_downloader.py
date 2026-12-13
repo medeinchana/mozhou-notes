@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+import tempfile
 from abc import ABC
 from http.cookies import SimpleCookie
 from typing import Union, Optional, List
@@ -279,6 +280,11 @@ class BilibiliDownloader(Downloader, ABC):
         if langs is None:
             langs = ['zh-Hans', 'zh', 'zh-CN', 'ai-zh', 'en', 'en-US']
 
+        # 同一 BV 的不同分集、同一集的并行任务都不能共用 yt-dlp 的字幕文件。
+        with tempfile.TemporaryDirectory(dir=output_dir, prefix="bili-sub-") as folder:
+            return self._download_fallback_subtitles(clean_url, folder, langs)
+
+    def _download_fallback_subtitles(self, clean_url: str, output_dir: str, langs: List[str]) -> Optional[TranscriptResult]:
         video_id = extract_video_id(clean_url, "bilibili")
 
         ydl_opts = {
@@ -288,6 +294,7 @@ class BilibiliDownloader(Downloader, ABC):
             'subtitleslangs': langs,
             'subtitlesformat': 'srt/json3/best',  # 支持多种格式
             'skip_download': True,
+            'noplaylist': True,
             'outtmpl': os.path.join(output_dir, f'{video_id}.%(ext)s'),
             'quiet': True,
         }
@@ -422,7 +429,7 @@ class BilibiliDownloader(Downloader, ABC):
                 language=language,
                 full_text=full_text,
                 segments=segments,
-                raw={'source': 'bilibili_subtitle', 'file': subtitle_file}
+                raw={'source': 'bilibili_subtitle', 'format': 'json3'}
             )
 
         except Exception as e:

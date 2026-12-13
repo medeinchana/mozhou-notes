@@ -48,9 +48,7 @@ function onGlobalKey(event: KeyboardEvent) {
   }
 }
 
-onMounted(async () => {
-  if (!library.loaded) void library.load()
-  window.addEventListener('keydown', onGlobalKey)
+async function refreshEngine() {
   try {
     const cfg = await api.getTranscriberConfig()
     if (cfg.transcriber_type === 'funasr') {
@@ -61,14 +59,24 @@ onMounted(async () => {
         .trim()
       engineLabel.value = cfg.cuda_available && gpu ? gpu : 'FunASR'
     } else {
-      engineLabel.value = cfg.transcriber_type
+      engineLabel.value = cfg.available_types.find(item => item.value === cfg.transcriber_type)?.label ?? cfg.transcriber_type
+      engineReady.value = cfg.credential_errors?.[cfg.transcriber_type] ? false : null
     }
   } catch {
     engineLabel.value = '状态未知'
   }
-})
+}
 
-onUnmounted(() => window.removeEventListener('keydown', onGlobalKey))
+onMounted(() => {
+  if (!library.loaded) void library.load()
+  window.addEventListener('keydown', onGlobalKey)
+  window.addEventListener('transcriber-changed', refreshEngine)
+  void refreshEngine()
+})
+onUnmounted(() => {
+  window.removeEventListener('keydown', onGlobalKey)
+  window.removeEventListener('transcriber-changed', refreshEngine)
+})
 </script>
 
 <template>

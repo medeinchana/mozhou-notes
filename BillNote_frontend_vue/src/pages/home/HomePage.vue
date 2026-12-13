@@ -1025,7 +1025,7 @@ function statusDotClass(status: NoteSummary['status']) {
           </div>
 
           <p v-if="selectedStyle === 'skill' && !imageRecognition && anyVisualReady" class="mt-2.5 text-[13px] leading-5 text-muted">
-            当前只读语音转写。代码、板书或 PCB 参数只在屏幕上出现时，建议开启「图文笔记」。
+            当前仅使用语音转写。开启「图文笔记」可同时识别画面。
             <button v-if="!optionsOpen" type="button" class="font-medium text-accent underline" aria-controls="zj-options-panel" @click="optionsOpen = true">展开设置</button>
           </p>
           <div v-if="imageRecognition || (visualConfig && !anyVisualReady)" class="mt-3 border-t border-line-soft pt-3">

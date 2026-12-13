@@ -292,6 +292,7 @@ class NoteIllustrateRequest(BaseModel):
     model_name: Optional[str] = None
     style: Optional[str] = None
     mode: Literal["keyframes", "agent-clips"] = "keyframes"
+    public_upload_consent: bool = False
 
 
 @router.get("/groups")
@@ -693,6 +694,7 @@ def illustrate_note(task_id: str, data: NoteIllustrateRequest = NoteIllustrateRe
             model_name=data.model_name,
             style=data.style,
             mode=data.mode,
+            public_upload_consent=data.public_upload_consent,
         )
         return R.success(data=result, msg="已升级为图文笔记")
     except ValueError as error:

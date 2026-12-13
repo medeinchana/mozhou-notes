@@ -363,7 +363,8 @@ export interface ApiIllustrateNoteRequest {
   provider_id?: string
   model_name?: string
   style?: string
-  mode?: 'keyframes'
+  mode?: VisualMode
+  public_upload_consent?: boolean
 }
 
 export interface ApiIllustrateNoteResponse {

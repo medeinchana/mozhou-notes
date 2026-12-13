@@ -46,7 +46,10 @@ import {
   type ApiPreparedManifest,
   type ApiPreparedSheet,
   type ApiTranscriptSegment,
+  type ApiVisualConfig,
+  type VisualMode,
 } from '@/services/api'
+import VisualModePicker from '@/components/note/VisualModePicker.vue'
 import { openObsidianUri } from '@/utils/obsidian'
 import { useLibraryStore } from '@/stores/library'
 import { cleanNoteTitle } from '@/utils/note'
@@ -108,8 +111,12 @@ const rewriteStylesLoaded = ref(false)
 const builtinStyles = ref<ApiNoteStyleOption[]>([...FALLBACK_BUILTIN_NOTE_STYLES])
 const customStyles = ref<ApiCustomNoteStyle[]>([])
 const rewriteStyle = ref('detailed')
-const hasVisualAnalysis = ref(false)
-const existingVisualMode = ref<'keyframes' | 'agent-clips' | null>(null)
+const illustrateMode = ref<VisualMode>('keyframes')
+const illustrateConsent = ref(false)
+const visualConfig = ref<ApiVisualConfig | null>(null)
+const visualResults = ref<Partial<Record<VisualMode, string>>>({})
+const hasVisualAnalysis = computed(() => Boolean(visualResults.value.keyframes || visualResults.value['agent-clips']))
+const cachedVisual = computed(() => visualResults.value[illustrateMode.value])
 const visualRunningMessage = ref('')
 let visualPollTimer: number | undefined
 const mergingLegacyVisual = ref(false)
@@ -128,6 +135,10 @@ const illustrateToolsOpen = ref(false)
 const illustratingAuto = ref(false)
 const illustratingPrepare = ref(false)
 const illustrateError = ref('')
+const illustrateReady = computed(() => cachedVisual.value || (
+  visualConfig.value?.mode_ready?.[illustrateMode.value] &&
+  (illustrateMode.value === 'keyframes' || illustrateConsent.value)
+))
 const illustrateHandoff = ref<{
   taskId: string
   sheetCount: number
@@ -511,8 +522,12 @@ async function checkVisualAnalysisExists(noteId: string, wasRunning = false) {
     clearVisualPoll()
     const hasKf = Boolean(kf.status === 'done' && kf.markdown)
     const hasClips = Boolean(clips.status === 'done' && clips.markdown)
-    hasVisualAnalysis.value = hasKf || hasClips
-    existingVisualMode.value = hasKf ? 'keyframes' : hasClips ? 'agent-clips' : null
+    const stats = 'scout_stats' in kf ? kf.scout_stats : undefined
+    visualResults.value = {
+      keyframes: hasKf ? (stats?.detail_requested
+        ? `已完成高清复核 ${stats.detail_reviewed ?? 0}/${stats.detail_requested} 帧` : '已有关键画面') : undefined,
+      'agent-clips': hasClips ? '已有自动选段结果' : undefined,
+    }
     if (wasRunning && (hasKf || hasClips)) {
       await reloadNoteSilently()
       if (hasEmbeddedVisionImages.value) {
@@ -522,8 +537,7 @@ async function checkVisualAnalysisExists(noteId: string, wasRunning = false) {
     }
   } catch {
     visualRunningMessage.value = ''
-    hasVisualAnalysis.value = false
-    existingVisualMode.value = null
+    visualResults.value = {}
   }
 }
 
@@ -556,12 +570,12 @@ function toggleIllustrateTools() {
 }
 
 async function mergeLegacyVisualToIllustrated() {
-  if (!note.value || !existingVisualMode.value || mergingLegacyVisual.value) return
+  if (!note.value || !cachedVisual.value || mergingLegacyVisual.value) return
   mergingLegacyVisual.value = true
   illustrateError.value = ''
   rewriteToast.value = ''
   try {
-    const response = await api.mergeNoteVisual(note.value.id, existingVisualMode.value)
+    const response = await api.mergeNoteVisual(note.value.id, illustrateMode.value)
     if (note.value && response.markdown) {
       note.value = { ...note.value, markdown: response.markdown }
     }
@@ -581,7 +595,7 @@ async function mergeLegacyVisualToIllustrated() {
 }
 
 async function runAutoIllustrate() {
-  if (!note.value || illustratingAuto.value || illustratingPrepare.value) return
+  if (!note.value || !illustrateReady.value || illustratingAuto.value || illustratingPrepare.value) return
   const targetId = note.value.id
   illustratingAuto.value = true
   illustrateError.value = ''
@@ -593,14 +607,20 @@ async function runAutoIllustrate() {
     const result = await api.illustrateNote(targetId, {
       ...(pickedModel ? { provider_id: pickedModel.providerId, model_name: pickedModel.modelName } : {}),
       style: rewriteStyle.value,
-      mode: 'keyframes',
+      mode: illustrateMode.value,
+      public_upload_consent: illustrateMode.value === 'agent-clips' && !cachedVisual.value && illustrateConsent.value,
     })
+    if (note.value?.id !== targetId) return
+    illustrateConsent.value = false
     if (note.value && result.markdown) {
       note.value = { ...note.value, markdown: result.markdown }
     }
     illustrateToolsOpen.value = false
-    activeTab.value = 'illustrated'
-    rewriteToast.value = '已升级为图文笔记，点击任意配图可放大查看。'
+    activeTab.value = hasEmbeddedVisionImages.value ? 'illustrated' : 'note'
+    rewriteToast.value = hasEmbeddedVisionImages.value
+      ? '已升级为图文笔记，点击任意配图可放大查看。'
+      : '已将画面观察写入笔记，本次没有嵌入截图。'
+    void checkVisualAnalysisExists(targetId)
     if (rewriteToastTimer) window.clearTimeout(rewriteToastTimer)
     rewriteToastTimer = window.setTimeout(() => {
       rewriteToast.value = ''
@@ -881,8 +901,9 @@ async function loadNote() {
   illustrateHandoff.value = null
   preparedManifest.value = null
   preparedError.value = ''
-  hasVisualAnalysis.value = false
-  existingVisualMode.value = null
+  illustrateMode.value = 'keyframes'
+  illustrateConsent.value = false
+  visualResults.value = {}
   visualRunningMessage.value = ''
   clearVisualPoll()
   try {
@@ -945,6 +966,15 @@ watch(() => isPrepared.value && note.value?.id, (id, _, onCleanup) => {
     }
   }, 5000)
   onCleanup(() => window.clearInterval(timer))
+})
+
+const showVisualPicker = computed(() => activeTab.value === 'illustrated' && isCompletedNote.value &&
+  note.value?.id !== 'demo' && (!hasEmbeddedVisionImages.value || illustrateToolsOpen.value))
+watch(showVisualPicker, async visible => {
+  illustrateConsent.value = false
+  if (!visible) return
+  visualConfig.value = await api.getVisualConfig().catch(() => null)
+  if (!visualConfig.value) illustrateError.value = '无法读取画面识别设置，请稍后重试。'
 })
 
 onMounted(loadNote)
@@ -1493,6 +1523,20 @@ watch(activeTab, tab => {
 
               <!-- 图文正文与配图工具 -->
               <div v-else-if="activeTab === 'illustrated'">
+                <section v-if="showVisualPicker" class="mx-auto mb-4 max-w-[780px] rounded-2xl border border-line bg-paper p-4">
+                  <VisualModePicker
+                    v-model="illustrateMode"
+                    v-model:consent="illustrateConsent"
+                    label="已有笔记识别方式"
+                    :config="visualConfig"
+                    :model-name="visualConfig?.model || visualConfig?.model_name"
+                    :cached-result="cachedVisual"
+                    :disabled="illustratingAuto || illustratingPrepare || mergingLegacyVisual || Boolean(visualRunningMessage)"
+                  />
+                  <p v-if="visualConfig && !cachedVisual && !visualConfig.mode_ready?.[illustrateMode]" class="mt-2 text-xs text-warning">
+                    请先<RouterLink to="/settings?tab=visual" class="underline">配置画面识别</RouterLink>，或选择其他方式。
+                  </p>
+                </section>
                 <template v-if="isPrepared && !markdown.trim()">
                   <section class="note-prepared-card space-y-5 pb-12" aria-label="笔记素材">
                     <div class="rounded-2xl border border-accent/25 bg-paper p-6">
@@ -1585,7 +1629,7 @@ watch(activeTab, tab => {
                       <button
                         type="button"
                         class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-[12.5px] font-medium text-white disabled:opacity-55"
-                        :disabled="illustratingAuto || illustratingPrepare"
+                        :disabled="illustratingAuto || illustratingPrepare || !illustrateReady || Boolean(visualRunningMessage)"
                         @click="runAutoIllustrate"
                       >
                         <LoaderCircle v-if="illustratingAuto" :size="13" class="animate-spin" />
@@ -1663,7 +1707,7 @@ watch(activeTab, tab => {
                         把这篇纯文字笔记升级为图文笔记
                       </h2>
                       <p class="mt-2 text-[13.5px] leading-6 text-muted">
-                        自动提取视频中的 PPT、板书、代码与实操演示画面，去重去糊后精选高清截图自然嵌入对应章节，告别零散的图库切换。
+                        选择识别方式，工作台会自动寻找重点画面，并将截图和说明整理到对应章节。
                       </p>
 
                       <!-- 后台正在抽帧/识别拼图时实时展示进度 -->
@@ -1678,7 +1722,7 @@ watch(activeTab, tab => {
 
                       <!-- 若历史上有已完成的视觉识别结果，优先给一键融合入口 -->
                       <div
-                        v-else-if="hasVisualAnalysis && existingVisualMode"
+                        v-else-if="cachedVisual"
                         class="mt-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/30 bg-accent-soft/55 px-4 py-3"
                       >
                         <span class="text-[12.5px] font-medium text-ink">
@@ -1702,7 +1746,7 @@ watch(activeTab, tab => {
                           <div>
                             <h3 class="text-[14.5px] font-semibold text-ink">一键自动生成图文笔记</h3>
                             <p class="mt-1.5 text-[12.5px] leading-5 text-muted">
-                              本地抽取高清关键帧并合成 2×2 拼图，直接交由所选模型把画面与文字融合成完整图文笔记。
+                              生成模型会把识别到的画面细节和课堂讲解写进同一篇笔记，保留关键修改和操作结果。
                             </p>
                             <label v-if="rewriteModelGroups.length" class="mt-4 block space-y-1.5 text-[12px] text-muted">
                               <span>生成模型</span>
@@ -1723,7 +1767,7 @@ watch(activeTab, tab => {
                           <button
                             type="button"
                             class="mt-5 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-white disabled:opacity-55"
-                            :disabled="illustratingAuto || illustratingPrepare || !isCompletedNote || note?.id === 'demo'"
+                            :disabled="illustratingAuto || illustratingPrepare || !illustrateReady || mergingLegacyVisual || Boolean(visualRunningMessage) || !isCompletedNote || note?.id === 'demo'"
                             @click="runAutoIllustrate"
                           >
                             <LoaderCircle v-if="illustratingAuto" :size="13.5" class="animate-spin" />

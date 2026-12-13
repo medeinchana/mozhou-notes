@@ -1292,7 +1292,7 @@ def _build_illustrated_visual_extras(
     )
 
 
-def _collect_completed_visual_extras(task_id: str) -> Optional[str]:
+def _collect_completed_visual_extras(task_id: str, visual_mode: Optional[str] = None) -> Optional[str]:
     """收集任务已完成的画面识别结果（keyframes / agent-clips），拼装为重写用的 extras。"""
     from app.services import visual_analysis
     from app.utils.path_helper import get_data_dir
@@ -1303,6 +1303,8 @@ def _collect_completed_visual_extras(task_id: str) -> Optional[str]:
 
     blocks: List[str] = []
     for mode in ("keyframes", "agent-clips"):
+        if visual_mode and mode != visual_mode:
+            continue
         visual_data: Optional[Dict[str, Any]] = None
         if dir_monkeypatched:
             try:
@@ -1351,6 +1353,7 @@ def rewrite_note_with_style(
     provider_id: Optional[str] = None,
     model_name: Optional[str] = None,
     include_visual: bool = True,
+    visual_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """复用已有转写缓存与可选画面识别结果，按新风格一键重写笔记并刷新向量索引。"""
     if not task_id or any(
@@ -1384,7 +1387,7 @@ def rewrite_note_with_style(
                         text=text,
                     )
                 )
-    extras = _collect_completed_visual_extras(task_id) if include_visual else None
+    extras = _collect_completed_visual_extras(task_id, visual_mode) if include_visual else None
     if not segments and not extras:
         raise ValueError("当前笔记缺少语音转写缓存，无法按新风格重写。")
     if not segments:

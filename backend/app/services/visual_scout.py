@@ -616,6 +616,21 @@ def build_contact_sheets(
     return sheets
 
 
+def extract_hd_frame(ffmpeg: str, video_path: Path, sec: float, dest: Path) -> bool:
+    """按原视频时间抽取一张高清帧，限制并行任务的解码和编码线程。"""
+    cmd = [
+        ffmpeg, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{sec:.3f}",
+        "-threads", "2", "-filter_threads", "1", "-i", str(video_path), "-frames:v", "1",
+        "-vf", "scale=w='min(3840,iw)':h='min(3840,ih)':force_original_aspect_ratio=decrease",
+        "-q:v", "2", "-threads", "1", str(dest),
+    ]
+    try:
+        proc = subprocess.run(cmd, check=False, capture_output=True, timeout=45)
+    except subprocess.TimeoutExpired:
+        return False
+    return proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
+
+
 def scout_video(
     video_path: Path,
     output_dir: Path,
@@ -658,41 +673,7 @@ def scout_video(
         def _extract_one(item: Tuple[int, float]) -> Optional[Tuple[int, float, Path]]:
             idx, sec = item
             dest = tmp_root / f"cand-{idx:04d}.jpg"
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{sec:.3f}",
-                # 已在帧级并行，限制每个 FFmpeg 进程的解码、缩放和编码线程。
-                "-threads", "2",
-                "-filter_threads", "1",
-                "-i",
-                str(video_path),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=w='min(3840,iw)':h='min(3840,ih)':force_original_aspect_ratio=decrease",
-                "-q:v",
-                "2",
-                "-threads", "1",
-                str(dest),
-            ]
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=45,
-                )
-            except subprocess.TimeoutExpired:
-                return None
-            if proc.returncode != 0 or not dest.is_file() or dest.stat().st_size <= 0:
-                return None
-            return idx, sec, dest
+            return (idx, sec, dest) if extract_hd_frame(ffmpeg, video_path, sec, dest) else None
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, len(candidate_times)))) as pool:
             extracted = [res for res in pool.map(_extract_one, enumerate(candidate_times)) if res is not None]

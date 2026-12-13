@@ -692,6 +692,13 @@ def test_builtin_agent_clips_reuses_transcript_and_separates_caches(environment,
         return out
 
     monkeypatch.setattr(visual_scout, "cut_video_clips", fake_cut)
+
+    def capture_frame(tool, source, sec, dest):
+        assert source == video and 1 <= sec < 2.5
+        _make_image(dest, kind="slide")
+        return True
+
+    monkeypatch.setattr(visual_scout, "extract_hd_frame", capture_frame)
     upload_mock = Mock(return_value="https://uguu.example.invalid/clip-001.mp4")
     monkeypatch.setattr(visual, "_upload_to_uguu", upload_mock)
 
@@ -730,6 +737,10 @@ def test_builtin_agent_clips_reuses_transcript_and_separates_caches(environment,
     )
     assert result["status"] == "done"
     assert result["clip_count"] == 1
+    assert result["frame_count"] == 1
+    assert result["frames"][0]["url"] in result["markdown"]
+    assert "/agent-clips/frames/" in result["frames"][0]["url"]
+    assert 1000 <= result["frames"][0]["timestamp_ms"] < 2500
     assert result["clips"][0]["url"].endswith("/agent-clips/clips/clip-001.mp4")
     assert "可见代码演示" in result["markdown"]
     assert visual.status("two-modes-test") == keyframes
@@ -762,6 +773,21 @@ def test_builtin_agent_clips_reuses_transcript_and_separates_caches(environment,
     assert visual.status("two-modes-test")["status"] == "done"
 
 
+def test_auto_clip_budget_keeps_high_priority_steps_when_ranges_overlap():
+    # 相邻片段连成超长区间时，不能从开头截断，把最重要的演示结果丢掉。
+    ranges = [
+        {"start_ms": 0, "end_ms": 85000, "priority": 2},
+        {"start_ms": 82000, "end_ms": 142000, "priority": 10},
+        *[{"start_ms": t, "end_ms": t + 20000} for t in range(180000, 500000, 50000)],
+    ]
+    chosen, _ = visual._normalize_clip_ranges(ranges, duration_seconds=500)
+    assert len(chosen) == 4
+    assert chosen[0]["start_ms"] <= 82000 and chosen[0]["end_ms"] >= 142000
+    assert sum(c["duration_ms"] for c in chosen) <= 180000
+    assert all(0 <= c["start_ms"] < c["end_ms"] <= 500000 and c["duration_ms"] <= 90000 for c in chosen)
+    assert all(a["end_ms"] < b["start_ms"] for a, b in zip(chosen, chosen[1:]))
+
+
 def test_selected_mode_rejects_unknown_modes_and_invalid_timestamps(environment):
     with pytest.raises(ValueError):
         library_router.VisualAnalysisRequest(mode="arbitrary-mode")
@@ -771,6 +797,11 @@ def test_selected_mode_rejects_unknown_modes_and_invalid_timestamps(environment)
         )
     with pytest.raises(ValueError):
         visual.status("safe-task-id", "../outside")
+    with pytest.raises(RuntimeError, match="timestamps"):
+        visual._parse_clip_video_notes(
+            '{"time_base":"relative","segments":[{"start_ms":1100,"end_ms":1200,"screen_text":["x"]}]}',
+            {"id":"clip-001", "start_ms":3000, "end_ms":4000},
+        )
 
 
 # ---------------------------------------------------------------------------

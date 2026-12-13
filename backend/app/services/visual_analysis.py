@@ -562,7 +562,7 @@ def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], director
         batch = frames[offset:offset + 2]
         _write(directory / "state.json", {
             "status": "running", "mode": "keyframes",
-            "message": f"正在放大核对代码、板书和参数（{min(offset + 2, len(frames))}/{len(frames)} 帧）",
+            "message": f"正在核对画面细节（{min(offset + 2, len(frames))}/{len(frames)} 帧）",
         })
         mapping = "\n".join(
             f"图{i} 对应 index={f['index']}，timestamp_ms={f['timestamp_ms']}"
@@ -853,6 +853,7 @@ def _build_clip_selection_prompt(
         "请根据带毫秒时间戳的转写、视频标题、总时长和画面变化点，自动选段。无需用户提供时间范围。"
         "挑选最值得交给视频理解模型精看的重点片段（如核心演示、图表/PPT/板书推导、代码操作、前后对比）。\n"
         "留意「照这里写」「改成这样」「看结果」等指代及其前后的少语音时段，尽量覆盖修改前、操作和结果。"
+        "每段建议不超过 85 秒，避免重复覆盖。用 1 到 10 的 priority 表示重要性，10 为最高。"
         "选段理由只引用已有线索，不把猜测写成已看到的内容。\n"
         f"视频时长：{duration_seconds:.2f}s\n"
         f"最多片段数：{max_clips}\n"
@@ -910,12 +911,13 @@ def _normalize_clip_ranges(
             continue
         try:
             prio = max(1, min(10, int(round(float(raw.get("priority", 5))))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             prio = 5
         candidates.append(
             {
                 "start_ms": s_ms,
                 "end_ms": e_ms,
+                "focus_ms": (s_ms + e_ms) // 2,
                 "reasons": _string_list(raw.get("reason") or raw.get("reasons")),
                 "evidence": _string_list(raw.get("evidence")),
                 "priority": prio,
@@ -932,7 +934,9 @@ def _normalize_clip_ranges(
             prev["end_ms"] = max(prev["end_ms"], item["end_ms"])
             prev["reasons"] = list(dict.fromkeys([*prev["reasons"], *item["reasons"]]))
             prev["evidence"] = list(dict.fromkeys([*prev["evidence"], *item["evidence"]]))
-            prev["priority"] = max(prev["priority"], item["priority"])
+            if item["priority"] > prev["priority"]:
+                prev["priority"] = item["priority"]
+                prev["focus_ms"] = item["focus_ms"]
 
     # 按优先级在预算与 max_clips 内选取
     ordered = sorted(merged, key=lambda c: (-c["priority"], c["start_ms"]))
@@ -947,7 +951,9 @@ def _normalize_clip_ranges(
         clip_dur = min(item["end_ms"] - item["start_ms"], max_ms, remaining)
         if clip_dur <= 0:
             continue
-        chosen = {**item, "end_ms": item["start_ms"] + clip_dur}
+        # 连续演示合并后可能超出单段或剩余预算，围绕最重要的一步保留前后文。
+        start = max(item["start_ms"], min(item["focus_ms"] - clip_dur // 2, item["end_ms"] - clip_dur))
+        chosen = {**item, "start_ms": start, "end_ms": start + clip_dur}
         selected.append(chosen)
         used_ms += clip_dur
 
@@ -1008,6 +1014,7 @@ def _parse_clip_video_notes(raw_text: str, clip: Dict[str, Any]) -> List[Dict[st
             or not math.isfinite(s_val)
             or not math.isfinite(e_val)
             or not (0 <= s_val < e_val <= source_dur + 500)
+            or round(s_val) >= source_dur
         ):
             raise RuntimeError(f"片段观察第 {idx} 项 timestamps 超出片段范围。")
         rel_s = max(0, int(round(s_val)))
@@ -1176,11 +1183,31 @@ def _run_agent_clips_mode(
     all_notes.sort(key=lambda n: (n["start_ms"], n["end_ms"], n["id"]))
 
     data_root = Path(get_data_dir()).resolve()
+    # 每段最多配两张原视频截图，对应模型实际观察到的首尾步骤，不再上传这些图片。
+    frames_dir = directory / "frames"
+    frames_dir.mkdir(exist_ok=True)
+    ffmpeg = visual_scout.find_media_tool("ffmpeg")
+    frames = []
     clips_meta = []
     for item in cut_items:
         file_path = Path(item["path"]).resolve()
         if not file_path.is_file() or not file_path.is_relative_to(directory.resolve()):
             raise ValueError("精选片段文件不完整，请重试。")
+        steps = [n for n in all_notes if n["source_id"] == item["id"]]
+        if len(steps) > 2:
+            steps = [steps[0], steps[-1]]
+        for step in steps:
+            ts = (step["start_ms"] + step["end_ms"]) // 2
+            dest = frames_dir / f"{step['id']}-{ts:09d}.jpg"
+            if not ffmpeg or not visual_scout.extract_hd_frame(ffmpeg, video, ts / 1000, dest):
+                warnings.append(f"未能截取 {ts}ms 的画面，保留该步骤的文字观察。")
+                continue
+            step["frame_path"] = dest.relative_to(directory).as_posix()
+            frames.append({
+                "id": step["id"], "timestamp_ms": ts,
+                "timestamp_label": visual_scout.format_timestamp_label(ts),
+                "url": "/media/" + dest.resolve().relative_to(data_root).as_posix(),
+            })
         clips_meta.append(
             {
                 "id": item["id"],
@@ -1202,7 +1229,8 @@ def _run_agent_clips_mode(
         "model": LONGCAT_DEFAULT_MODEL,
         "provider_id": "longcat",
         "engine": ENGINE_NAME,
-        "frame_count": 0,
+        "frame_count": len(frames),
+        "frames": frames,
         "markdown": markdown,
         "clips": clips_meta,
         "clip_count": len(clips_meta),

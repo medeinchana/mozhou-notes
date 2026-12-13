@@ -189,7 +189,7 @@ onMounted(load)
             </span>
           </div>
           <p class="text-[11.5px] leading-5 text-muted">
-            在本机定位画面变化，选取最多 {{ config.max_frames || 40 }} 帧。先看拼图，再对代码、板书和细小参数按需复核高清原帧。使用远程模型时会将图片发给服务商，复核可能增加费用。
+            本机自动选取最多 {{ config.max_frames || 40 }} 张关键画面，按需用高清原帧核对细节。使用远程模型会发送图片，复核可能额外计费。
           </p>
           <p class="text-[11px] text-faint">
             当前生效模型：<span class="font-mono text-ink-2">{{ config.model || config.model_name || '未配置' }}</span>

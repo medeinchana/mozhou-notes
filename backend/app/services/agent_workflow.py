@@ -1130,6 +1130,7 @@ def illustrate_existing_note(
     model_name: Optional[str] = None,
     style: Optional[str] = None,
     mode: str = "keyframes",
+    public_upload_consent: bool = False,
 ) -> Dict[str, Any]:
     """一键将已有纯文字笔记升级为内联配图的图文笔记（必要时自动执行关键帧画面识别 + 融合重写）。"""
     valid_id = _validate_task_id(task_id)
@@ -1160,6 +1161,8 @@ def illustrate_existing_note(
         existing_visual = visual_analysis.status(valid_id, mode)
 
     if not existing_visual or existing_visual.get("status") != "done" or not str(existing_visual.get("markdown") or "").strip():
+        if mode == "agent-clips" and not public_upload_consent:
+            raise ValueError("请先同意将转写发送至 LongCat 并将自动选出的片段上传至 Uguu 公网临时空间。")
         video_path = visual_analysis.find_video(audio_meta)
         if video_path is None:
             raw_vpath = audio_meta.get("video_path")
@@ -1202,6 +1205,7 @@ def illustrate_existing_note(
             mode=mode,
             transcript=transcript,
             caption=title,
+            public_upload_consent=mode == "agent-clips" and public_upload_consent,
             course_detail=resolved_style == "skill",
         )
 
@@ -1212,6 +1216,7 @@ def illustrate_existing_note(
         provider_id=provider_id,
         model_name=model_name,
         include_visual=True,
+        visual_mode=mode,
     )
     embedded = extract_embedded_vision_images(valid_id, rewritten.get("markdown") or "")
     return {

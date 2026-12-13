@@ -8,13 +8,14 @@ defineProps<{
   disabled?: boolean
   config?: ApiVisualConfig | null
   modelName?: string
+  cachedResult?: string
 }>()
 const mode = defineModel<VisualMode>({ required: true })
 const consent = defineModel<boolean>('consent', { required: true })
 const group = useId()
 const options = [
-  { value: 'keyframes', label: '智能识别', hint: '对比画面变化，核对代码、板书和 PCB 参数', icon: ScanText },
-  { value: 'agent-clips', label: '自动选段', hint: '选取重点视频片段，分析连续操作和实验过程', icon: Clapperboard },
+  { value: 'keyframes', label: '智能识别', hint: '自动提取关键画面，核对细节', icon: ScanText },
+  { value: 'agent-clips', label: '自动选段', hint: '截取重点片段，分析连续操作', icon: Clapperboard },
 ] as const
 
 watch(mode, () => { consent.value = false })
@@ -47,10 +48,11 @@ watch(mode, () => { consent.value = false })
         <Settings2 :size="13" class="shrink-0" />
         <span class="truncate">{{ mode === 'keyframes' ? modelName || '配置视觉模型' : 'LongCat' }}</span>
       </RouterLink>
-      <span v-if="mode === 'keyframes'">本机选帧，小字用高清原帧复核。远程模型会收到图片，复核可能增加费用。</span>
+      <span v-if="cachedResult">{{ cachedResult }}。复用已有结果，无需重新上传。</span>
+      <span v-else-if="mode === 'keyframes'">本机选帧。使用远程模型会发送图片，高清复核可能额外计费。</span>
       <span v-else>根据转写和画面变化自动选段，最多 4 段，合计不超过 3 分钟。</span>
     </div>
-    <label v-if="mode === 'agent-clips' && config?.mode_ready?.['agent-clips'] !== false" class="visual-consent">
+    <label v-if="mode === 'agent-clips' && !cachedResult && config?.mode_ready?.['agent-clips'] !== false" class="visual-consent">
       <input v-model="consent" type="checkbox" :disabled="disabled" class="mt-1 shrink-0 accent-[var(--color-accent)]" />
       <span>同意将转写发给 LongCat，并将自动选出的含音轨片段上传至 Uguu 公网临时空间供其分析。预计保留约 3 小时，无法提前删除，可能产生费用。</span>
     </label>

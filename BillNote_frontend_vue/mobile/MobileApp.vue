@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue'
+import { computed, h, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import {
   ArrowLeft,
@@ -72,6 +72,7 @@ import {
   parsePairingInput,
   rewriteRemoteMediaMarkdown,
   type CompanionPingInfo,
+  type MobileMindmapBranch,
   type RemoteNoteDetail,
   type RemoteNoteSummary,
 } from './companion'
@@ -148,6 +149,8 @@ const pcToken = ref(localStorage.getItem('mozhou-pc-token') || '')
 const manualUrl = ref(pcUrl.value)
 const manualToken = ref(pcToken.value)
 const pairCodeInput = ref('')
+const pairError = ref('')
+watch(pairCodeInput, () => { pairError.value = '' }, { flush: 'sync' })
 const pairTarget = computed(() => {
   try {
     const uri = new URL(pairCodeInput.value)
@@ -345,6 +348,13 @@ const activeMarkdown = computed(() => {
 const activeTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
 
 const html = computed(() => DOMPurify.sanitize(renderer.render(activeMarkdown.value), SANITIZE_OPTS))
+
+function MindmapLabel({ node }: { node: MobileMindmapBranch }) {
+  if (!node.parts) return node.title
+  return node.parts.map((text, i) => i % 2
+    ? h('span', { class: 'mm-formula', innerHTML: DOMPurify.sanitize(renderer.renderInline(text), SANITIZE_OPTS) })
+    : text)
+}
 
 const mindmapTree = computed(() =>
   buildMobileMindmapTree(
@@ -619,6 +629,7 @@ async function connectWithPairInput() {
   if (syncingNotes.value || deleting.value || submittingShare.value || progress.value) return notify('请等待当前操作完成后再更换电脑')
   if (pairing.value) return
   pairing.value = true
+  pairError.value = ''
   const raw = pairingUri(pairCodeInput.value) || pairCodeInput.value.trim()
   try {
     if (/^mozhou:\/\/pair\?r=/i.test(raw)) {
@@ -634,7 +645,8 @@ async function connectWithPairInput() {
     }
     pairCodeInput.value = ''
   } catch (cause) {
-    error(cause)
+    pairError.value = cause instanceof Error ? cause.message : '配对未完成，请重新扫码'
+    if (prompt.value !== 'pair') error(cause)
     return
   } finally {
     pairing.value = false
@@ -758,6 +770,7 @@ async function openRemoteNote(summary: RemoteNoteSummary) {
     collapsedBranches.value = {}
     chatHistory.value = []
     chatQuestion.value = ''
+    chatAsking.value = false
     top()
   } catch (cause) {
     const cached = cachedByRemoteId.value.get(summary.id)
@@ -1034,8 +1047,10 @@ async function askRemoteQuestion() {
   if (!q || !detail || chatAsking.value) return
   const pid = pcInfo.value?.default_provider_id || 'agy'
   const mname = pcInfo.value?.default_model_name || 'agy-default'
-  const historyPayload = chatHistory.value.map(m => ({ role: m.role, content: m.content }))
-  chatHistory.value.push({ role: 'user', content: q })
+  // 切换笔记会创建新的对话，迟到的回复只属于提问时的那一篇。
+  const history = chatHistory.value
+  const historyPayload = history.map(m => ({ role: m.role, content: m.content }))
+  history.push({ role: 'user', content: q })
   chatQuestion.value = ''
   chatAsking.value = true
   try {
@@ -1046,18 +1061,18 @@ async function askRemoteQuestion() {
       provider_id: pid,
       model_name: mname,
     })
-    chatHistory.value.push({
+    history.push({
       role: 'assistant',
       content: res.answer || '未获取到回答',
       sources: res.sources || [],
     })
   } catch (cause) {
-    chatHistory.value.push({
+    history.push({
       role: 'assistant',
       content: `问答请求未完成：${cause instanceof Error ? cause.message : String(cause)}`,
     })
   } finally {
-    chatAsking.value = false
+    if (history === chatHistory.value) chatAsking.value = false
   }
 }
 
@@ -1749,20 +1764,34 @@ onBeforeUnmount(() => {
                 class="mm-branch-card paper"
                 :style="{ borderLeftColor: branch.color }"
               >
-                <button type="button" class="mm-branch-head" @click="toggleBranch(branch.id)">
+                <button
+                  type="button"
+                  class="mm-branch-head"
+                  :disabled="!branch.children.length"
+                  :aria-expanded="branch.children.length ? !collapsedBranches[branch.id] : undefined"
+                  @click="toggleBranch(branch.id)"
+                >
                   <span class="mm-badge" :style="{ background: branch.color }">{{ String(bIdx + 1).padStart(2, '0') }}</span>
-                  <strong>{{ branch.title }}</strong>
-                  <ChevronDown v-if="!collapsedBranches[branch.id]" />
-                  <ChevronRight v-else />
+                  <strong><MindmapLabel :node="branch" /></strong>
+                  <template v-if="branch.children.length">
+                    <ChevronDown v-if="!collapsedBranches[branch.id]" />
+                    <ChevronRight v-else />
+                  </template>
                 </button>
                 <div v-if="!collapsedBranches[branch.id] && branch.children.length" class="mm-branch-body">
                   <div v-for="child in branch.children" :key="child.id" class="mm-subnode">
                     <div class="mm-subtitle">
                       <i :style="{ background: branch.color }" />
-                      <span>{{ child.title }}</span>
+                      <span :class="{ 'mm-code': child.code }"><MindmapLabel :node="child" /></span>
                     </div>
                     <ul v-if="child.children.length" class="mm-leaf-list">
-                      <li v-for="leaf in child.children" :key="leaf.id">{{ leaf.title }}</li>
+                      <li v-for="leaf in child.children" :key="leaf.id" :class="{ 'mm-code': leaf.code }">
+                        <template v-if="leaf.children.length">
+                          <strong><MindmapLabel :node="leaf" /></strong>
+                          <div v-for="detail in leaf.children" :key="detail.id"><MindmapLabel :node="detail" /></div>
+                        </template>
+                        <MindmapLabel v-else :node="leaf" />
+                      </li>
                     </ul>
                   </div>
                 </div>
@@ -1803,7 +1832,7 @@ onBeforeUnmount(() => {
                 :disabled="chatAsking"
                 @keydown.enter="askRemoteQuestion"
               />
-              <button type="button" class="send-btn" :disabled="chatAsking || !chatQuestion.trim()" @click="askRemoteQuestion">
+              <button type="button" class="send-btn" aria-label="发送问题" :disabled="chatAsking || !chatQuestion.trim()" @click="askRemoteQuestion">
                 <LoaderCircle v-if="chatAsking" class="spin" />
                 <Send v-else />
               </button>
@@ -1814,7 +1843,7 @@ onBeforeUnmount(() => {
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.3</small>
+            <small>墨舟笔记 · 1.3.3</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -1837,19 +1866,21 @@ onBeforeUnmount(() => {
             <div class="pair-fields">
               <input
                 v-model.trim="pairCodeInput"
+                :disabled="pairing"
                 type="password" autocomplete="off"
                 placeholder="粘贴电脑端配对码"
                 aria-label="一键配对码"
               />
               <div class="pair-btn-row">
-                <button v-if="native && !pairCodeInput" type="button" class="primary !w-auto flex-1" :disabled="pairing" @click="prompt = 'scan'">
-                  <ScanLine />扫码连接
+                <button v-if="native && (!pairCodeInput || pairError)" type="button" class="primary !w-auto flex-1" :disabled="pairing" @click="prompt = 'scan'">
+                  <ScanLine />{{ pairError ? '重新扫码' : '扫码连接' }}
                 </button>
                 <button type="button" class="sub-btn flex-1" :disabled="pairing" @click="pairCodeInput ? connectWithPairInput() : pasteAndPair()">
                   <ClipboardPaste />{{ pairing ? '正在配对…' : pairCodeInput ? '确认连接' : '粘贴配对码' }}
                 </button>
               </div>
               <p v-if="pairTarget" class="break-all">即将连接 {{ pairTarget }}</p>
+              <p v-if="pairError && prompt !== 'pair'" class="pair-error" role="alert">{{ pairError }}</p>
             </div>
 
             <div v-if="secureLink" class="pair-btn-row">
@@ -2311,10 +2342,11 @@ onBeforeUnmount(() => {
               在电脑「设置 → 多端互联」选择墨舟中继、Tailscale 或局域网。手机和平板各用一张远程配对码。{{ receiveNew ? '连接后自动接收新笔记文字，已有笔记按需保存。' : '自动接收已关闭，可在设置手动同步。' }}
             </p>
             <p v-if="pairTarget" class="break-all">请确认这是你的电脑或中继地址<br /><strong>{{ pairTarget }}</strong></p>
-            <button v-if="native && !pairCodeInput" type="button" class="primary" :disabled="pairing" @click="prompt = 'scan'"><ScanLine />扫码连接</button>
-            <input v-model.trim="pairCodeInput" type="password" autocomplete="off" placeholder="粘贴电脑端配对码" />
+            <p v-if="pairError" class="pair-error" role="alert">{{ pairError }}</p>
+            <button v-if="native && (!pairCodeInput || pairError)" type="button" :class="pairError ? 'sub-btn' : 'primary'" :disabled="pairing" @click="prompt = 'scan'"><ScanLine />{{ pairError ? '重新扫码' : '扫码连接' }}</button>
+            <input v-model.trim="pairCodeInput" :disabled="pairing" type="password" autocomplete="off" placeholder="粘贴电脑端配对码" />
             <button class="primary" :disabled="pairing" @click="pairCodeInput ? connectWithPairInput() : pasteAndPair()">
-              <ClipboardPaste />{{ pairing ? '正在配对…' : pairCodeInput ? '立即连接电脑' : '读取剪贴板一键配对' }}
+              <ClipboardPaste />{{ pairing ? '正在配对…' : pairCodeInput ? (pairError ? '重试连接' : '立即连接电脑') : '读取剪贴板一键配对' }}
             </button>
             <button v-if="pcConnected" class="danger" @click="disconnectPc(); prompt = ''">断开当前电脑连接</button>
           </template>

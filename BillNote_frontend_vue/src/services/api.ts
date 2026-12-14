@@ -403,6 +403,7 @@ export type RemoteRoute = 'relay' | 'tailscale'
 
 export interface ApiRemoteStatus {
   relay: boolean
+  dual_relay?: boolean
   tailscale: boolean
   configured: boolean
   state: 'connecting' | 'online' | 'offline' | 'off' | 'denied' | 'invalid'

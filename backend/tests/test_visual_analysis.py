@@ -1,6 +1,8 @@
 import asyncio
 import json
+import re
 import subprocess
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -572,6 +574,67 @@ def test_smart_review_pairs_hd_frames_without_mixing_versions(environment, monke
     assert visual.analyze(video, "screen-detail") == result
     assert chat.call_count == 2
     upload.assert_not_called()
+
+
+def test_detail_batches_overlap_and_keep_partial_results_in_order(monkeypatch, tmp_path):
+    frames = [
+        {"id": str(i), "index": i, "timestamp_ms": i * 1000, "path": str(i),
+         "rel_path": str(i), "detail_reason": "密集图文"}
+        for i in range(1, 9)
+    ]
+    notes = [{"frame_id": f["id"], "screen_text": ["初读"]} for f in frames]
+    scout = {"frames": frames, "stats": {}}
+    progress, calls = [], []
+    third_started = threading.Event()
+    monkeypatch.setattr(visual, "_data_url", str)
+    monkeypatch.setattr(visual, "_write", lambda _, state: progress.append(state["message"]))
+
+    def review(client, model, content):
+        pair = [int(image["image_url"]["url"]) for image in content[1:]]
+        calls.append(pair)
+        if pair[0] == 1:
+            if not third_started.wait(2):
+                raise RuntimeError("第一批阻塞了后续批次")
+        elif pair[0] == 3:
+            raise RuntimeError("单批失败")
+        elif pair[0] == 5:
+            third_started.set()
+        return json.dumps({"notes": [{"index": i, "screen_text": [str(i)]} for i in reversed(pair)]})
+
+    monkeypatch.setattr(visual, "_call_vision_chat", review)
+    result = visual._review_details(scout, notes, tmp_path, "model", object)
+    assert sorted(calls) == [[1, 2], [3, 4], [5, 6], [7, 8]]
+    assert scout["stats"] == {"detail_requested": 8, "detail_reviewed": 6}
+    assert [n["screen_text"][0] for n in result] == ["1", "2", "初读", "初读", "5", "6", "7", "8"]
+    assert [n["frame_id"] for n in result if n.get("needs_detail")] == ["3", "4"]
+    assert [int(re.search(r"(\d+)/8", msg)[1]) for msg in progress] == [0, 2, 4, 6, 8]
+
+
+def test_task_status_shows_only_active_visual_progress(environment, monkeypatch, tmp_path):
+    video, _, chat, _ = environment
+    monkeypatch.setattr(note_router, "NOTE_OUTPUT_DIR", str(tmp_path))
+    task_id = "visual-progress"
+    note_router.update_status(task_id, "VISUAL_ANALYZING", "开始识别", output_dir=tmp_path)
+
+    def message():
+        return json.loads(note_router.get_task_status(task_id).body)["data"]["message"]
+
+    seen = []
+
+    def reply(*args, **kwargs):
+        seen.append(message())
+        return _fake_chat_response('{"notes":[{"index":1,"needs_detail":true,"screen_text":["文字"]}]}')
+
+    chat.side_effect = reply
+    visual.analyze(video, task_id)
+    assert "0/1" in seen[0] and "拼图" in seen[0]
+    assert "0/1" in seen[1] and "高清" in seen[1]
+    assert message() == "开始识别"
+    visual._write(visual._directory(task_id) / "state.json", {"status": "running", "message": "过期进度"})
+    assert message() == "开始识别"
+    note_router.update_status(task_id, "SUMMARIZING", "正在写笔记", output_dir=tmp_path)
+    with visual._lock(task_id):
+        assert message() == "正在写笔记"
 
 
 def test_failed_detail_pass_preserves_first_pass_and_marks_uncertainty(environment):

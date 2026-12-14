@@ -213,15 +213,16 @@ export async function importDocument(file: File, topic: string): Promise<Entry[]
   const zip = /\.zip$/i.test(file.name)
   const group = topic || (zip ? file.name.replace(/(-笔记)?\.zip$/i, '') : '')
   let total = 0
+  const noteFile = /\.(md|txt|srt|vtt)$/i
   const files = zip ? unzipSync(bytes, { filter(info) {
-    if (!/\.(md|txt)$/i.test(info.name)) return false
+    if (!noteFile.test(info.name)) return false
     total += info.originalSize
     if (total > limit) throw new Error('解压后笔记过大，请分批导入')
     return true
   } }) : { [file.name]: bytes }
   const result: Entry[] = []
   for (const [filename, data] of Object.entries(files)) {
-    if (!/\.(md|txt|srt|vtt)$/i.test(filename)) continue
+    if (!noteFile.test(filename)) continue
     const title = filename.split('/').pop()!.replace(/\.\w+$/, '')
     const body = strFromU8(data).trim()
     const folder = filename.split('/').slice(-2, -1)[0]

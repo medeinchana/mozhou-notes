@@ -27,6 +27,7 @@ export function mathPlugin(md: MarkdownIt) {
       const token = state.push(display ? 'math_display_inline' : 'math_inline', 'math', 0)
       token.content = content
       token.markup = opener
+      token.meta = { raw: state.src.slice(start, end + closer.length) }
     }
     state.pos = end + closer.length
     return true

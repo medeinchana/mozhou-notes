@@ -178,13 +178,13 @@ export function getVideoSource(text: string): VideoSource | null {
     }
   }
 
-  // B 站 (bilibili.com / b23.tv)
-  if (isHostMatch(hostname, 'b23.tv')) {
+  // B 站视频页与 App 分享短链
+  if (hostname === 'b23.tv' || hostname === 'bili2233.cn') {
     return {
       platform: 'bilibili',
       label: 'B 站',
       url: link,
-      id: 'b23.tv 短链接',
+      id: `${hostname} 短链接`,
       kind: 'page',
     }
   }

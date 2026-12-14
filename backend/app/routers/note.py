@@ -23,8 +23,8 @@ from app.services.task_status import update_status
 from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import parse_for_response
 from app.utils.response import ResponseWrapper as R
-from app.utils.task_locks import task_submission_lock
-from app.utils.url_parser import extract_video_id, normalize_video_url
+from app.utils.task_locks import task_submission_lock, visual_lock
+from app.utils.url_parser import normalize_video_url, resolve_video_source
 from app.utils.douyin_url import normalize_douyin_url
 from app.validators.video_url_validator import is_supported_video_url
 from fastapi.responses import StreamingResponse
@@ -446,9 +446,9 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
 
         if not data.model_name.strip() or not data.provider_id.strip():
             return R.error(msg="请选择模型和供应商", code=400)
-        video_id = extract_video_id(data.video_url, data.platform)
         task_id = str(uuid.UUID(data.task_id)) if data.task_id else str(uuid.uuid4())
         job = data.model_copy(update={"task_id": task_id, "prefetched_transcript": None})
+        job.video_url, video_id = resolve_video_source(data.video_url, data.platform)
 
         def stage_job():
             if data.prefetched_transcript is not None:
@@ -472,7 +472,7 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
                 request_path = Path(NOTE_OUTPUT_DIR) / f"{task_id}.request.json"
                 if request_path.exists():
                     previous = json.loads(request_path.read_text(encoding='utf-8'))
-                    if previous['video_url'] != data.video_url:
+                    if previous['video_url'] not in (data.video_url, job.video_url):
                         return R.error(msg="重试请使用原视频链接；其他视频请新建任务。", code=400)
                     from app.utils.link_router import parse_section
                     if parse_section(previous.get("section")) != parse_section(data.section):
@@ -557,12 +557,12 @@ def generate_batch(data: BatchRequest, background_tasks: BackgroundTasks):
         task_id = str(uuid.uuid4())
         try:
             job = VideoRequest(task_id=task_id, video_url=item.video_url, **options)
-            video_id = extract_video_id(job.video_url, job.platform) or task_id
+            job.video_url, video_id = resolve_video_source(job.video_url, job.platform)
         except (ValueError, NoteError) as exc:
             return R.error(msg=f"第 {index} 项链接无效，请检查后重试。{exc}", code=400)
         jobs.append(job)
         rows.append((task_id, {
-            "video_id": video_id,
+            "video_id": video_id or task_id,
             "platform": job.platform,
             "title": (item.title or "").strip() or "正在解析 B 站视频…",
             "status": TaskStatus.PENDING.value,
@@ -668,6 +668,14 @@ def get_task_status(task_id: str):
 
     status = current.get("status")
     message = current.get("message", "")
+    if status == TaskStatus.VISUAL_ANALYZING.value and visual_lock(task_id).locked():
+        from app.services.visual_analysis import status as visual_status
+        try:
+            progress = visual_status(task_id)
+            if progress.get("status") == "running":
+                message = progress.get("message") or message
+        except (OSError, ValueError):
+            pass  # 画面进度暂不可读时仍返回主任务状态。
     result = None
     if status == TaskStatus.SUCCESS.value or not status:
         try:

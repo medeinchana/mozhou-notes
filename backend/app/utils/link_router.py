@@ -29,6 +29,7 @@ _IMAGE_EXTS = frozenset({
 })
 _DIRECT_MEDIA_EXTS = _VIDEO_EXTS | _AUDIO_EXTS
 
+BILIBILI_SHORT_HOSTS = frozenset({"b23.tv", "bili2233.cn"})
 _BILI_LOCALE_RE = re.compile(r"^/[a-z]{2}(?:-[A-Za-z]{2,4})?(/(?:video|bangumi)/)")
 _BILI_BV_RE = re.compile(r"(BV[0-9A-Za-z]{10,12})")
 _BILI_AV_RE = re.compile(r"\b(av\d+)\b", re.IGNORECASE)
@@ -93,6 +94,7 @@ def extract_urls(text: str) -> List[str]:
     lower_stripped = stripped.lower()
     if (
         (lower_stripped.startswith("http://") or lower_stripped.startswith("https://"))
+        and stripped[-1] not in _TRAILING_TRIM_CHARS
         and not any(ch.isspace() for ch in stripped)
         and not any(_is_cjk_or_fullwidth_punct(ch) for ch in stripped)
     ):
@@ -111,7 +113,10 @@ def extract_urls(text: str) -> List[str]:
             break
         start = min(candidates)
         end = start
-        while end < length and stripped[end] in _ALLOWED_URL_CHARS:
+        while end < length:
+            ch = stripped[end]
+            if ch not in _ALLOWED_URL_CHARS and (ch.isascii() or ch.isspace() or _is_cjk_or_fullwidth_punct(ch)):
+                break
             end += 1
         raw = stripped[start:end]
         url = raw.rstrip(_TRAILING_TRIM_CHARS)
@@ -311,7 +316,7 @@ def extract_xhs_target(landed_url: str) -> Optional[str]:
 
 
 def unwrap_short_url(url: str, timeout: float = 15.0) -> str:
-    """联网展开短链（xhslink.com / b23.tv / v.douyin.com / v.kuaishou.com）。失败时安全回退到规范化链接。"""
+    """联网展开小红书、B 站、抖音和快手短链。失败时安全回退到规范化链接。"""
     cleaned = canonicalize_url(extract_first_url(url) or url)
     try:
         parsed = urlparse(cleaned)
@@ -335,19 +340,23 @@ def unwrap_short_url(url: str, timeout: float = 15.0) -> str:
             logger.warning("展开小红书短链失败 (%s): %s", cleaned, exc)
             return cleaned
 
-    if host == "b23.tv":
+    if host in BILIBILI_SHORT_HOSTS:
+        # 只读取短链的跳转目标，无需再请求视频页。
         try:
+            if parsed.username is not None or parsed.port not in (None, 80, 443):
+                return cleaned
             with requests.get(
-                cleaned,
-                headers={"User-Agent": _DESKTOP_UA},
-                allow_redirects=True,
-                stream=True,
-                timeout=timeout,
+                cleaned, headers={"User-Agent": _DESKTOP_UA},
+                allow_redirects=False, stream=True, timeout=timeout,
             ) as resp:
-                return canonicalize_url(resp.url or cleaned)
-        except requests.RequestException as exc:
-            logger.warning("展开 B 站短链失败 (%s): %s", cleaned, exc)
-            return cleaned
+                target = urljoin(cleaned, resp.headers["Location"]) if resp.is_redirect is True else resp.url
+            dest = urlparse(target)
+            if (dest.scheme in ("http", "https") and _host_matches(dest.hostname or "", "bilibili.com")
+                    and dest.username is None and dest.port in (None, 80, 443)):
+                return canonicalize_url(target)
+        except (requests.RequestException, ValueError):
+            logger.warning("展开 B 站短链失败")
+        return cleaned
 
     if host in ("v.douyin.com", "v.kuaishou.com"):
         try:
@@ -484,7 +493,19 @@ def resolve_link(raw_text: str) -> Dict[str, Any]:
     label = "通用网页视频"
     video_id: Optional[str] = None
 
-    if _host_matches(host, "bilibili.com") or host == "b23.tv":
+    # 与工作台预览一致，明确的流或文件链接优先于网站名称。
+    name = parsed.path.rsplit("/", 1)[-1]
+    stem, dot, ext = name.rpartition(".")
+    ext = ext.lower()
+    if path_lower.endswith(".m3u8") or re.search(r"\.m3u8(?:$|[?&#])", parsed.query, re.I):
+        platform, kind, label = "hls", "hls", "HLS 流媒体 (M3U8)"
+        video_id = stem or name or None
+    elif dot and (ext in _DIRECT_MEDIA_EXTS or ext in _IMAGE_EXTS):
+        platform = "direct"
+        kind = "image" if ext in _IMAGE_EXTS else "file"
+        label = f"{ext.upper()} 图片直链" if kind == "image" else f"{ext.upper()} 媒体直链"
+        video_id = stem or None
+    elif _host_matches(host, "bilibili.com") or host in BILIBILI_SHORT_HOSTS:
         platform = "bilibili"
         label = "哔哩哔哩视频"
         video_id = _extract_bilibili_id(parsed, canonical_url)
@@ -517,7 +538,7 @@ def resolve_link(raw_text: str) -> Dict[str, Any]:
         platform = "kuaishou"
         label = "快手视频"
         video_id = _extract_kuaishou_id(parsed)
-    elif _host_matches(host, "x.com") or _host_matches(host, "twitter.com"):
+    elif any(_host_matches(host, domain) for domain in ("x.com", "twitter.com", "vxtwitter.com", "fxtwitter.com")):
         platform = "x"
         label = "X 视频"
         video_id = _extract_x_id(parsed)
@@ -525,27 +546,6 @@ def resolve_link(raw_text: str) -> Dict[str, Any]:
         platform = "tiktok"
         label = "TikTok 视频"
         video_id = _extract_tiktok_id(parsed)
-    elif path_lower.endswith(".m3u8"):
-        platform = "hls"
-        kind = "hls"
-        label = "HLS 流媒体 (M3U8)"
-        stem = (parsed.path or "").rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        video_id = stem or None
-    else:
-        last_seg = (parsed.path or "").rsplit("/", 1)[-1]
-        if "." in last_seg:
-            stem, ext = last_seg.rsplit(".", 1)
-            ext_lower = ext.lower()
-            if ext_lower in _DIRECT_MEDIA_EXTS:
-                platform = "direct"
-                kind = "file"
-                label = f"{ext_lower.upper()} 媒体直链"
-                video_id = stem or None
-            elif ext_lower in _IMAGE_EXTS:
-                platform = "direct"
-                kind = "image"
-                label = f"{ext_lower.upper()} 图片直链"
-                video_id = stem or None
 
     return {
         "url": extracted,

@@ -137,6 +137,7 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 }
 .pair-btn-row { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .pair-fields .pair-btn-row { flex-wrap: wrap; }
+.phone-app p.pair-error { padding: 10px 12px; border-radius: 10px; color: var(--color-ink); background: color-mix(in srgb, #d47c34 13%, var(--color-surface)); overflow-wrap: anywhere; }
 .pair-fields .pair-btn-row button {
   flex: 1 1 110px; gap: 5px; padding: 0 6px; min-height: 44px; font-size: 13px; white-space: nowrap;
 }
@@ -187,14 +188,27 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .mm-branch-list { display: flex; flex-direction: column; gap: 11px; }
 .mm-branch-card { border-left: 4px solid #125646; overflow: hidden; }
 .mm-branch-head { width: 100%; display: flex; align-items: center; gap: 9px; padding: 13px 14px; text-align: left; }
+.phone-app .mm-branch-head:disabled { opacity: 1; cursor: default; }
 .mm-branch-head strong { flex: 1; font-size: 15px; color: var(--color-ink); line-height: 1.4; }
 .mm-badge { padding: 2px 7px; border-radius: 6px; color: #fff; font-family: monospace; font-size: 11px; font-weight: 700; }
-.mm-branch-body { padding: 0 14px 14px 16px; display: flex; flex-direction: column; gap: 10px; border-top: 1px dashed var(--color-line-soft); }
+.mm-branch-body { white-space: pre-line; padding: 0 14px 14px 16px; display: flex; flex-direction: column; gap: 10px; border-top: 1px dashed var(--color-line-soft); }
 .mm-subnode { padding-top: 9px; }
 .mm-subtitle { display: flex; align-items: baseline; gap: 7px; font-size: 13.5px; font-weight: 600; color: var(--color-ink); }
 .mm-subtitle i { width: 7px; height: 7px; border-radius: 999px; flex: none; transform: translateY(-1px); }
 .mm-leaf-list { margin: 5px 0 0 14px; padding-left: 10px; border-left: 1.5px solid var(--color-line); display: flex; flex-direction: column; gap: 5px; }
 .mm-leaf-list li { font-size: 12.5px; line-height: 1.55; color: var(--color-ink-2); }
+.mm-leaf-list strong { color: var(--color-ink); font-weight: 600; }
+.mm-leaf-list li div { margin-top: 4px; }
+.mm-branch-head strong, .mm-subtitle > span { min-width: 0; }
+.mm-formula {
+  display: inline-block; vertical-align: middle; max-width: 100%; padding: .15em .1em;
+  overflow-x: auto; overflow-y: hidden; white-space: normal;
+}
+.mm-formula .katex-display { margin: 0; }
+.mm-branch-body .mm-code {
+  min-width: 0; padding: 8px 10px; border-radius: 8px; background: var(--color-accent-soft);
+  font: 12.5px/1.6 monospace; white-space: pre-wrap; word-break: break-all; tab-size: 4;
+}
 .org-mobile-list { display: flex; flex-direction: column; gap: 10px; }
 .org-row { padding: 12px 14px; display: flex; gap: 11px; align-items: flex-start; }
 .org-ts { font-family: monospace; font-size: 12px; font-weight: 700; color: var(--color-accent); background: var(--color-accent-soft); padding: 2px 7px; border-radius: 6px; flex: none; }
@@ -240,6 +254,10 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .toast { position: fixed; bottom: 85px; left: 50%; transform: translateX(-50%); width: max-content; max-width: 88%; padding: 12px 18px; border-radius: 12px; background: #142b26; color: white; font-size: 13.5px; z-index: 25; box-shadow: 0 10px 26px rgba(0,0,0,0.28); }
 .spin { animation: turn 1s infinite linear; }
 @keyframes turn { to { transform: rotate(360deg); } }
+@media (max-width: 480px) {
+  .reader-subtabs button { flex-direction: column; min-width: 0; height: 48px; gap: 3px; padding: 0 2px; font-size: 12px; line-height: 1.2; }
+  .reader-subtabs button svg { flex: none; }
+}
 @media (max-width: 360px) {
   .quick button { padding: 0; font-size: 12.5px; gap: 3px; }
   .phone-bar strong { font-size: 16.5px; }

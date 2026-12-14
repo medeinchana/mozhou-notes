@@ -53,6 +53,7 @@ _COOKIE_REDACT_RE = re.compile(
 _SITE_DOMAINS: Tuple[Tuple[str, str, str], ...] = (
     ("bilibili.com", "哔哩哔哩", "B站设置"),
     ("b23.tv", "哔哩哔哩", "B站设置"),
+    ("bili2233.cn", "哔哩哔哩", "B站设置"),
     ("douyin.com", "抖音", "抖音设置"),
     ("iesdouyin.com", "抖音", "抖音设置"),
     ("xiaohongshu.com", "小红书", "小红书设置"),

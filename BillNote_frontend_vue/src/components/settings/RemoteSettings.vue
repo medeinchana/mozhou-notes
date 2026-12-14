@@ -25,12 +25,14 @@ const routes = computed(() => {
   const data = status.value
   if (!data) return []
   const ts = data.network
-  const states = { off: '已关闭', connecting: '连接中', online: '已在线', offline: '正在重连', denied: '授权失效', invalid: '配置异常' }
+  const states = { off: '已关闭', connecting: '连接中', online: '电脑端已在线', offline: '正在重连', denied: '授权失效', invalid: '配置异常' }
   return [
     {
       key: 'relay', icon: Cloud, ready: data.relay && data.state === 'online',
       label: data.configured ? states[data.state] : '未配置',
-      hint: data.configured ? '用手机流量也能连接，无需安装其他应用。' : '先按照 relay/README.md 部署自己的 Cloudflare 中继。',
+      hint: !data.configured ? '先按照 relay/README.md 部署自己的 Cloudflare 中继。' :
+        data.dual_relay ? '一个码包含两个中继入口。手机只需安装墨舟，连接失败时会自动切换入口。' :
+          '手机需能访问中继。扫码后超时，可以切换 Wi-Fi 或流量重试。',
       disabled: !data.configured,
     },
     {
@@ -197,7 +199,9 @@ defineExpose({ refresh })
       </div>
       <p v-if="message" class="rounded-lg bg-accent-soft/70 px-3 py-2 text-[13px] text-accent" role="status">{{ message }}</p>
       <p class="text-[12.5px] leading-relaxed text-muted">
-        {{ dual ? '扫码时选择首选线路，连接不通时自动尝试另一路。' : '两条线路都可用时，配对码会包含备用线路。' }}手机和平板请分别配对。
+        <template v-if="status.dual_relay && status.relay">外出时选「用中继配对」。<template v-if="dual">选 Tailscale 时会同时保存一个备用中继。</template></template>
+        <template v-else>{{ dual ? '扫码时选择首选线路，连接不通时自动尝试另一路。' : '两条线路都可用时，配对码会包含备用线路。' }}</template>
+        手机和平板请分别配对。
       </p>
       <div v-if="status.devices.length" class="space-y-2 border-t border-line-soft pt-3">
         <h4 class="text-[13px] font-semibold text-ink">已配对设备 · {{ status.devices.length }}</h4>

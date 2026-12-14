@@ -35,6 +35,42 @@ def test_b23_short_url_unchanged():
     assert normalize_video_url(url) == url
 
 
+@pytest.mark.parametrize("domain", ["b23.tv", "bili2233.cn"])
+def test_bilibili_share_link_reaches_the_correct_part(domain, monkeypatch):
+    import requests
+    from app.utils import link_router
+    from app.utils.url_parser import extract_bilibili_p_number, extract_video_id, resolve_bilibili_short_url, resolve_video_source
+
+    short = f"https://{domain}/AbCd123"
+    dest = "https://www.bilibili.com/video/BV1xx411c7mD?p=3&share=abc"
+    response = requests.Response()
+    response.status_code = 302
+    response.headers["Location"] = dest
+    response.url = short
+    response._content_consumed = True
+
+    def fetch(url, **kwargs):
+        assert url == short and kwargs["timeout"] > 0
+        assert kwargs["allow_redirects"] is False
+        return response
+
+    monkeypatch.setattr(requests, "get", fetch)
+    monkeypatch.setattr(requests, "head", lambda *a, **kw: pytest.fail("请复用带超时的短链解析"))
+    raw = f"【大学课程-哔哩哔哩】 {short}"
+    assert link_router.resolve_link(raw)["platform"] == "bilibili"
+    assert VideoRequest(url=raw, platform="bilibili").url == short
+    assert resolve_bilibili_short_url(short) == dest
+    assert extract_video_id(short, "bilibili") == "BV1xx411c7mD"
+    assert extract_bilibili_p_number(short) == 3
+    url, video_id = resolve_video_source(short, "bilibili")
+    assert url == "https://www.bilibili.com/video/BV1xx411c7mD?p=3"
+    assert video_id == "BV1xx411c7mD"
+    response.headers["Location"] = "https://example.org/unrelated"
+    assert resolve_bilibili_short_url(short) is None
+    with pytest.raises(ValueError, match="B 站短链"):
+        resolve_video_source(short, "bilibili")
+
+
 def test_video_request_accepts_watchlater():
     req = VideoRequest(
         url="https://www.bilibili.com/list/watchlater/?bvid=BV1CPXpBYEui&oid=116294762371214",

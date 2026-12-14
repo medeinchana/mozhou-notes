@@ -107,6 +107,14 @@ class RemoteLink:
                 self.config.update(loaded)
             except (OSError, TypeError, AttributeError, KeyError, ValueError):
                 self.invalid = True
+        self.mobile_url = ""
+        if self.config.get("mobile_url"):
+            try:
+                mobile = relay_origin(self.config["mobile_url"])
+                if mobile != self.config["url"].rstrip("/"):
+                    self.mobile_url = mobile
+            except (TypeError, ValueError, AttributeError):
+                pass  # 可选手机入口无效时保留原中继及已配对设备。
         self.dispatch = dispatch
         self.invite = None
         self.network = None
@@ -130,23 +138,26 @@ class RemoteLink:
         devices = [{"id": uid, "name": row["name"], "paired": row["paired"],
                     "last_seen": self.last_seen.get(uid)} for uid, row in self.config["devices"].items()]
         return {"tailscale": self.config["tailscale"], "relay": self.config["relay"],
-                "configured": bool(self.config["url"]), "state": "invalid" if self.invalid else self.state,
+                "configured": bool(self.config["url"]), "dual_relay": bool(self.mobile_url),
+                "state": "invalid" if self.invalid else self.state,
                 "devices": devices, "invite_id": self.invite[0] if self.invite else None}
 
     def make_invite(self, primary: str, ts: dict, port: int):
-        routes = {}
-        if self.config["tailscale"] and ts.get("state") == "ready":
-            routes["tailscale"] = f"http://{ts['ip']}:{port}"
-        if self.config["relay"] and self.state == "online":
-            routes["relay"] = self.config["url"]
-        if primary not in routes:
+        direct = f"http://{ts['ip']}:{port}" if self.config["tailscale"] and ts.get("state") == "ready" else ""
+        relay = self.config["url"] if self.config["relay"] and self.state == "online" else ""
+        mobile = self.mobile_url if relay else ""
+        if primary == "relay" and relay:
+            first, alternate = (mobile, relay) if mobile else (relay, direct)
+        elif primary == "tailscale" and direct:
+            first, alternate = direct, mobile or relay
+        else:
             raise ValueError("该连接方式尚未就绪，请刷新状态后再试")
         if len(self.config["devices"]) >= 16:
             raise ValueError("已配对 16 台设备，请先移除不再使用的设备")
         uid, key = secrets.token_urlsafe(16), secrets.token_bytes(32)
-        fields = {"r": routes.pop(primary), "d": ticket(self.config["secret"], uid), "k": b64(key)}
-        if routes:
-            fields["a"] = next(iter(routes.values()))
+        fields = {"r": first, "d": ticket(self.config["secret"], uid), "k": b64(key)}
+        if alternate:
+            fields["a"] = alternate
         uri = "mozhou://pair?" + urlencode(fields, safe=":/")
         svg = render_qr_svg(uri, border=4)
         self.invite = (uid, key, time.monotonic() + 300)

@@ -1,3 +1,6 @@
+import MarkdownIt, { type Token } from 'markdown-it'
+import { mathPlugin } from '../src/utils/math.ts'
+
 export interface CompanionCredentials {
   url: string
   token: string
@@ -45,6 +48,8 @@ export interface MobileMindmapBranch {
   title: string
   level: number
   color: string
+  code?: boolean
+  parts?: string[] // 奇数位是公式，其余片段按纯文本显示。
   children: MobileMindmapBranch[]
 }
 
@@ -126,130 +131,172 @@ export function rewriteRemoteMediaMarkdown(
   )
 }
 
-function stripInlineMd(text: string): string {
-  return text
-    .replace(/`([^`]+)`/g, '$1')
-    .replace(/\*\*([^*]+)\*\*/g, '$1')
-    .replace(/\*([^*]+)\*/g, '$1')
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
-    .trim()
+// 让列表后的独立公式保留在同一项里，避免把等号识别成标题下划线。
+const mindmapParser = new MarkdownIt().use(mathPlugin).disable(['lheading', 'math_block'])
+
+function mindmapText(block: Token, formulas: string[]) {
+  return (block.children ?? []).map((part, index, tokens) => {
+    // a*b*c 和 x**2 + y**2 会被 Markdown 当成斜体和粗体。
+    if ((part.tag === 'em' || part.tag === 'strong') && part.markup.startsWith('*')) {
+      const start = part.nesting === 1 ? index : index - 2
+      if (tokens[start]?.nesting === 1 && tokens[start + 2]?.nesting === -1 &&
+          tokens[start]?.markup === tokens[start + 2]?.markup &&
+          /[\w)]$/.test(tokens[start - 1]?.content || '') && /^[\w(]/.test(tokens[start + 3]?.content || '')) {
+        return part.markup
+      }
+    }
+    if (part.type === 'image') return ''
+    if (part.tag === 'math') {
+      const raw: string = part.meta.raw
+      if (part.markup === '$' && (/^\$\s|\s\$$/.test(raw) || /^\d/.test(tokens[index + 1]?.content || ''))) return raw
+      // MarkdownIt 已将原文中的空字符替换为 U+FFFD。把公式当作整体，防止换行和截短拆开公式。
+      return `\0${formulas.push(raw) - 1}\0`
+    }
+    if (part.type === 'softbreak' || part.type === 'hardbreak') return '\n'
+    if (part.type === 'text') return part.content.replace(/<br\s*\/?>/gi, ' ')
+    return part.content
+  }).join('').trim()
 }
 
 export function buildMobileMindmapTree(
   markdown: string,
-  _title: string,
+  title: string,
   mode: 'concise' | 'detailed' = 'concise',
 ): { branches: MobileMindmapBranch[]; totalNodes: number } {
   const branches: MobileMindmapBranch[] = []
-  let currentH2: MobileMindmapBranch | null = null
-  let currentH3: MobileMindmapBranch | null = null
-  let inFence = false
+  let currentH2: MobileMindmapBranch | undefined
+  let currentH3: MobileMindmapBranch | undefined
   let skipTocList = false
+  let bulletCount = 0
   let seq = 0
-  const maxBulletsPerSection = mode === 'concise' ? 4 : 12
-  const maxTextLen = mode === 'concise' ? 54 : 140
-
-  const clip = (s: string) => (s.length > maxTextLen ? `${s.slice(0, maxTextLen - 1)}…` : s)
-
-  for (const rawLine of String(markdown || '').split('\n')) {
-    const line = rawLine.trim()
-    if (line.startsWith('```')) {
-      inFence = !inFence
-      continue
-    }
-    if (inFence || !line || line.startsWith('# ') || line.startsWith('![') || line.startsWith('> 来源链接')) {
-      continue
-    }
-
-    const h2 = line.match(/^##\s+(.+)$/)
-    if (h2) {
-      const heading = stripInlineMd(h2[1])
-      if (heading === '目录' || heading.toLowerCase() === 'toc') {
-        skipTocList = true
-        currentH2 = null
-        currentH3 = null
-        continue
-      }
-      skipTocList = false
-      const color = BRANCH_COLORS[branches.length % BRANCH_COLORS.length]
-      currentH2 = {
-        id: `mm-${++seq}`,
-        title: clip(heading),
-        level: 2,
-        color,
-        children: [],
-      }
-      branches.push(currentH2)
-      currentH3 = null
-      continue
-    }
-
-    if (skipTocList) continue
-
-    const h3 = line.match(/^###\s+(.+)$/)
-    if (h3) {
-      if (!currentH2) {
-        currentH2 = {
-          id: `mm-${++seq}`,
-          title: '核心脉络',
-          level: 2,
-          color: BRANCH_COLORS[0],
-          children: [],
-        }
-        branches.push(currentH2)
-      }
-      currentH3 = {
-        id: `mm-${++seq}`,
-        title: clip(stripInlineMd(h3[1])),
-        level: 3,
-        color: currentH2.color,
-        children: [],
-      }
-      currentH2.children.push(currentH3)
-      continue
-    }
-
-    const h4 = line.match(/^####\s+(.+)$/)
-    const bullet = line.match(/^(?:[-*+]|\d+\.)\s+(.+)$/)
-    const leafRaw = h4 ? h4[1] : bullet ? bullet[1] : ''
-    if (leafRaw) {
-      let cleaned = stripInlineMd(leafRaw)
-      if (!cleaned) continue
-      if (mode === 'concise') {
-        // 精简模式优先提炼冒号前的核心概念短语或首句主干
-        const colonIdx = cleaned.search(/[：:]/)
-        if (colonIdx >= 3 && colonIdx <= 26 && cleaned.length > 42) {
-          const head = cleaned.slice(0, colonIdx).trim()
-          const tail = cleaned.slice(colonIdx + 1).split(/[。；;]/)[0].trim()
-          cleaned = tail ? `${head}：${tail}` : head
-        }
-      }
-      if (!currentH2) {
-        currentH2 = {
-          id: `mm-${++seq}`,
-          title: '核心要点',
-          level: 2,
-          color: BRANCH_COLORS[0],
-          children: [],
-        }
-        branches.push(currentH2)
-      }
-      const parent = currentH3 ?? currentH2
-      if (parent.children.length >= maxBulletsPerSection) continue
-      parent.children.push({
-        id: `mm-${++seq}`,
-        title: clip(cleaned),
-        level: parent.level + 1,
-        color: currentH2.color,
-        children: [],
-      })
-    }
+  const brief = mode === 'concise'
+  const formulas: string[] = []
+  const clip = (s: string) => {
+    if (!brief || s.length <= 54) return s
+    const prefix = s.match(/^(?:\0\d+\0|[^\0]){0,53}/u)![0]
+    return prefix.length + 1 < s.length ? prefix + '…' : s
   }
 
+  function add(title: string, parent?: MobileMindmapBranch) {
+    seq++
+    const node: MobileMindmapBranch = {
+      id: parent ? `mm-${seq}` : `chapter-${branches.length}`,
+      title,
+      level: parent ? parent.level + 1 : 2,
+      color: parent?.color ?? BRANCH_COLORS[branches.length % BRANCH_COLORS.length],
+      children: [],
+    }
+    if (title.includes('\0')) {
+      node.parts = title.split(/\0(\d+)\0/).map((s, i) => i % 2 ? formulas[Number(s)] : s)
+      node.title = node.parts.join('')
+    }
+    const siblings = parent?.children ?? branches
+    siblings.push(node)
+    return node
+  }
+
+  const paragraphs = new Map<MobileMindmapBranch, string[]>()
+  let headers: string[] = []
+  let row: string[] = []
+  const source = (markdown || '').replace(/^---\r?\n(?=[\w-]+:)[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '')
+  const blocks = mindmapParser.parse(source, {})
+  const hasChapters = blocks.some(t => t.type === 'heading_open' && t.tag === 'h2')
+  for (const [i, block] of blocks.entries()) {
+    if (!skipTocList && (block.type === 'fence' || block.type === 'code_block')) {
+      const code = block.content.trimEnd()
+      if (!code) continue
+      currentH2 ??= add('核心要点')
+      const parent = currentH3 ?? currentH2
+      if (brief && (parent.children.length || paragraphs.has(parent))) continue
+      add(clip(code), parent).code = true
+      continue
+    }
+    if (block.type === 'table_open') headers = []
+    if (block.type === 'tr_open') row = []
+    if (block.type === 'tr_close' && row.length) {
+      const first = row.findIndex(cell => cell && cell !== '—' && cell !== '-')
+      if (first < 0) continue
+      currentH2 ??= add('核心要点')
+      const topic = add(clip(row[first]), currentH3 ?? currentH2)
+      for (let j = first + 1; j < row.length; j++) {
+        const value = row[j]
+        if (!value || value === '—' || value === '-') continue
+        if (brief) {
+          add(clip(value), topic)
+          break
+        }
+        add(headers[j] ? `${headers[j]}：${value}` : value, topic)
+      }
+    }
+    if (block.type !== 'inline') continue
+    const tag = blocks[i - 1].tag
+    const text = mindmapText(block, formulas)
+    if (/^h[1-6]$/.test(tag)) {
+      skipTocList = /^(目录|章节目录|内容目录|toc|tableofcontents)$/i.test(text.replace(/\s+/g, ''))
+      if (tag === 'h1' || tag === 'h2') currentH2 = undefined
+      if (tag === 'h1' || tag === 'h2' || tag === 'h3') currentH3 = undefined
+    }
+    if (skipTocList || (!text && /^h[1-6]$/.test(tag))) continue
+    if (tag === 'h2' || (tag === 'h1' && !hasChapters)) {
+      bulletCount = 0
+      currentH2 = add(clip(text))
+      continue
+    }
+
+    if (tag === 'th' || tag === 'td') {
+      const cells = tag === 'th' ? headers : row
+      cells.push(text)
+      continue
+    }
+    if (!text) continue
+    if (tag === 'h3') {
+      bulletCount = 0
+      currentH2 ??= add('核心脉络')
+      currentH3 = add(clip(text), currentH2)
+      continue
+    }
+
+    const listItem = tag === 'p' && blocks[i - 2]?.type === 'list_item_open'
+    if (!listItem && !/^h[456]$/.test(tag)) {
+      if (tag !== 'p' || /^来源链接[：:]/.test(text)) continue
+      currentH2 ??= add(hasChapters ? '导言' : clip(title || '核心要点'))
+      const parent = currentH3 ?? currentH2
+      if (!brief) {
+        add(text, parent)
+      } else if (parent.children.every(child => child.code)) {
+        const lines = paragraphs.get(parent) ?? []
+        if (lines.length < 4) lines.push(clip(text))
+        paragraphs.set(parent, lines)
+      }
+      continue
+    }
+
+    currentH2 ??= add('核心要点')
+    if (brief && bulletCount >= 4) continue
+    bulletCount++
+    const lineBreak = text.indexOf('\n')
+    let cleaned = lineBreak < 0 ? text : text.slice(0, lineBreak).trim()
+    if (brief) {
+      const colonIdx = cleaned.search(/[：:]/)
+      if (colonIdx >= 3 && colonIdx <= 26 && cleaned.length > 42) {
+        const head = cleaned.slice(0, colonIdx).trim()
+        const tail = cleaned.slice(colonIdx + 1).split(/[。；;]/)[0].trim()
+        cleaned = tail ? `${head}：${tail}` : head
+      }
+    }
+    const item = add(clip(cleaned), currentH3 ?? currentH2)
+    if (!brief && lineBreak >= 0) add(text.slice(lineBreak + 1).trim(), item)
+  }
+
+  // 精简模式下，有结构化要点时不重复插入导语。
+  for (const [parent, lines] of paragraphs) {
+    if (parent.children.some(child => !child.code)) continue
+    for (const line of lines) add(line, parent)
+  }
   return { branches, totalNodes: seq }
 }
 
-const FILLER_RE = /(嗯+|啊+|呃+|额+|哎+|哎呀|那个|那么|这个|就是说|然后呢|对吧|是吧|其实|反正|怎么说呢)/g
+const FILLER_RE = /^(?:嗯+|啊+|呃+|额+|哎+|哎呀)[，,。.!！?？…\s]*$/
 
 export function organizeTranscriptSegments(
   segments: Array<{ start: number; end: number; text: string }> | undefined,
@@ -259,7 +306,7 @@ export function organizeTranscriptSegments(
   let buffer: string[] = []
   let startSec = 0
   let chars = 0
-  let prev = ''
+  let prev: { start: number; end: number; text: string } | undefined
 
   const fmt = (sec: number) => {
     const s = Math.max(0, Math.floor(sec))
@@ -274,14 +321,14 @@ export function organizeTranscriptSegments(
   }
 
   for (const seg of segments) {
-    const cleaned = String(seg.text || '')
-      .replace(FILLER_RE, '')
-      .replace(/[，,]\s*[，,]+/g, '，')
-      .trim()
-    if (!cleaned || cleaned === prev) continue
-    prev = cleaned
+    const cleaned = String(seg.text || '').trim()
+    if (!cleaned || FILLER_RE.test(cleaned)) continue
+    if (prev && prev.text === seg.text && prev.start === seg.start && prev.end === seg.end) continue
+    prev = seg
     if (!buffer.length) startSec = Number(seg.start || 0)
-    buffer.push(cleaned)
+    const space = /\w$/.test(buffer.at(-1) || '') && /^\w/.test(cleaned)
+    buffer.push(space ? ' ' + cleaned : cleaned)
+
     chars += cleaned.length
     if (chars >= 160 || buffer.length >= 5) flush()
   }

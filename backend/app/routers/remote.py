@@ -5,7 +5,7 @@ import asyncio
 import hmac
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote
 
 from fastapi import APIRouter, BackgroundTasks, Request, Response
 from pydantic import BaseModel
@@ -15,15 +15,12 @@ from app.routers import chat, companion, library
 from app.services.companion_manager import is_loopback_host
 from app.services.mobile_sync import SyncNote
 from app.services.remote_link import MAX_REQUEST, RemoteLink, is_ts_address, tailscale_status, ticket
-from app.utils.link_router import extract_first_url
 from app.utils.path_helper import get_data_dir
 from app.utils.response import ResponseWrapper as R
+from app.validators.video_url_validator import remote_submission_url
 
 router = APIRouter()
 _background = set()
-_DOMAINS = ("bilibili.com", "b23.tv", "youtube.com", "youtu.be", "youtube-nocookie.com",
-            "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com", "rednote.com",
-            "mp.weixin.qq.com", "kuaishou.com", "chenzhongtech.com", "x.com", "twitter.com", "tiktok.com")
 
 
 def _image(path: str) -> bytes:
@@ -67,13 +64,11 @@ def _action(message: dict, tasks: BackgroundTasks) -> bytes:
             return companion.companion_sync(SyncNote.model_validate(body), tasks).body
         if path == "/api/companion/submit":
             item = companion.CompanionSubmitRequest.model_validate(body)
-            raw = extract_first_url(item.video_url[:8192])
-            url = urlsplit(raw)
-            host = url.hostname or ""
-            if (url.scheme not in ("http", "https") or url.username is not None or url.port not in (None, 80, 443)
-                    or not any(host == domain or host.endswith("." + domain) for domain in _DOMAINS)):
-                return R.error("远程投递仅支持学习平台和图文链接，文件请在局域网内发送。", code=400).body
-            item.video_url = raw
+            try:
+                item.video_url = remote_submission_url(item.video_url)
+            except ValueError as exc:
+                return R.error(str(exc), code=400).body
+
             item.provider_id = item.model_name = None
             return companion.companion_submit(item, tasks).body
         if path == "/api/chat/ask":

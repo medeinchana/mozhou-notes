@@ -18,7 +18,7 @@ from app.services.mobile_sync import SyncNote
 from app.services.note import _is_usable_provider
 from app.services.task_status import update_status
 from app.utils.response import ResponseWrapper as R
-from app.utils.url_parser import extract_video_id
+from app.utils.url_parser import resolve_video_source
 
 router = APIRouter()
 _submit_lock = threading.Lock()
@@ -231,7 +231,10 @@ def _submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks, tas
         if not readiness["ready"]:
             return R.error(msg=f"电脑端转写模型未就绪：{readiness['reason']}", code=300102)
 
-    video_id = extract_video_id(validated.video_url, validated.platform) or task_id
+    try:
+        validated.video_url, video_id = resolve_video_source(validated.video_url, validated.platform)
+    except ValueError as exc:
+        return R.error(msg=str(exc), code=400)
     validated.task_id = task_id
     _save_request(validated)
     update_status(task_id, TaskStatus.PENDING, message="已从手机端投递，进入电脑生成队列…")
@@ -250,7 +253,7 @@ def _submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks, tas
     library_dao.upsert_note(
         task_id,
         {
-            "video_id": video_id,
+            "video_id": video_id or task_id,
             "title": f"手机投递 · 正在解析{plabel}内容…",
             "platform": validated.platform,
             "status": TaskStatus.PENDING.value,

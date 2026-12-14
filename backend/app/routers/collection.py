@@ -10,7 +10,7 @@ from app.db.library_dao import existing_video_ids
 from app.services.cookie_manager import CookieConfigManager
 from app.utils.logger import get_logger
 from app.utils.response import ResponseWrapper as R
-from app.utils.url_parser import extract_video_id, resolve_bilibili_short_url
+from app.utils.url_parser import extract_video_id, is_bilibili_short_url, resolve_bilibili_short_url
 
 logger = get_logger(__name__)
 router = APIRouter()
@@ -136,8 +136,10 @@ def _from_series(mid: str, series_id: str, existing: set) -> List[Dict[str, Any]
 @router.get("/bilibili/collection")
 def get_collection(url: str):
     try:
-        if "b23.tv" in url:
-            url = resolve_bilibili_short_url(url) or url
+        if is_bilibili_short_url(url):
+            url = resolve_bilibili_short_url(url)
+            if not url:
+                return R.error(msg="未能展开 B 站短链，请重试或粘贴视频页地址")
         existing = existing_video_ids()
 
         # UP 主系列：space.bilibili.com/{mid}/lists/{series_id}

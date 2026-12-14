@@ -617,6 +617,13 @@ def _detail_frames(frames: List[Dict[str, Any]], notes: List[Dict[str, Any]]) ->
     return sorted(selected, key=lambda f: f["timestamp_ms"])
 
 
+def _keyframe_progress(directory: Path, message: str) -> None:
+    try:
+        _write(directory / "state.json", {"status": "running", "mode": "keyframes", "message": message})
+    except OSError:
+        logger.warning("画面进度暂时无法写入，继续识别")
+
+
 def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], directory: Path,
                     model_name: str, make_client: Any) -> List[Dict[str, Any]]:
     frames = _detail_frames(scout["frames"], notes)
@@ -626,13 +633,7 @@ def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], director
         return notes
 
     # 复核只接受本批次的原始编号，不能用另一版本的输出覆盖当前代码。
-    reviewed = {}
-    for offset in range(0, len(frames), 2):
-        batch = frames[offset:offset + 2]
-        _write(directory / "state.json", {
-            "status": "running", "mode": "keyframes",
-            "message": f"正在核对画面细节（{min(offset + 2, len(frames))}/{len(frames)} 帧）",
-        })
+    def _review_batch(batch):
         mapping = "\n".join(
             f"图{i} 对应 index={f['index']}，timestamp_ms={f['timestamp_ms']}"
             for i, f in enumerate(batch, 1)
@@ -652,11 +653,23 @@ def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], director
                     "image_url": {"url": _data_url(Path(frame["path"])), "detail": "high"},
                 })
             reply = _call_vision_chat(make_client(), model_name, content)
-            for item in _parse_sheet_notes(reply, batch, batch, model_name, exact_index=True):
-                if item["screen_text"] or item["visible_facts"]:
-                    reviewed[item["frame_id"]] = item
+            parsed = _parse_sheet_notes(reply, batch, batch, model_name, exact_index=True)
+            return {item["frame_id"]: item for item in parsed if item["screen_text"] or item["visible_facts"]}
         except Exception as exc:
             logger.warning("原帧复核未完成，保留初读并标记待核对（%s）", type(exc).__name__)
+            return {}
+
+    # 两批并行，统一在调用线程合并结果、写进度，避免慢批次阻塞进度或覆盖新状态。
+    batches = [frames[i:i + 2] for i in range(0, len(frames), 2)]
+    reviewed = {}
+    processed = 0
+    _keyframe_progress(directory, f"正在核对高清画面（已处理 0/{len(frames)} 帧）")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pending = {pool.submit(_review_batch, batch): len(batch) for batch in batches}
+        for future in as_completed(pending):
+            reviewed.update(future.result())
+            processed += pending[future]
+            _keyframe_progress(directory, f"正在核对高清画面（已处理 {processed}/{len(frames)} 帧）")
 
     targets = {f["id"] for f in frames}
     by_id = {n["frame_id"]: n for n in notes if n["frame_id"] in targets}
@@ -743,6 +756,7 @@ def _read_frames(scout, directory, endpoint, course_detail):
 
     progress_lock = threading.Lock()
     completed_sheets = 0
+    _keyframe_progress(directory, f"正在识别关键画面拼图（已完成 0/{len(sheets)} 张）")
 
     def _analyze_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         nonlocal completed_sheets
@@ -765,17 +779,7 @@ def _read_frames(scout, directory, endpoint, course_detail):
         batch_notes = _parse_sheet_notes(raw_reply, batch_frames, all_frames, model_name)
         with progress_lock:
             completed_sheets += len(batch)
-            try:
-                _write(
-                    directory / "state.json",
-                    {
-                        "status": "running",
-                        "mode": "keyframes",
-                        "message": f"正在识别关键画面拼图（已完成 {completed_sheets}/{len(sheets)} 张）…",
-                    },
-                )
-            except Exception:
-                pass
+            _keyframe_progress(directory, f"正在识别关键画面拼图（已完成 {completed_sheets}/{len(sheets)} 张）")
         return batch_notes
 
     all_notes: List[Dict[str, Any]] = []

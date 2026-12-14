@@ -58,9 +58,13 @@ final class RemoteDevice {
         try {
             result = LinkTransport.exchange(first, ticket, key, bytes, timeout, limit);
         } catch (IOException e) {
-            if (!retry || second.isEmpty()) throw e;
-            result = LinkTransport.exchange(second, ticket, key, bytes, timeout, limit);
-            used = second;
+            if (!retry || second.isEmpty()) throw LinkTransport.failure(first, e, "", null);
+            try {
+                result = LinkTransport.exchange(second, ticket, key, bytes, timeout, limit);
+                used = second;
+            } catch (IOException backup) {
+                throw LinkTransport.failure(first, e, second, backup);
+            }
         }
         if (!used.equals(lastRoute)) {
             lastRoute = used;
@@ -105,7 +109,7 @@ final class RemoteDevice {
 
     private static IOException readable(IOException error) {
         String msg = error.getMessage();
-        return msg != null && msg.matches("^[\\u4e00-\\u9fff].{0,110}$") ? error
+        return msg != null && msg.matches("^(?:[\\u4e00-\\u9fff]|Tailscale ).{0,240}$") ? error
                 : new IOException("远程连接失败，请检查网络、电脑在线状态和配对设置");
     }
 

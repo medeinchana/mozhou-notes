@@ -23,6 +23,9 @@ import {
   Copy,
   Folder,
   ImagePlus,
+  Layers,
+  Pencil,
+  Plus,
   LoaderCircle,
   MoreHorizontal,
   PlaySquare,
@@ -42,6 +45,7 @@ import {
   type ApiCustomNoteStyle,
   type ApiNote,
   type ApiNoteStyleOption,
+  type ApiRewriteNoteResponse,
   type ApiObsidianExportResult,
   type ApiPreparedManifest,
   type ApiPreparedSheet,
@@ -105,18 +109,31 @@ const obsidianNeedsSetup = ref(false)
 const copiedAll = ref(false)
 let copiedAllTimer: number | undefined
 
-// 换风格重写面板状态
+// 版本切换和按风格生成
+const replaceCurrent = ref(false)
+const versionEditor = ref<HTMLDialogElement>()
+const editDraft = ref('')
+const editRevision = ref('')
+const editError = ref('')
+const versions = computed(() => note.value?.versions ?? [])
+const versionBusy = computed(() => rewriting.value || illustratingAuto.value || illustratingPrepare.value ||
+  mergingLegacyVisual.value || !!visualRunningMessage.value || exporting.value || obsidianBusy.value)
+const availableStyles = computed(() => [...builtinStyles.value, ...customStyles.value]
+  .filter(style => !versions.value.some(v => v.style === style.value)))
+
+function versionLabel(style?: string) {
+  const choice = [...builtinStyles.value, ...customStyles.value].find(item => item.value === style)
+  return (choice?.label || style || '原始笔记').replace('（推荐）', '')
+}
 const rewriteOpen = ref(false)
 const rewriteStylesLoaded = ref(false)
 const builtinStyles = ref<ApiNoteStyleOption[]>([...FALLBACK_BUILTIN_NOTE_STYLES])
 const customStyles = ref<ApiCustomNoteStyle[]>([])
 const rewriteStyle = ref('detailed')
-const illustrateMode = ref<VisualMode>('keyframes')
-const illustrateConsent = ref(false)
 const visualConfig = ref<ApiVisualConfig | null>(null)
 const visualResults = ref<Partial<Record<VisualMode, string>>>({})
 const hasVisualAnalysis = computed(() => Boolean(visualResults.value.keyframes || visualResults.value['agent-clips']))
-const cachedVisual = computed(() => visualResults.value[illustrateMode.value])
+const cachedVisual = computed(() => visualResults.value.keyframes)
 const visualRunningMessage = ref('')
 let visualPollTimer: number | undefined
 const mergingLegacyVisual = ref(false)
@@ -135,10 +152,7 @@ const illustrateToolsOpen = ref(false)
 const illustratingAuto = ref(false)
 const illustratingPrepare = ref(false)
 const illustrateError = ref('')
-const illustrateReady = computed(() => cachedVisual.value || (
-  visualConfig.value?.mode_ready?.[illustrateMode.value] &&
-  (illustrateMode.value === 'keyframes' || illustrateConsent.value)
-))
+const illustrateReady = computed(() => cachedVisual.value || visualConfig.value?.mode_ready?.keyframes)
 const illustrateHandoff = ref<{
   taskId: string
   sheetCount: number
@@ -212,7 +226,7 @@ function buildAgentPrompt(taskId: string, style?: string, sheetCount = 0, frameC
     `- task_id: ${taskId}`,
     `- 目标风格: ${styleValue}`,
     `- 素材状态: ${visualSummary}`,
-    `请用 shizhi pending --json 找到本任务的 manifest_file，或 GET /api/notes/${taskId}/prepared。读取完整 transcript_file，按 style_prompt 撰写，再用 shizhi commit ${taskId} --file note.md 回写正文。`,
+    `请用 mozhou pending --json 找到本任务的 manifest_file，或 GET /api/notes/${taskId}/prepared。读取完整 transcript_file，按 style_prompt 撰写，再用 mozhou commit ${taskId} --file note.md 回写正文。`,
   ].join('\n')
 }
 
@@ -480,11 +494,7 @@ async function loadRewriteMeta() {
         builtinStyles.value = data.builtin
       }
       customStyles.value = Array.isArray(data.custom) ? data.custom : []
-      const valid = new Set([
-        ...builtinStyles.value.map(item => item.value),
-        ...customStyles.value.map(item => item.value || item.id),
-      ])
-      if (data.default_style && valid.has(data.default_style)) {
+      if (!replaceCurrent.value && availableStyles.value.some(item => item.value === data.default_style)) {
         rewriteStyle.value = data.default_style
       }
       rewriteStylesLoaded.value = true
@@ -550,9 +560,10 @@ async function checkVisualAnalysisExists(noteId: string, wasRunning = false) {
     const hasClips = Boolean(clips.status === 'done' && clips.markdown)
     const stats = 'scout_stats' in kf ? kf.scout_stats : undefined
     visualResults.value = {
-      keyframes: hasKf ? (stats?.detail_requested
-        ? `已完成高清复核 ${stats.detail_reviewed ?? 0}/${stats.detail_requested} 帧` : '已有关键画面') : undefined,
-      'agent-clips': hasClips ? '已有自动选段结果' : undefined,
+      keyframes: hasKf ? (stats?.ocr_frames
+        ? `本机已读 ${stats.ocr_frames} 张 · LongCat 复核 ${stats.detail_reviewed ?? 0} 张`
+        : stats?.detail_requested ? `已完成高清复核 ${stats.detail_reviewed ?? 0}/${stats.detail_requested} 帧` : '已有关键画面') : undefined,
+      'agent-clips': hasClips ? '已有历史画面结果' : undefined,
     }
     if (wasRunning && (hasKf || hasClips)) {
       await reloadNoteSilently()
@@ -567,12 +578,17 @@ async function checkVisualAnalysisExists(noteId: string, wasRunning = false) {
   }
 }
 
-function toggleRewritePanel() {
-  rewriteOpen.value = !rewriteOpen.value
+function openVersionPanel(replace = false) {
+  replaceCurrent.value = replace
+  rewriteOpen.value = true
   rewriteError.value = ''
-  if (rewriteOpen.value) {
-    void loadRewriteMeta()
-  }
+  rewriteStyle.value = replace ? note.value?.style || '' : availableStyles.value[0]?.value || ''
+  void loadRewriteMeta()
+}
+
+function toggleRewritePanel() {
+  if (rewriteOpen.value) rewriteOpen.value = false
+  else openVersionPanel()
 }
 
 function showIllustrationTools(prepare: boolean) {
@@ -601,7 +617,7 @@ async function mergeLegacyVisualToIllustrated() {
   illustrateError.value = ''
   rewriteToast.value = ''
   try {
-    const response = await api.mergeNoteVisual(note.value.id, illustrateMode.value)
+    const response = await api.mergeNoteVisual(note.value.id, 'keyframes')
     if (note.value && response.markdown) {
       note.value = { ...note.value, markdown: response.markdown }
     }
@@ -632,12 +648,10 @@ async function runAutoIllustrate() {
     const pickedModel = selectedRewriteModel.value
     const result = await api.illustrateNote(targetId, {
       ...(pickedModel ? { provider_id: pickedModel.providerId, model_name: pickedModel.modelName } : {}),
-      style: rewriteStyle.value,
-      mode: illustrateMode.value,
-      public_upload_consent: illustrateMode.value === 'agent-clips' && !cachedVisual.value && illustrateConsent.value,
+      style: note.value.style || undefined,
+      mode: 'keyframes',
     })
     if (note.value?.id !== targetId) return
-    illustrateConsent.value = false
     if (note.value && result.markdown) {
       note.value = { ...note.value, markdown: result.markdown }
     }
@@ -669,7 +683,7 @@ async function runPrepareIllustrateHandoff() {
     const prepared = await api.prepareNote({
       task_id: note.value.id,
       illustrated: true,
-      style: rewriteStyle.value,
+      style: note.value.style || undefined,
       async_mode: false,
     })
     let sheets = prepared.contact_sheets ?? []
@@ -750,33 +764,83 @@ function sheetCaption(sheet: ApiPreparedSheet, index: number): string {
   return `2×2 关键帧拼图 #${index + 1}${range}`
 }
 
-async function runRewriteStyle() {
-  if (!note.value || rewriting.value) return
+async function changeVersion(request: () => Promise<ApiRewriteNoteResponse>, message = '') {
+  const id = note.value?.id
+  if (!id || versionBusy.value) return
   rewriting.value = true
-  rewriteError.value = ''
-  rewriteToast.value = ''
+  rewriteError.value = editError.value = rewriteToast.value = ''
   try {
-    const pickedModel = selectedRewriteModel.value
-    const result = await api.rewriteNoteStyle(note.value.id, {
-      style: rewriteStyle.value,
-      ...(pickedModel ? { provider_id: pickedModel.providerId, model_name: pickedModel.modelName } : {}),
-      ...(hasVisualAnalysis.value ? { include_visual: rewriteIncludeVisual.value } : {}),
-    })
-    if (note.value && result.markdown) {
-      note.value = { ...note.value, markdown: result.markdown }
+    const result = await request()
+    if (note.value?.id !== id || route.params.id !== id) return
+    const changedCount = result.version_count !== versions.value.length
+    note.value = { ...note.value, ...result }
+    versionEditor.value?.close()
+    rewriteOpen.value = illustrateToolsOpen.value = false
+    illustrateHandoff.value = null
+    obsidianResult.value = null
+    exportError.value = ''
+    if (activeTab.value !== 'mindmap') activeTab.value = hasEmbeddedVisionImages.value ? 'illustrated' : 'note'
+    scrollToTop(true)
+    if (changedCount) void library.load()
+    if (message) {
+      rewriteToast.value = message
+      if (rewriteToastTimer) window.clearTimeout(rewriteToastTimer)
+      rewriteToastTimer = window.setTimeout(() => { rewriteToast.value = '' }, 4500)
     }
-    rewriteOpen.value = false
-    rewriteToast.value = `已按「${selectedRewriteStyleInfo.value.label}」风格重写完成，目录与思维导图已同步更新。`
-    if (rewriteToastTimer) window.clearTimeout(rewriteToastTimer)
-    rewriteToastTimer = window.setTimeout(() => {
-      rewriteToast.value = ''
-    }, 5000)
-    void reloadNoteSilently()
   } catch (cause) {
-    rewriteError.value = cause instanceof Error ? cause.message : '重写失败，请稍后重试。'
+    if (note.value?.id !== id) return
+    const problem = cause instanceof Error ? cause.message : '版本更新失败，请重试。'
+    if (versionEditor.value?.open) editError.value = problem
+    else rewriteError.value = problem
   } finally {
     rewriting.value = false
   }
+}
+
+function switchVersion(version: string) {
+  const item = note.value
+  if (!item?.revision || version === item.active_version_id) return
+  const revision = item.revision
+  void changeVersion(() => api.activateNoteVersion(item.id, version, revision))
+}
+
+function runRewriteStyle() {
+  const item = note.value
+  const style = rewriteStyle.value
+  const replace = replaceCurrent.value
+  if (!item?.revision || !style || (replace && !item.active_version_id)) return
+  const label = versionLabel(style)
+  if (replace && !window.confirm(`确定重新生成「${label}」？当前版本的正文和手动修改将被覆盖，其他版本保留。`)) return
+  const model = selectedRewriteModel.value
+  void changeVersion(() => api.rewriteNoteStyle(item.id, {
+    style, revision: item.revision,
+    ...(replace ? { replace_version_id: item.active_version_id } : {}),
+    ...(model ? { provider_id: model.providerId, model_name: model.modelName } : {}),
+    ...(hasVisualAnalysis.value ? { include_visual: rewriteIncludeVisual.value } : {}),
+  }), replace ? `已重新生成「${label}」。` : `已新增「${label}」，原有版本已保留。`)
+}
+
+function openEditor() {
+  editDraft.value = markdown.value
+  editRevision.value = note.value?.revision || ''
+  editError.value = ''
+  versionEditor.value?.showModal()
+}
+
+function saveEdit() {
+  const item = note.value
+  const version = item?.active_version_id
+  if (!item || !version) return
+  void changeVersion(() => api.saveNoteVersion(item.id, version, editRevision.value, editDraft.value), '已保存当前版本。')
+}
+
+function deleteVersion() {
+  const item = note.value
+  const version = item?.active_version_id
+  const revision = item?.revision
+  if (!item || !version || !revision || versions.value.length < 2) return
+  if (!window.confirm(`确定删除「${versionLabel(item.style)}」？此操作无法撤销。其余版本、字幕和画面素材会保留。`)) return
+  void changeVersion(() => api.deleteNoteVersion(item.id, version, revision), '已删除所选版本。')
 }
 
 function downloadFile(blob: Blob, filename: string) {
@@ -796,6 +860,7 @@ async function importToObsidian(withMindmap = false) {
     exportError.value = '示例笔记仅供预览，请打开真实生成的笔记后再导入 Obsidian。'
     return
   }
+  const { id, revision } = note.value
   obsidianBusy.value = true
   exportError.value = ''
   obsidianNeedsSetup.value = false
@@ -807,7 +872,7 @@ async function importToObsidian(withMindmap = false) {
       mindmapSvg = await exportMindmapSvg(markdown.value, { title: displayTitle.value })
     }
     const res = await api.exportToObsidian({
-      note_id: note.value.id,
+      note_id: id, revision,
       ...(mindmapSvg ? { mindmap_svg: mindmapSvg } : {}),
     })
     obsidianResult.value = res
@@ -835,7 +900,7 @@ async function exportObsidianBundleZip() {
   exportError.value = ''
   if (exportMenu.value) exportMenu.value.open = false
   try {
-    const { blob, filename } = await api.downloadObsidianBundle({ note_id: note.value.id })
+    const { blob, filename } = await api.downloadObsidianBundle({ note_id: note.value.id, revision: note.value.revision })
     downloadFile(blob, filename)
   } catch (cause) {
     exportError.value = cause instanceof Error ? cause.message : '打包 Obsidian 便携包失败，请重试。'
@@ -848,7 +913,9 @@ async function exportNote(format: 'markdown' | 'mindmap' | 'mindmap-png' | 'bund
   if (!markdown.value || exporting.value) return
   const content = markdown.value
   const titleText = displayTitle.value
-  const filename = titleText.replace(/[\\/:*?"<>|]/g, '_').slice(0, 120) || '学习笔记'
+  const suffix = versions.value.length > 1 || (note.value?.active_version_id && note.value.active_version_id !== 'original')
+    ? '-' + versionLabel(note.value?.style).replace(/[\\/:*?"<>|]/g, '_') : ''
+  const filename = (titleText.replace(/[\\/:*?"<>|]/g, '_').slice(0, 110) || '学习笔记') + suffix
   exporting.value = true
   exportError.value = ''
   if (exportMenu.value) exportMenu.value.open = false
@@ -879,7 +946,7 @@ async function exportNote(format: 'markdown' | 'mindmap' | 'mindmap-png' | 'bund
 }
 
 async function deleteNote() {
-  if (!note.value || !window.confirm('确定删除这篇笔记和对应任务吗？正文、转写和任务缓存会一并删除，原始音视频会保留。此操作无法撤销。')) return
+  if (!note.value || !window.confirm(`确定删除整篇笔记和对应任务吗？全部 ${versions.value.length || 1} 个版本、转写和任务缓存会一并删除，原始音视频会保留。此操作无法撤销。`)) return
   try {
     await library.deleteTasks([note.value.id])
     router.push('/library')
@@ -926,13 +993,14 @@ async function loadNote() {
   illustrateHandoff.value = null
   preparedManifest.value = null
   preparedError.value = ''
-  illustrateMode.value = 'keyframes'
-  illustrateConsent.value = false
   visualResults.value = {}
   visualRunningMessage.value = ''
   clearVisualPoll()
   try {
     note.value = await api.getNote(String(route.params.id))
+    if (versions.value.some(v => v.style && !builtinStyles.value.some(item => item.value === v.style))) {
+      void loadRewriteMeta()
+    }
     route.meta.crumb = `笔记库 / ${note.value.title}`
     if (!route.params.tab) {
       activeTab.value = /!\[[^\]]*\]\(\s*\/media\/vision\//i.test(note.value.markdown || '')
@@ -996,7 +1064,6 @@ watch(() => isPrepared.value && note.value?.id, (id, _, onCleanup) => {
 const showVisualPicker = computed(() => activeTab.value === 'illustrated' && isCompletedNote.value &&
   note.value?.id !== 'demo' && (!hasEmbeddedVisionImages.value || illustrateToolsOpen.value))
 watch(showVisualPicker, async visible => {
-  illustrateConsent.value = false
   if (!visible) return
   visualConfig.value = await api.getVisualConfig().catch(() => null)
   if (!visualConfig.value) illustrateError.value = '无法读取画面识别设置，请稍后重试。'
@@ -1063,10 +1130,10 @@ watch(activeTab, tab => {
           </nav>
           <div class="note-actions reader-actions">
             <button
-              v-if="!isPrepared" type="button" class="reader-action" aria-label="换风格" title="换风格"
-              :aria-expanded="rewriteOpen" @click="toggleRewritePanel"
+              v-if="isCompletedNote && note?.revision" type="button" class="reader-action" aria-label="笔记版本" title="笔记版本"
+              :aria-expanded="rewriteOpen" :disabled="versionBusy" @click="toggleRewritePanel"
             >
-              <Wand2 :size="15" /><span>换风格</span>
+              <Layers :size="15" /><span>笔记版本</span>
             </button>
             <button
               v-if="outlineProps.hasSource && !sourceUrl" class="reader-action" :class="{ 'source-shortcut': reading }"
@@ -1174,47 +1241,81 @@ watch(activeTab, tab => {
                   class="flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left text-xs text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30"
                   @click="deleteNote"
                 >
-                  <Trash2 :size="13" /> 删除这篇笔记
+                  <Trash2 :size="13" /> {{ versions.length > 1 ? '删除整篇及所有版本' : '删除这篇笔记' }}
                 </button>
               </div>
             </details>
           </div>
         </div>
 
-        <!-- 换风格重写内联面板 -->
+        <section v-if="note?.revision && (rewriteOpen || versions.length > 1)" class="version-bar" aria-label="笔记版本">
+          <div class="version-switch" role="group" aria-label="切换已保存版本">
+            <button
+              v-for="v in versions" :key="v.id" type="button" :aria-pressed="v.id === note.active_version_id"
+              :disabled="versionBusy" :title="versionLabel(v.style)" @click="switchVersion(v.id)"
+            >
+              <Check v-if="v.id === note.active_version_id" :size="14" />
+              <span class="truncate">{{ versionLabel(v.style) }}</span>
+            </button>
+            <button v-if="availableStyles.length && (!rewriteOpen || replaceCurrent)" type="button" class="new-version"
+              :disabled="versionBusy" @click="openVersionPanel()">
+              <Plus :size="14" />新增风格
+            </button>
+          </div>
+          <div class="version-actions">
+            <button type="button" :disabled="versionBusy" title="编辑当前版本" @click="openEditor">
+              <Pencil :size="14" />编辑
+            </button>
+            <button v-if="note.style" type="button" :disabled="versionBusy" title="重新生成当前版本" @click="openVersionPanel(true)">
+              <RefreshCw :size="14" />重新生成
+            </button>
+            <button v-if="versions.length > 1" type="button" class="remove-version" :disabled="versionBusy"
+              aria-label="删除当前版本" title="仅删除当前版本" @click="deleteVersion"><Trash2 :size="15" /></button>
+          </div>
+        </section>
+
+        <dialog ref="versionEditor" class="version-editor" aria-labelledby="version-edit-title"
+          @cancel="rewriting && $event.preventDefault()">
+          <form class="flex h-full flex-col gap-3" @submit.prevent="saveEdit">
+            <h2 id="version-edit-title" class="font-semibold text-ink">编辑「{{ versionLabel(note?.style) }}」</h2>
+            <textarea v-model="editDraft" aria-label="当前版本 Markdown 正文" :disabled="rewriting" spellcheck="false" />
+            <p v-if="editError" role="alert" class="text-xs text-red-600">{{ editError }}</p>
+            <div class="flex items-center justify-end gap-2">
+              <span class="mr-auto text-xs text-muted">仅修改当前版本</span>
+              <button type="button" class="reader-action" :disabled="rewriting" @click="versionEditor?.close()">取消</button>
+              <button type="submit" class="reader-action reader-primary" :disabled="rewriting || !editDraft.trim() || editDraft === markdown">
+                {{ rewriting ? '保存中…' : '保存修改' }}
+              </button>
+            </div>
+          </form>
+        </dialog>
+
         <section
           v-if="rewriteOpen"
-          class="note-rewrite-panel mt-4 rounded-xl border border-line bg-paper p-4"
-          aria-label="换风格重写笔记"
+          class="note-rewrite-panel mt-2 rounded-xl border border-line bg-paper p-4"
+          :aria-label="replaceCurrent ? '重新生成当前版本' : '新增风格'"
         >
           <div class="flex flex-wrap items-center gap-3">
             <div class="flex items-center gap-2 text-[12.5px] font-medium text-ink">
               <Wand2 :size="14" class="text-accent" />
-              <span>选择目标风格</span>
+              <span>{{ replaceCurrent ? '重新生成「' + versionLabel(note?.style) + '」' : '新增风格' }}</span>
             </div>
             <select
-              v-model="rewriteStyle"
-              aria-label="重写风格"
-              :disabled="rewriting"
+              v-if="!replaceCurrent" v-model="rewriteStyle"
+              aria-label="新增风格" :disabled="rewriting"
               class="h-9 min-w-[190px] flex-1 rounded-lg border border-line bg-surface px-3 text-[12.5px] font-medium text-ink outline-none focus:border-accent sm:max-w-[260px]"
             >
-              <optgroup label="内置风格">
-                <option v-for="item in builtinStyles" :key="item.value" :value="item.value">
-                  {{ item.label }}
-                </option>
-              </optgroup>
-              <optgroup v-if="customStyles.length" label="自定义风格">
-                <option v-for="item in customStyles" :key="item.id || item.value" :value="item.value || item.id">
-                  {{ item.label || item.name }}
-                </option>
-              </optgroup>
+              <option v-for="item in availableStyles" :key="item.value" :value="item.value">
+                {{ item.label }}
+              </option>
+              <option v-if="!availableStyles.length" value="">所有风格均已生成</option>
             </select>
 
             <label class="flex items-center gap-2 text-[12px] text-muted">
-              <span class="shrink-0">重写模型</span>
+              <span class="shrink-0">生成模型</span>
               <select
                 v-model="rewriteModelKey"
-                aria-label="重写模型"
+                aria-label="生成模型"
                 :disabled="rewriting || rewriteModelsLoading || !rewriteModelGroups.length"
                 class="h-9 min-w-[180px] max-w-[260px] rounded-lg border border-line bg-surface px-2.5 text-[12px] font-medium text-ink outline-none focus:border-accent"
               >
@@ -1246,17 +1347,17 @@ watch(activeTab, tab => {
               <button
                 type="button"
                 class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-[12.5px] font-medium text-white disabled:opacity-55"
-                :disabled="rewriting"
+                :disabled="versionBusy || !rewriteStyle || rewriteModelsLoading"
                 @click="runRewriteStyle"
               >
                 <LoaderCircle v-if="rewriting" :size="13" class="animate-spin" />
                 <Wand2 v-else :size="13" />
-                {{ rewriting ? '正在重写…' : '立即重写' }}
+                {{ rewriting ? '生成中…' : replaceCurrent ? '重新生成当前版本' : '生成新版本' }}
               </button>
               <button
                 type="button"
                 class="flex h-9 w-9 items-center justify-center rounded-lg border border-line bg-surface text-muted hover:bg-surface-2 hover:text-ink disabled:opacity-50"
-                aria-label="关闭重写面板"
+                aria-label="关闭版本面板"
                 :disabled="rewriting"
                 @click="rewriteOpen = false"
               >
@@ -1264,11 +1365,14 @@ watch(activeTab, tab => {
               </button>
             </div>
           </div>
-          <p v-if="selectedRewriteStyleInfo.description" class="mt-2 text-[11.5px] leading-5 text-muted">
+          <p class="mt-2 text-xs leading-5 text-muted">
+            <strong :class="replaceCurrent ? 'text-red-600' : 'text-accent'">
+              {{ replaceCurrent ? '将覆盖当前版本的正文和手动修改。' : '保留已有版本，可随时切换。' }}
+            </strong>
             {{ selectedRewriteStyleInfo.description }}
           </p>
-          <p v-if="rewriteError" class="mt-2 text-xs text-red-600" role="alert">{{ rewriteError }}</p>
         </section>
+        <p v-if="rewriteError" class="mt-2 text-xs text-red-600" role="alert">{{ rewriteError }}</p>
 
         <div
           v-if="rewriteToast"
@@ -1551,16 +1655,14 @@ watch(activeTab, tab => {
               <div v-else-if="activeTab === 'illustrated'">
                 <section v-if="showVisualPicker" class="mx-auto mb-4 max-w-[780px] rounded-2xl border border-line bg-paper p-4">
                   <VisualModePicker
-                    v-model="illustrateMode"
-                    v-model:consent="illustrateConsent"
                     label="已有笔记识别方式"
                     :config="visualConfig"
                     :model-name="visualConfig?.model || visualConfig?.model_name"
                     :cached-result="cachedVisual"
                     :disabled="illustratingAuto || illustratingPrepare || mergingLegacyVisual || Boolean(visualRunningMessage)"
                   />
-                  <p v-if="visualConfig && !cachedVisual && !visualConfig.mode_ready?.[illustrateMode]" class="mt-2 text-xs text-warning">
-                    请先<RouterLink to="/settings?tab=visual" class="underline">配置画面识别</RouterLink>，或选择其他方式。
+                  <p v-if="visualConfig && !cachedVisual && !visualConfig.mode_ready?.keyframes" class="mt-2 text-xs text-warning">
+                    请先<RouterLink to="/settings?tab=visual" class="underline">配置画面识别</RouterLink>。
                   </p>
                 </section>
                 <template v-if="isPrepared && !markdown.trim()">

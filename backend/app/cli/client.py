@@ -29,6 +29,7 @@ import httpx
 
 from app.cli import installer
 from app.gpt.cli_agent_provider import resolve_cli_binary, resolve_cli_kind
+from app.gpt.style_prompts import resolve_style_name
 from app.services.agent_audit import get_agent_status, sanitize_payload, sanitize_text
 
 DEFAULT_BACKEND_HOST = "127.0.0.1"
@@ -241,7 +242,7 @@ def _select_provider_and_model(
                 return p["id"], req
         if normalized_models:
             return normalized_models[0]["provider_id"], req
-        raise ShizhiClientError("未找到可用的模型供应商，请先在拾知小屋设置页配置模型服务。")
+        raise ShizhiClientError("未找到可用的模型供应商，请先在墨舟笔记设置页配置模型服务。")
 
     # No explicit model requested: prefer deepseek-v4.1-flash -> deepseek-chat -> any deepseek -> first ready
     for preferred in PREFERRED_DEFAULT_MODELS:
@@ -263,7 +264,7 @@ def _select_provider_and_model(
         if p["id"] in ready_ids and p["is_cli_agent"] and p["cli_available"]:
             return p["id"], f"{p['cli_kind']}-default"
 
-    raise ShizhiClientError("未找到已启用的模型配置，请先在拾知小屋设置页添加模型或使用 --model 指定。")
+    raise ShizhiClientError("未找到已启用的模型配置，请先在墨舟笔记设置页添加模型或使用 --model 指定。")
 
 
 def _extract_snippet(text: str, query: str, radius: int = 80) -> str:
@@ -425,7 +426,7 @@ class ShizhiClient:
         if os.getenv("SHIZHI_OFFLINE", "").strip().lower() in ("1", "true", "yes"):
             raise ShizhiClientError("当前处于离线模式（SHIZHI_OFFLINE=1），该操作需要本地后端运行。")
         if os.getenv("SHIZHI_NO_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
-            raise ShizhiClientError("未检测到运行中的拾知小屋后端，且已禁用自动启动（SHIZHI_NO_AUTOSTART=1）。")
+            raise ShizhiClientError("未检测到运行中的墨舟笔记后端，且已禁用自动启动（SHIZHI_NO_AUTOSTART=1）。")
 
         target_url = (
             self._explicit_base_url
@@ -658,14 +659,7 @@ class ShizhiClient:
         styles_data = self.list_styles(base_url=base_url)
         if not requested_style or not requested_style.strip():
             return str(styles_data.get("default_style") or "detailed")
-        req = requested_style.strip()
-        req_lower = req.lower()
-        for item in styles_data.get("all") or []:
-            value = str(item.get("value") or item.get("id") or "")
-            label = str(item.get("label") or item.get("name") or "")
-            if value.lower() == req_lower or label.lower() == req_lower:
-                return value
-        return req
+        return resolve_style_name(requested_style, styles_data.get("all") or [])
 
     def _resolve_group(
         self,
@@ -916,8 +910,8 @@ class ShizhiClient:
         raw_source = (source or "").strip()
         if not raw_source:
             raise ShizhiClientError("请提供视频链接、分享文案或本地音视频文件路径")
-        if vision and vision_mode == "agent-clips" and not consent:
-            raise ShizhiClientError("精选片段画面识别（agent-clips）需要用户明确同意公网临时托管，请添加 --consent")
+        if vision and vision_mode != "keyframes":
+            raise ShizhiClientError("自动选段已停用，请使用 keyframes。")
 
         base_url, started_backend = self.ensure_live_backend()
 
@@ -958,7 +952,7 @@ class ShizhiClient:
             "group_id": group_id,
             "image_recognition": bool(vision),
             "visual_mode": vision_mode,
-            "visual_public_upload_consent": bool(consent),
+            "visual_public_upload_consent": False,
             "section": section,
         }
         submitted = self._api_request("POST", "/api/generate_note", base_url=base_url, json_body=payload, timeout=30.0)
@@ -1147,17 +1141,15 @@ class ShizhiClient:
         nid = (note_id or "").strip()
         if not nid:
             raise ShizhiClientError("请提供 note_id")
-        if mode not in ("keyframes", "agent-clips"):
-            raise ShizhiClientError("mode 仅支持 keyframes / agent-clips")
-        if mode == "agent-clips" and not consent:
-            raise ShizhiClientError("精选片段画面识别（agent-clips）需要明确传入 --consent")
+        if mode != "keyframes":
+            raise ShizhiClientError("自动选段已停用，请使用 keyframes。")
 
         base_url, _ = self.ensure_live_backend()
         start_res = self._api_request(
             "POST",
             f"/api/note_visual/{nid}",
             base_url=base_url,
-            json_body={"mode": mode, "public_upload_consent": bool(consent)},
+            json_body={"mode": mode, "public_upload_consent": False},
             timeout=30.0,
         ) or {"status": "running"}
 

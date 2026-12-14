@@ -154,7 +154,7 @@ function openTask(note: NoteSummary) {
           </button>
         </div>
         <p role="status" class="text-xs text-muted tabular-nums sm:text-sm">
-          进行中 <strong class="text-accent">{{ runningCount }}</strong> · 排队 <strong class="text-ink-2">{{ queuedCount }}</strong> · 最多 3 并发
+          进行中 <strong class="text-accent">{{ runningCount }}</strong> · 排队 <strong class="text-ink-2">{{ queuedCount }}</strong> · 最多 {{ library.taskLimits.concurrency }} 并发
         </p>
       </header>
 

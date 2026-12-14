@@ -1392,6 +1392,122 @@ html[data-color-mode='dark'] .zj-topic-name { text-shadow: 0 1px 4px #0006; }
   .zj-filters button { padding-inline: 4px; }
 }
 
+/* 笔记库与视频库按侧栏以外的可用宽度排版。 */
+.collection-page {
+  container: collection / inline-size;
+  --shelf-gap: clamp(14px, 2cqi, 24px);
+}
+.collection-page .library-heading,
+.collection-actions, .collection-action, .collection-toolbar, .collection-tabs {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.collection-page .library-heading {
+  min-height: 80px;
+  justify-content: space-between;
+  gap: 16px;
+}
+.collection-actions { flex: none; }
+.collection-action {
+  justify-content: center;
+  gap: 7px;
+  padding: 0 14px;
+  height: 37px;
+  border-radius: 9px;
+  border: 1px solid var(--color-line);
+  background: var(--color-surface);
+  color: var(--color-ink-2);
+  font-size: 13px;
+  white-space: nowrap;
+}
+.collection-action:hover { border-color: var(--color-accent); color: var(--color-accent); }
+.collection-toolbar {
+  margin-top: 16px;
+  min-height: 55px;
+  border-bottom: 1px solid var(--color-line);
+}
+.collection-tabs { margin-right: auto; gap: clamp(16px, 2.6cqi, 30px); }
+.collection-tabs > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 54px;
+  margin-bottom: -1px;
+  border-bottom: 2px solid transparent;
+  color: var(--color-muted);
+  font-size: 14px;
+  white-space: nowrap;
+}
+.collection-tabs > button:hover { color: var(--color-accent); }
+.collection-tabs > button[aria-pressed=true] {
+  border-color: var(--color-accent);
+  color: var(--color-accent);
+  font-weight: 650;
+}
+.collection-toolbar .search-bar { width: clamp(220px, 32cqi, 360px); height: 36px; }
+.collection-section { margin-top: clamp(20px, 2.6cqi, 30px); }
+.collection-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 22px var(--shelf-gap);
+}
+.collection-grid .zj-note-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto 1fr auto;
+  gap: 0 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.collection-grid .zj-note-info { display: contents; }
+.collection-grid .zj-note-info h3 {
+  grid-column: 1 / -1;
+  align-self: start;
+  margin: 10px 0 2px;
+  font-size: 15px;
+}
+.collection-grid .zj-note-state { top: 8px; left: 8px; }
+.collection-grid .zj-note-row .note-cover-box, .collection-grid .media-cover {
+  grid-column: 1 / -1;
+  width: 100%;
+  max-width: none;
+  aspect-ratio: 16 / 9;
+  border-radius: 11px;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-ink) 8%, transparent);
+}
+.collection-grid .note-cover-box > div:first-child { padding: 16px; }
+.collection-grid .note-cover-box p { font-size: 15px; text-wrap: balance; }
+.collection-grid .zj-note-meta { min-width: 0; margin-top: 0; height: 30px; }
+.collection-grid .zj-note-meta .truncate { min-width: 0; flex-shrink: 1; }
+.collection-grid .zj-move-note { width: 32px; height: 30px; margin: 0; }
+@container collection (max-width: 865px) {
+  .collection-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .collection-grid.topic-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container collection (max-width: 630px) {
+  .collection-page .library-heading { min-height: 66px; gap: 9px; }
+  .collection-page .library-heading h1 { font-size: 26px; }
+  .collection-toolbar { margin-top: 12px; flex-wrap: wrap; gap: 0 10px; }
+  .collection-toolbar .search-bar { order: -1; width: 100%; height: 38px; }
+  .collection-tabs > button { min-height: 48px; font-size: 13px; gap: 4px; }
+  .collection-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px 14px; }
+  .collection-grid .zj-note-info h3 { margin-top: 8px; font-size: 14px; }
+  .collection-grid .zj-note-meta > .truncate { display: none; }
+  .collection-grid .zj-note-meta > span + span + span::before { display: none; }
+}
+@container collection (max-width: 490px) {
+  .collection-actions { gap: 6px; }
+  .collection-action { height: 34px; padding: 0 9px; font-size: 12px; }
+  .collection-action svg { width: 16px; height: 16px; }
+  .collection-tabs { gap: 12px; }
+  .collection-page .library-heading p { font-size: 12px; }
+}
+@container collection (max-width: 320px) {
+  .collection-grid, .collection-grid.topic-grid { grid-template-columns: minmax(0, 1fr); }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .zj-extra-tools, .atelier-folder-drawer, .library-heading, .task-banner {
     animation: unfold .22s ease-out;

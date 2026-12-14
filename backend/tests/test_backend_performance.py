@@ -26,6 +26,7 @@ from app.services.transcriber_config_manager import TranscriberConfigManager
 
 
 def test_media_scan_resolves_roots_once_and_sees_new_files(tmp_path, monkeypatch):
+    monkeypatch.setattr("app.services.media_folders._tasks", lambda: [])
     roots = [tmp_path / name for name in ("data", "uploads", "screenshots")]
     for root in roots:
         (root / "sub").mkdir(parents=True)
@@ -235,6 +236,71 @@ def test_invalid_batch_does_not_leave_any_pending_note(queue_env, tmp_path):
     assert json.loads(response.body)["code"] == 400
     assert not queue_env.tasks and library_dao.list_notes()[1] == 0
     assert not list(tmp_path.glob("*.json"))
+
+
+def test_collection_skips_only_completed_or_active_parts(queue_env, tmp_path):
+    from app.routers import collection
+
+    bvid = "BV1DMxj6wEEN"
+    pages = {"pages": [{"page": n} for n in range(1, 5)]}
+    library_dao.upsert_notes([
+        ("failed", {"status": "FAILED", "platform": "bilibili", "video_id": f"{bvid}_p1"}),
+        ("missing", {"status": "SUCCESS", "platform": "bilibili", "video_id": f"{bvid}_p2"}),
+    ])
+    (tmp_path / "missing.request.json").write_text("{}")
+    batch = note_api.BatchRequest(
+        items=[{"video_url": f"https://www.bilibili.com/video/{bvid}?p=3"}],
+        model_name="model", provider_id="provider",
+    )
+    note_api.generate_batch(batch, queue_env)
+    items = collection._from_pages(bvid, pages, library_dao.existing_video_ids())
+    assert [item["generated"] for item in items] == [False, False, True, False]
+    assert [item["generated"] for item in collection._from_pages(bvid, pages, {bvid})] == [True, False, False, False]
+
+
+def test_task_limits_match_local_configuration(library_db, monkeypatch):
+    from app.services.task_serial_executor import ConcurrentTaskExecutor
+
+    executor = ConcurrentTaskExecutor(max_workers=2)
+    monkeypatch.setattr(library, "task_serial_executor", executor)
+    limits = json.loads(library.list_notes().body)["data"]["task_limits"]
+    assert limits == {"concurrency": 2, "default_concurrency": 2, "visual_batch": 200, "group_name": 20}
+    executor.shutdown()
+
+
+def test_visual_batch_queues_200_without_reading_full_notes(library_db, monkeypatch):
+    from app.services import visual_analysis
+
+    ids = [f"lesson-{i}" for i in range(200)]
+    library_dao.upsert_notes([(key, {"status": "SUCCESS", "title": key}) for key in ids])
+    monkeypatch.setattr(visual_analysis, "configuration", lambda: {"ready": True})
+    monkeypatch.setattr(library, "_visual_batch", [])
+    monkeypatch.setattr(library_dao, "read_result", Mock(side_effect=AssertionError("提前读取正文")))
+    queries = []
+    event.listen(library_db, "before_cursor_execute", lambda *args: queries.append(args[2]))
+    waiting = BackgroundTasks()
+    response = library.start_visual_batch(library.VisualBatchRequest(note_ids=ids), waiting)
+    entries = json.loads(response.body)["data"]
+    assert len(entries) == 200 and all(item["status"] == "queued" for item in entries)
+    assert len(waiting.tasks) == 1 and [item["id"] for item in entries] == ids
+    assert len(queries) == 1
+    library_dao.read_result.assert_not_called()
+
+
+def test_long_series_fetches_pages_and_rejects_repeated_results(monkeypatch):
+    from app.routers import collection
+
+    def fetch(_, params):
+        start = (params["pn"] - 1) * 100
+        return {"page": {"total": 203},
+                "archives": [{"bvid": f"BV{i}"} for i in range(start, min(start + 100, 203))]}
+
+    monkeypatch.setattr(collection, "_get", fetch)
+    items = collection._from_series("1", "2", {"BV202"})
+    assert len(items) == 203 and items[-1]["generated"]
+    monkeypatch.setattr(collection, "_get", lambda *_: fetch(None, {"pn": 1}))
+    with pytest.raises(ValueError, match="不完整"):
+        collection._from_series("1", "2", set())
 
 
 def test_queued_requests_survive_worker_init_failure(queue_env, tmp_path, monkeypatch):

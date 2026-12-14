@@ -30,28 +30,28 @@ const copiedKey = ref('')
 let copiedTimer: number | undefined
 
 const cliSnippet = [
-  'shizhi open',
-  'shizhi status --json',
-  'shizhi note <链接> --style feynman --wait',
-  'shizhi download <链接> --section 10:00-25:00',
-  'shizhi transcribe <视频.mp4> --json',
-  'shizhi rewrite <id> --style exam_sprint',
-  'shizhi ask <id> "核心公式是什么"',
+  'mozhou open',
+  'mozhou status --json',
+  'mozhou note <链接> --style skill --vision --wait',
+  'mozhou download <链接> --section 10:00-25:00',
+  'mozhou transcribe <视频.mp4> --json',
+  'mozhou rewrite <id> --style exam_sprint',
+  'mozhou ask <id> "核心公式是什么"',
 ].join('\n')
 
-const codexCliCommand = 'codex mcp add shizhi -- shizhi mcp --stdio'
+const codexCliCommand = 'codex mcp add mozhou -- mozhou mcp --stdio'
 
 const codexTomlSnippet = [
-  '[mcp_servers.shizhi]',
-  'command = "shizhi"',
+  '[mcp_servers.mozhou]',
+  'command = "mozhou"',
   'args = ["mcp", "--stdio"]',
 ].join('\n')
 
 const antigravityMcpJson = JSON.stringify(
   {
     mcpServers: {
-      shizhi: {
-        command: 'shizhi',
+      mozhou: {
+        command: 'mozhou',
         args: ['mcp', '--stdio'],
       },
     },
@@ -65,7 +65,7 @@ const statusItems = computed(() => {
   return [
     {
       key: 'cli',
-      label: 'shizhi 全局命令',
+      label: 'mozhou 全局命令',
       installed: Boolean(s?.cli_installed),
       path: s?.cli_path || '',
       fallback: '未检测到全局命令，点击右上角一键安装',
@@ -76,7 +76,7 @@ const statusItems = computed(() => {
       label: 'Antigravity 全局 Skill',
       installed: Boolean(s?.agy_skill_installed),
       path: s?.agy_skill_path || '',
-      fallback: '尚未写入 ~/.agents/skills/shizhi',
+      fallback: '尚未写入 ~/.agents/skills/mozhou-notes',
       icon: Sparkles,
     },
     {
@@ -84,7 +84,7 @@ const statusItems = computed(() => {
       label: 'Codex 全局 Skill',
       installed: Boolean(s?.codex_skill_installed),
       path: s?.codex_skill_path || '',
-      fallback: '尚未写入 ~/.codex/skills/shizhi',
+      fallback: '尚未写入 ~/.codex/skills/mozhou-notes',
       icon: FileCode2,
     },
   ]
@@ -152,7 +152,7 @@ async function syncSkills() {
     status.value = updated
     notice.value =
       updated.cli_installed && updated.agy_skill_installed && updated.codex_skill_installed
-        ? '已完成同步安装与状态检测：shizhi 命令与 Antigravity / Codex 全局 Skill 均已就绪。'
+        ? '已完成同步安装与状态检测：mozhou 命令与 Antigravity / Codex 全局 Skill 均已就绪。'
         : '已执行同步检测，请检查下方各项安装路径与状态。'
     await refreshAudit(true)
   } catch (cause) {
@@ -250,7 +250,7 @@ onUnmounted(() => {
           AI 助手
         </h2>
         <p class="mt-1 text-[13.5px] text-muted">
-          接入笔记 Skill 后，在对话里发送视频链接。助手会先请你选风格，再下载、分析讲解和画面，写好后保存到笔记库。
+          接入墨舟笔记 Skill 后，在对话里发送视频链接。助手会先请你选风格，再下载、分析讲解和画面，写好后保存到笔记库。
         </p>
       </div>
 
@@ -355,7 +355,7 @@ onUnmounted(() => {
       >
         <ShieldCheck :size="16" class="mt-0.5 shrink-0 text-accent" />
         <p class="min-w-0 flex-1">
-          随链接写明风格和分组即可直接处理，例如“用课程笔记整理这节课，放进 PCB 学习”。助手会返回笔记链接。
+          随链接写明风格和分组即可直接处理，例如“用墨舟课程笔记整理这节课，放进机器学习”。助手会返回笔记链接。
           笔记工具不提供删除笔记或清空缓存的操作，也不会回显 API Key 和 Cookie。
         </p>
       </div>
@@ -413,7 +413,7 @@ onUnmounted(() => {
           <div
             class="flex items-center justify-between gap-2 border-b border-line-soft bg-surface-2/75 px-3.5 py-2"
           >
-            <span class="font-mono text-[11px] font-medium text-muted">shizhi · CLI 常用指令</span>
+            <span class="font-mono text-[11px] font-medium text-muted">mozhou · CLI 常用指令</span>
             <button
               type="button"
               class="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2.5 py-1 text-[11px] font-medium text-muted hover:border-accent/45 hover:text-ink"
@@ -546,7 +546,7 @@ onUnmounted(() => {
         class="rounded-xl border border-dashed border-line bg-paper/75 px-5 py-7 text-center"
       >
         <p class="text-[12.5px] leading-6 text-muted">
-          还没有 AI 助手操作记录。在 Antigravity 或 Codex 中调用 shizhi 后，这里会实时记录每一步操作。
+          还没有 AI 助手操作记录。在 Antigravity 或 Codex 中调用 mozhou 后，这里会实时记录每一步操作。
         </p>
       </div>
 

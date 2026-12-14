@@ -142,6 +142,57 @@ def test_obsidian_export_copies_keyframes_frontmatter_and_handles_collisions(tmp
         assert "![[墨舟笔记/四六级英语/assets/task-abc/frame_01.jpg|02:14 评分标准板书]]" in md_in_zip
 
 
+def test_obsidian_versions_keep_distinct_files_and_assets(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("NOTE_STYLES_CONFIG_PATH", str(tmp_path / "styles.json"))
+    monkeypatch.setattr("app.services.obsidian_service.get_data_dir", lambda: str(tmp_path))
+    frame = tmp_path / "vision" / "frame.jpg"
+    frame.parent.mkdir()
+    frame.write_bytes(b"first")
+    image = "![板书](/media/vision/frame.jpg)"
+    note = dict(id="task", title="函数", markdown=f"原课\n\n{image}", style="skill",
+                active_version_id="original", version_count=2, revision="first")
+    monkeypatch.setattr("app.db.library_dao.get_note", lambda nid: note)
+    monkeypatch.setattr("app.db.library_dao.list_groups", lambda: [])
+    mgr = ObsidianManager(tmp_path / "obsidian.json")
+    mgr.update_config({"vault_path": str(tmp_path)}, discover_fn=lambda: [])
+
+    initial = mgr.export_to_vault(note_id="task", revision="first", discover_fn=lambda: [])
+    assert initial["first_relative_path"] == "墨舟笔记/函数.md"
+    note.update(active_version_id="123", style="minimal", markdown=f"速览\n\n{image}", revision="second")
+    frame.write_bytes(b"second")
+    short = mgr.export_to_vault(note_id="task", revision="second", discover_fn=lambda: [])
+    path = short["first_relative_path"]
+    assert "极简速览卡片" in path and "原课" in (tmp_path / initial["first_relative_path"]).read_text("utf-8")
+    assert "速览" in (tmp_path / path).read_text("utf-8")
+    assert {p.read_bytes() for p in (tmp_path / "墨舟笔记").rglob("frame.jpg")} == {b"first", b"second"}
+
+    note.update(version_count=1, revision="third")
+    batch = mgr.export_to_vault(note_ids=["task"], discover_fn=lambda: [])
+    assert batch["first_relative_path"] == path
+    buf, filename = mgr.build_obsidian_bundle_zip(note_id="task", revision="third", plain_only=True)
+    assert filename == f"{Path(path).stem}-Obsidian包.zip"
+    with zipfile.ZipFile(buf) as archive:
+        assert archive.namelist() == [path]
+        assert archive.read(path).decode("utf-8").endswith("速览\n")
+
+
+def test_obsidian_rejects_stale_version_before_export(tmp_path: Path, monkeypatch):
+    from app.routers import obsidian
+    from starlette.requests import Request
+
+    monkeypatch.setattr("app.services.obsidian_service._obsidian_registry_candidates", lambda: [])
+    mgr = ObsidianManager(tmp_path / "obsidian.json")
+    mgr.update_config({"vault_path": str(tmp_path)})
+    monkeypatch.setattr(obsidian, "ObsidianManager", lambda: mgr)
+    monkeypatch.setattr("app.db.library_dao.get_note", lambda nid: {"revision": "new", "markdown": "新稿"})
+    data = obsidian.ObsidianExportRequest(note_id="task", revision="old", plain_only=True)
+    for response in (obsidian.export_to_obsidian(data, Request({"type": "http"})),
+                     obsidian.download_obsidian_bundle(data)):
+        body = json.loads(response.body)
+        assert body["code"] != 0 and "刷新" in body["msg"]
+    assert not (tmp_path / "墨舟笔记").exists()
+
+
 def test_obsidian_router_loopback_config_isolation(tmp_path: Path, monkeypatch):
     import main as main_module
     from app.services.companion_manager import CompanionManager

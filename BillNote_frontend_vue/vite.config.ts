@@ -14,6 +14,7 @@ export default defineConfig({
   server: {
     host: '127.0.0.1',
     port: 3017,
+    fs: { allow: ['.', '../backend/skills/note_styles'] },
     proxy: {
       '/api': {
         target: process.env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8484',

@@ -16,7 +16,7 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-LONGCAT_BASE_URL = "https://api.longcat.ai/openai/v1"
+LONGCAT_BASE_URL = "https://api.longcat.chat/openai/v1"
 LONGCAT_DEFAULT_MODEL = "LongCat-2.5"
 PREFERRED_VISION_MODEL = "deepseek-v4.1-flash"
 
@@ -236,6 +236,9 @@ class VisualConfigManager:
             "source": "none",
         }
 
+    def keyframe_strategy(self) -> str:
+        return "budget" if self._read().get("keyframe_strategy") == "budget" else "full"
+
     def get_config(self) -> Dict[str, Any]:
         """返回安全可对外暴露的配置视图（绝不包含明文 Key）。"""
         endpoint = self.resolve_vision_endpoint()
@@ -246,6 +249,7 @@ class VisualConfigManager:
             "longcat_configured": bool(longcat_key),
             "longcat_source": longcat_source,
             "selection_source": endpoint["source"],
+            "keyframe_strategy": self.keyframe_strategy(),
         }
 
     def update_config(
@@ -254,9 +258,14 @@ class VisualConfigManager:
         model_name: Optional[str] = None,
         longcat_api_key: Optional[str] = None,
         clear_longcat_key: bool = False,
+        keyframe_strategy: Optional[str] = None,
     ) -> Dict[str, Any]:
         """更新画面识别配置并持久化到 config/visual.json。"""
         data = self._read()
+        if keyframe_strategy is not None:
+            if keyframe_strategy not in ("budget", "full"):
+                raise ValueError("不支持的画面识别策略")
+            data["keyframe_strategy"] = keyframe_strategy
         if provider_id is not None:
             pid = str(provider_id).strip()
             if pid:

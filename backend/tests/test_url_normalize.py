@@ -64,7 +64,7 @@ def test_bilibili_share_link_reaches_the_correct_part(domain, monkeypatch):
     assert extract_bilibili_p_number(short) == 3
     url, video_id = resolve_video_source(short, "bilibili")
     assert url == "https://www.bilibili.com/video/BV1xx411c7mD?p=3"
-    assert video_id == "BV1xx411c7mD"
+    assert video_id == "BV1xx411c7mD_p3"
     response.headers["Location"] = "https://example.org/unrelated"
     assert resolve_bilibili_short_url(short) is None
     with pytest.raises(ValueError, match="B 站短链"):

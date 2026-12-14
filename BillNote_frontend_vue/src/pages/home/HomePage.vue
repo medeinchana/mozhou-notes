@@ -212,6 +212,11 @@ const selectedCollectionIds = ref<string[]>([])
 const rangeStart = ref(1)
 const rangeEnd = ref(1)
 const batchGroupId = ref('')
+const batchGroupName = computed(() => {
+  const title = collection.value?.title.trim() || '课程合集'
+  return Array.from(title).slice(0, library.taskLimits.group_name).join('').trim()
+})
+const matchingGroup = computed(() => library.groups.find(group => group.name === batchGroupName.value))
 const selectedGroupId = ref('')
 const groupChoices = computed(() => [
   { value: '', label: '未分组', count: library.ungrouped.length },
@@ -222,18 +227,10 @@ const groupChoices = computed(() => [
 
 // 画面识别：默认关闭（日常极速语音转笔记优先）
 const imageRecognition = ref(false)
-const visualMode = ref<'keyframes' | 'agent-clips'>('keyframes')
-const visualConsent = ref(false)
-watch([imageRecognition, url, section], () => { visualConsent.value = false })
 const visualConfig = ref<ApiVisualConfig | null>(null)
 const keyframesReady = computed(() => Boolean(visualConfig.value?.mode_ready?.keyframes ?? visualConfig.value?.ready))
-const agentClipsReady = computed(() => Boolean(visualConfig.value?.mode_ready?.['agent-clips']))
-const anyVisualReady = computed(() => keyframesReady.value || agentClipsReady.value)
-const currentVisualModeReady = computed(() =>
-  visualMode.value === 'keyframes' ? keyframesReady.value : agentClipsReady.value,
-)
 const currentVisualModeMissing = computed(
-  () => visualConfig.value?.mode_missing?.[visualMode.value] ?? visualConfig.value?.missing ?? [],
+  () => visualConfig.value?.mode_missing?.keyframes ?? visualConfig.value?.missing ?? [],
 )
 const visualModelLabel = computed(() => formatModelDisplayLabel(
   visualConfig.value?.provider_id || '', visualConfig.value?.model || visualConfig.value?.model_name || '未配置',
@@ -249,7 +246,11 @@ const hasActiveDownload = computed(() =>
 )
 const recentDownloadJobs = computed(() => downloadJobs.value.slice(0, 5))
 
-const batchConcurrency = ref(3)
+const selectedConcurrency = ref<number>()
+const batchConcurrency = computed({
+  get: () => Math.min(selectedConcurrency.value ?? library.taskLimits.default_concurrency, library.taskLimits.concurrency),
+  set: (value: number) => { selectedConcurrency.value = value },
+})
 const batchBusy = ref(false)
 const batchProgress = ref('')
 let collectionTimer: number | undefined
@@ -494,11 +495,8 @@ function applyCollectionRange() {
 function submissionIssue(model: ModelOptionItem | undefined, withImages: boolean) {
   if (!model) return configError.value || '请先在设置中配置可用模型服务'
   if (!withImages) return ''
-  if (!currentVisualModeReady.value) {
+  if (!keyframesReady.value) {
     return `当前图文笔记配图模式暂不可用（${currentVisualModeMissing.value.join('、') || '缺少配置'}），请先前往「设置 → 画面识别」配置。`
-  }
-  if (visualMode.value === 'agent-clips' && !visualConsent.value) {
-    return '请先确认是否同意发送转写并临时托管自动选出的视频片段。'
   }
   return ''
 }
@@ -516,9 +514,7 @@ async function generateCollection() {
   try {
     let groupId = batchGroupId.value || null
     if (!groupId) {
-      const name = collection.value.title.slice(0, 30) || '课程合集'
-      const existing = library.groups.find(group => group.name === name)
-      groupId = existing?.id ?? (await api.createGroup(name)).id
+      groupId = matchingGroup.value?.id ?? (await api.createGroup(batchGroupName.value)).id
       batchGroupId.value = groupId
       await library.load()
     }
@@ -534,8 +530,7 @@ async function generateCollection() {
       group_id: groupId || undefined,
       batch_concurrency: batchConcurrency.value,
       image_recognition: imageRecognition.value,
-      visual_mode: visualMode.value,
-      visual_public_upload_consent: imageRecognition.value && visualMode.value === 'agent-clips' && visualConsent.value,
+      visual_mode: 'keyframes',
     })
     done = result.count
     batchProgress.value = `已加入任务队列：${done} 集 · 并发 ${result.concurrency}`
@@ -568,8 +563,7 @@ async function submit() {
       platform: source.platform,
       section: normalizedSection || undefined,
       image_recognition: imageRecognition.value,
-      visual_mode: visualMode.value,
-      visual_public_upload_consent: imageRecognition.value && visualMode.value === 'agent-clips' && visualConsent.value,
+      visual_mode: 'keyframes',
       quality: 'medium',
       model_name: model.modelName,
       provider_id: model.providerId,
@@ -690,7 +684,6 @@ async function handleLocalGalleryFiles(files: File[]) {
       platform: 'local',
       image_recognition: false,
       visual_mode: 'keyframes',
-      visual_public_upload_consent: false,
       quality: 'medium',
       model_name: model.modelName,
       provider_id: model.providerId,
@@ -750,8 +743,7 @@ async function handleLocalFile(file: File) {
       platform: 'local',
       section: normalizedSection || undefined,
       image_recognition: withImages,
-      visual_mode: visualMode.value,
-      visual_public_upload_consent: withImages && visualMode.value === 'agent-clips' && visualConsent.value,
+      visual_mode: 'keyframes',
       quality: 'medium',
       model_name: model.modelName,
       provider_id: model.providerId,
@@ -768,7 +760,6 @@ async function handleLocalFile(file: File) {
       style: selectedStyleLabel.value || '本地文件笔记',
       groupId,
     })
-    visualConsent.value = false
     submitSuccess.value = `本地文件「${displayName}」已上传并加入生成队列${normalizedSection ? `（时间段 ${normalizedSection}）` : ''}，将保存到「${library.groupName(groupId)}」。`
     if (audioOnly) submitSuccess.value += '纯音频仅使用语音转写生成笔记。'
   } catch (error) {
@@ -1056,7 +1047,7 @@ function statusDotClass(status: NoteSummary['status']) {
               :aria-checked="imageRecognition"
               aria-label="生成图文笔记（自动配关键画面）"
               class="inline-flex h-9 items-center gap-2 rounded-lg px-2 text-[13.5px] font-medium text-ink-2 transition-opacity disabled:opacity-50"
-              :disabled="submitting || uploadingLocal || batchBusy || (!imageRecognition && !anyVisualReady)"
+              :disabled="submitting || uploadingLocal || batchBusy || (!imageRecognition && !keyframesReady)"
               title="结合语音和画面生成图文笔记"
               @click="imageRecognition = !imageRecognition"
             >
@@ -1115,21 +1106,19 @@ function statusDotClass(status: NoteSummary['status']) {
             </div>
           </div>
 
-          <p v-if="selectedStyle === 'skill' && !imageRecognition && anyVisualReady" class="mt-2.5 text-[13px] leading-5 text-muted">
+          <p v-if="selectedStyle === 'skill' && !imageRecognition && keyframesReady" class="mt-2.5 text-[13px] leading-5 text-muted">
             当前仅使用语音转写。开启「图文笔记」可同时识别画面。
             <button v-if="!optionsOpen" type="button" class="font-medium text-accent underline" aria-controls="zj-options-panel" @click="optionsOpen = true">展开设置</button>
           </p>
-          <div v-if="imageRecognition || (visualConfig && !anyVisualReady)" class="mt-3 border-t border-line-soft pt-3">
+          <div v-if="imageRecognition || (visualConfig && !keyframesReady)" class="mt-3 border-t border-line-soft pt-3">
             <VisualModePicker
               v-if="imageRecognition"
-              v-model="visualMode"
-              v-model:consent="visualConsent"
               label="图文笔记识别方式"
               :disabled="submitting || uploadingLocal || batchBusy"
               :config="visualConfig"
               :model-name="visualModelLabel"
             />
-            <p v-if="visualConfig && !currentVisualModeReady" class="mt-1.5 text-[12px] leading-5 text-muted" role="status">
+            <p v-if="visualConfig && !keyframesReady" class="mt-1.5 text-[12px] leading-5 text-muted" role="status">
               {{ currentVisualModeMissing.join('、') || '请先配置画面识别模型' }}
               <RouterLink to="/settings?tab=visual" class="ml-1.5 font-medium text-accent underline">前往画面识别设置</RouterLink>
             </p>
@@ -1228,7 +1217,7 @@ function statusDotClass(status: NoteSummary['status']) {
                 {{ collection.kind === 'pages' ? '多 P 视频' : collection.kind === 'season' ? '视频合集' : 'UP 主系列' }}
               </p>
               <h3 class="mt-1 text-[15px] font-semibold text-ink">识别到 {{ collection.total }} P · {{ collection.title }}</h3>
-              <p class="mt-0.5 text-[12px] text-muted">已生成 {{ collection.items.filter(item => item.generated).length }} P，可只选未生成。</p>
+              <p class="mt-0.5 text-[12px] text-muted">已生成或已排队 {{ collection.items.filter(item => item.generated).length }} P，失败的分集可重新选择。</p>
             </div>
             <span class="rounded-full bg-accent-soft px-2.5 py-1 text-[11.5px] font-medium text-accent">{{ selectedCollectionIds.length }} 已选</span>
           </div>
@@ -1260,18 +1249,16 @@ function statusDotClass(status: NoteSummary['status']) {
               <span class="w-5 font-mono text-[11px] text-faint">{{ item.page || '·' }}</span>
               <span class="min-w-0 flex-1 truncate text-[12.5px]">{{ item.title }}</span>
               <span class="shrink-0 font-mono text-[11px] text-faint">{{ Math.floor(item.duration / 60) }}:{{ String(item.duration % 60).padStart(2, '0') }}</span>
-              <span v-if="item.generated" class="shrink-0 text-[11px] text-success">已生成</span>
+              <span v-if="item.generated" class="shrink-0 text-[11px] text-success">已添加</span>
             </label>
           </div>
 
           <div class="mt-3 flex flex-wrap items-center gap-2">
             <select v-model.number="batchConcurrency" aria-label="合集并发上限" class="h-10 w-[94px] shrink-0 rounded-lg border border-line bg-surface px-2 text-[13px] text-ink">
-              <option :value="1">并发 1</option>
-              <option :value="2">并发 2</option>
-              <option :value="3">并发 3</option>
+              <option v-for="n in library.taskLimits.concurrency" :key="n" :value="n">并发 {{ n }}</option>
             </select>
             <select v-model="batchGroupId" aria-label="合集专题" class="h-10 min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 text-[13px] text-ink">
-              <option value="">自动创建文件夹「{{ collection.title.slice(0, 20) }}」</option>
+              <option value="">{{ matchingGroup ? '保存到已有文件夹' : '自动创建文件夹' }}「{{ batchGroupName }}」</option>
               <option v-for="group in library.sortedGroups" :key="group.id" :value="group.id">{{ group.name }}</option>
             </select>
             <button

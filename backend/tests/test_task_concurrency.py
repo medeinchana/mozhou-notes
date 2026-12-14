@@ -12,17 +12,26 @@ from app.services.task_serial_executor import ConcurrentTaskExecutor
 from app.services.transcriber_config_manager import TranscriberConfigManager
 
 
-def test_batch_limits():
+def test_batch_limits(monkeypatch):
     args = dict(items=[], model_name='model', provider_id='provider')
-    assert note.BatchRequest(**args).batch_concurrency == 3
-    for invalid in (0, 4):
+    assert note.BatchRequest(**args).batch_concurrency == 4
+    assert note.BatchRequest(**args, batch_concurrency=8).batch_concurrency == 8
+    for invalid in (0, 9):
         with pytest.raises(ValidationError):
             note.BatchRequest(**args, batch_concurrency=invalid)
+    assert len(library.VisualBatchRequest(note_ids=list(map(str, range(200)))).note_ids) == 200
+    with pytest.raises(ValidationError):
+        library.VisualBatchRequest(note_ids=list(map(str, range(201))))
+    for configured, limit in [('2', 2), ('40', 8), ('0', 1)]:
+        monkeypatch.setenv('TASK_MAX_WORKERS', configured)
+        executor = ConcurrentTaskExecutor()
+        assert executor.max_workers == limit
+        executor.shutdown()
 
 
-@pytest.mark.parametrize('batch_limit, expected_peak', [(3, 3), (1, 2)])
-def test_single_and_batch_share_slots(monkeypatch, tmp_path, batch_limit, expected_peak):
-    monkeypatch.setenv('TASK_MAX_WORKERS', '8')
+@pytest.mark.parametrize('global_limit, batch_limit, expected_peak', [(8, 8, 8), (8, 4, 5), (8, 1, 2), (3, 8, 3)])
+def test_single_and_batch_share_slots(monkeypatch, tmp_path, global_limit, batch_limit, expected_peak):
+    monkeypatch.setenv('TASK_MAX_WORKERS', str(global_limit))
     executor = ConcurrentTaskExecutor()
     monkeypatch.setattr(note, 'task_serial_executor', executor)
     monkeypatch.setattr(note, 'NOTE_OUTPUT_DIR', str(tmp_path))
@@ -44,13 +53,15 @@ def test_single_and_batch_share_slots(monkeypatch, tmp_path, batch_limit, expect
     monkeypatch.setattr(note, 'NoteGenerator', FakeGenerator)
     url = 'https://www.bilibili.com/video/BV1DMxj6wEEN'
     batch = note.BatchRequest(
-        items=[{'video_url': f'{url}?p={n}'} for n in range(1, 6)],
+        items=[{'video_url': f'{url}?p={n}'} for n in range(1, 87)],
         model_name='model', provider_id='provider', batch_concurrency=batch_limit,
     )
     queue = BackgroundTasks()
     response = note.generate_batch(batch, queue)
-    assert json.loads(response.body)['data']['count'] == 5
-    assert len(list(tmp_path.glob("*.request.json"))) == 5
+    result = json.loads(response.body)['data']
+    assert result['count'] == 86
+    assert result['concurrency'] == min(global_limit, batch_limit)
+    assert len(list(tmp_path.glob("*.request.json"))) == 86
     with ThreadPoolExecutor(max_workers=2) as callers:
         try:
             single = callers.submit(note.run_note_task, 'single', url, 'bilibili', 'medium',
@@ -66,7 +77,7 @@ def test_single_and_batch_share_slots(monkeypatch, tmp_path, batch_limit, expect
         single.result()
         jobs.result()
     executor.shutdown()
-    assert len(set(seen)) == 6
+    assert len(seen) == len(set(seen)) == 87
 
 
 def test_visual_batch_uses_free_slots_only(monkeypatch):
@@ -76,6 +87,7 @@ def test_visual_batch_uses_free_slots_only(monkeypatch):
     monkeypatch.setattr(library, 'task_serial_executor', executor)
     monkeypatch.setattr(library, '_visual_batch', [])
     monkeypatch.setattr(library, '_reindex_task_safe', lambda _: None)
+    monkeypatch.setattr(library.library_dao, 'get_batch_metadata', lambda ids: {k: {'status': 'SUCCESS'} for k in ids})
     monkeypatch.setattr(library.library_dao, 'get_note', lambda key: {
         'status': 'SUCCESS', 'markdown': f'/media/vision/{key}/frame.png', 'style': 'skill',
     })

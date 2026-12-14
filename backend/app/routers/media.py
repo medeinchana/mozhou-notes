@@ -5,11 +5,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.downloaders.universal_downloader import media_download_manager
+from app.routers.library import active_visual_tasks
+from app.services.media_folders import organize
 from app.utils.path_helper import get_data_dir
 from app.utils.response import ResponseWrapper as R
+from app.utils.task_locks import task_submission_lock
 
 router = APIRouter()
 
@@ -24,6 +27,10 @@ class MediaDownloadRequest(BaseModel):
     audio_only: bool = False
     quality: str = "medium"
     section: Optional[str] = None
+
+
+class MediaDeleteRequest(BaseModel):
+    tokens: List[str] = Field(min_length=1)
 
 
 def _roots() -> List[Path]:
@@ -132,17 +139,55 @@ def get_media_download(job_id: str):
         return R.error(msg=exc)
 
 
+def _catalog():
+    items = _scan()
+    downloading = any(job["status"] in ("pending", "downloading") for job in media_download_manager.list_jobs())
+    folders = organize(items, PROJECT_ROOT, active_visual_tasks(), downloading)
+    return items, folders
+
+
 @router.get("/media")
 def list_media():
     try:
-        items = _scan()
+        items, folders = _catalog()
         return R.success(
             data={
                 "items": items,
+                "folders": folders,
                 "count": len(items),
                 "total_size": sum(item["size"] for item in items),
             }
         )
+    except Exception as exc:
+        return R.error(msg=exc)
+
+
+@router.post("/media/batch-delete")
+def batch_delete_media(req: MediaDeleteRequest):
+    """从当前扫描结果取路径，不接受客户端拼接的文件夹路径或递归删除目录。"""
+    try:
+        requested = set(req.tokens)
+        deleted = freed = 0
+        with task_submission_lock:
+            items, _ = _catalog()
+            targets = [item for item in items if item["token"] in requested]
+            if len(targets) != len(requested):
+                return R.error(msg="文件或所属文件夹已变化，请刷新后重新确认。", code=409)
+            for item in targets:
+                if item["busy"]:
+                    continue
+                path = PROJECT_ROOT / item["path"]
+                try:
+                    info = path.lstat()
+                    if (not stat.S_ISREG(info.st_mode) or info.st_size != item["size"]
+                            or info.st_mtime != item["modified"] or path.resolve() != path):
+                        continue
+                    path.unlink()
+                    deleted += 1
+                    freed += info.st_size
+                except OSError:
+                    continue
+        return R.success(data={"deleted": deleted, "freed": freed, "skipped": len(targets) - deleted})
     except Exception as exc:
         return R.error(msg=exc)
 

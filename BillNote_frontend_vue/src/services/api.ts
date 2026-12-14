@@ -28,6 +28,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return json.data
 }
 
+export interface TaskLimits {
+  concurrency: number
+  default_concurrency: number
+  visual_batch: number
+  group_name: number
+}
+
 export interface ApiGroup {
   id: string
   name: string
@@ -82,7 +89,14 @@ export interface ApiTranscriberModelsStatus {
   funasr: ApiFunASRModelStatus
 }
 
+export type KeyframeStrategy = 'budget' | 'full'
+
 export interface ApiVisualConfig {
+  keyframe_strategy?: KeyframeStrategy
+  ocr_available?: boolean
+  ocr_model?: string
+  longcat_model?: string
+  review_request_limit?: number
   ready: boolean
   missing: string[]
   mode_ready: {
@@ -103,6 +117,7 @@ export interface ApiVisualConfig {
 }
 
 export interface ApiVisualConfigUpdate {
+  keyframe_strategy?: KeyframeStrategy
   provider_id?: string
   model_name?: string
   longcat_api_key?: string
@@ -192,6 +207,11 @@ export interface ApiTranscript {
   segments?: ApiTranscriptSegment[]
 }
 
+export interface ApiNoteVersion {
+  id: string
+  style: string
+}
+
 export interface ApiNote {
   id: string
   video_id: string
@@ -204,6 +224,11 @@ export interface ApiNote {
   created_at: string | null
   updated_at: string | null
   markdown?: string
+  style?: string
+  version_count?: number
+  active_version_id?: string
+  versions?: ApiNoteVersion[]
+  revision?: string
   transcript?: ApiTranscript
   audio_meta?: {
     title?: string
@@ -296,6 +321,15 @@ export interface ApiMedia {
   size: number
   modified: number
   url: string
+  folder_id: string
+  token: string
+  busy: boolean
+}
+
+export interface ApiMediaFolder {
+  id: string
+  name: string
+  kind: 'topic' | 'note' | 'other'
 }
 
 export interface ApiUploadResult {
@@ -315,6 +349,8 @@ export interface ApiUploadGalleryResult {
 
 export interface ApiRewriteNoteRequest {
   style: string
+  revision?: string
+  replace_version_id?: string
   provider_id?: string
   model_name?: string
   include_visual?: boolean
@@ -323,6 +359,10 @@ export interface ApiRewriteNoteRequest {
 export interface ApiRewriteNoteResponse {
   markdown: string
   style: string
+  revision: string
+  active_version_id: string
+  versions: ApiNoteVersion[]
+  version_count: number
 }
 
 export interface ApiPreparedSheet {
@@ -496,6 +536,7 @@ export interface ApiObsidianExportResult {
 
 export interface ApiObsidianExportRequest {
   note_id?: string
+  revision?: string
   note_ids?: string[]
   group_id?: string
   mindmap_svg?: string
@@ -625,7 +666,7 @@ export const api = {
     }),
   getVisualBatch: () => request<VisualBatchItem[]>('/visual_batch'),
   startVisualBatch: (ids: string[], mode: VisualMode, consent: boolean) => request<VisualBatchItem[]>('/visual_batch', { method: 'POST', body: JSON.stringify({ note_ids: ids, mode, public_upload_consent: consent }) }),
-  getNoteVisual: (id: string, mode: 'keyframes' | 'agent-clips' = 'keyframes') => request<{ status: string; mode?: string; message?: string; model?: string; frame_count?: number; scout_stats?: { detail_requested?: number; detail_reviewed?: number }; markdown?: string; clip_count?: number; selected_duration_seconds?: number; selection_coverage?: number; warnings?: string[]; clips?: Array<{ id: string; start_ms: number; end_ms: number; reasons: string[]; url: string }> }>(`/note_visual/${id}?mode=${mode}`),
+  getNoteVisual: (id: string, mode: 'keyframes' | 'agent-clips' = 'keyframes') => request<{ status: string; mode?: string; message?: string; model?: string; frame_count?: number; scout_stats?: { detail_requested?: number; detail_reviewed?: number; ocr_frames?: number; review_requests?: number }; markdown?: string; clip_count?: number; selected_duration_seconds?: number; selection_coverage?: number; warnings?: string[]; clips?: Array<{ id: string; start_ms: number; end_ms: number; reasons: string[]; url: string }> }>(`/note_visual/${id}?mode=${mode}`),
   analyzeNoteVideo: (id: string, mode: 'keyframes' | 'agent-clips' = 'keyframes', consent = false) => request<{ status: string }>(`/note_visual/${id}`, { method: 'POST', body: JSON.stringify({ mode, public_upload_consent: consent }) }),
   mergeNoteVisual: (id: string, mode: VisualMode = 'keyframes', options?: { provider_id?: string; model_name?: string }) =>
     request<{ markdown: string }>(`/note_visual/${id}/merge`, { method: 'POST', body: JSON.stringify({ mode, ...options }) }),
@@ -652,9 +693,18 @@ export const api = {
     if (params?.page) search.set('page', String(params.page))
     if (params?.page_size) search.set('page_size', String(params.page_size))
     const suffix = search.toString() ? `?${search.toString()}` : ''
-    return request<{ items: ApiNote[]; total: number; page: number; page_size: number }>(`/notes${suffix}`)
+    return request<{ items: ApiNote[]; total: number; page: number; page_size: number; task_limits?: TaskLimits }>(`/notes${suffix}`)
   },
   getNote: (id: string) => request<ApiNote>(`/notes/${id}`),
+  activateNoteVersion: (id: string, version: string, revision: string) =>
+    request<ApiRewriteNoteResponse>(`/notes/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}/activate?revision=${revision}`, { method: 'POST' }),
+  saveNoteVersion: (id: string, version: string, revision: string, markdown: string) =>
+    request<ApiRewriteNoteResponse>(`/notes/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ revision, markdown }),
+    }),
+  deleteNoteVersion: (id: string, version: string, revision: string) =>
+    request<ApiRewriteNoteResponse>(`/notes/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}?revision=${revision}`, { method: 'DELETE' }),
   rewriteNoteStyle: (id: string, payload: ApiRewriteNoteRequest) =>
     request<ApiRewriteNoteResponse>(`/notes/${encodeURIComponent(id)}/rewrite`, {
       method: 'POST',
@@ -744,7 +794,7 @@ export const api = {
     body: JSON.stringify(payload),
   }),
 
-  listMedia: () => request<{ items: ApiMedia[]; count: number; total_size: number }>('/media'),
+  listMedia: () => request<{ items: ApiMedia[]; folders: ApiMediaFolder[]; count: number; total_size: number }>('/media'),
   uploadLocalMedia: async (file: File): Promise<ApiUploadResult> => {
     const form = new FormData()
     form.append('file', file)
@@ -780,9 +830,10 @@ export const api = {
     request<ApiMediaDownloadStart>('/media/download', { method: 'POST', body: JSON.stringify(payload) }),
   listMediaDownloads: () => request<ApiMediaDownloadJob[]>('/media/downloads'),
   getMediaDownload: (jobId: string) => request<ApiMediaDownloadJob>(`/media/download/${encodeURIComponent(jobId)}`),
-  deleteMedia: (path: string) =>
-    request<{ freed: number }>(`/media/${path.split('/').map(encodeURIComponent).join('/')}`, { method: 'DELETE' }),
-  cleanMedia: () => request<{ deleted: number; freed: number }>('/media', { method: 'DELETE' }),
+  deleteMediaFiles: (tokens: string[]) =>
+    request<{ deleted: number; freed: number; skipped: number }>('/media/batch-delete', {
+      method: 'POST', body: JSON.stringify({ tokens }),
+    }),
 
   getAgentStatus: () => request<ApiAgentStatus>('/agent/status'),
   listAgentAudit: (limit = 50) =>

@@ -22,6 +22,9 @@ from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import quote, unquote
 
 from app.db import library_dao
+from app.services.note_style_manager import NoteStyleConfigManager
+from app.services.note_versions import check_revision
+from app.utils.note_helper import latest_markdown
 from app.utils.path_helper import PROJECT_ROOT, get_data_dir
 
 _LOCK = threading.Lock()
@@ -467,14 +470,24 @@ class ObsidianManager:
         cfg: Dict[str, Any],
         mindmap_svg: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
-        raw_md = str(note.get("markdown") or "").strip()
+        raw_md = latest_markdown(note.get("markdown")).strip()
         if not raw_md:
             return None
 
         note_id = str(note.get("id") or "note").strip()
         short_id = re.sub(r"[^a-zA-Z0-9_-]", "", note_id)[:8] or "note"
         title = clean_export_title(note.get("title") or note_id)
-        safe_title = sanitize_filename(title, fallback=short_id)
+        asset_dir = f"{cfg['assets_dir'] or 'assets'}/{short_id}"
+        version_id = note.get("active_version_id")
+        suffix = ""
+        # 删除原稿后，剩下的改写稿仍须沿用自己的文件名和附件目录。
+        if version_id and version_id != "original":
+            styles = NoteStyleConfigManager().list_all()["all"]
+            label = next((s["label"] for s in styles if s["value"] == note.get("style")), "版本")
+            key = sanitize_filename(version_id, max_len=24)
+            suffix = f"-{sanitize_filename(label.removesuffix('（推荐）'), max_len=32)}-{key}"
+            asset_dir += f"-{key}"
+        safe_title = sanitize_filename(title, fallback=short_id, max_len=110 - len(suffix)) + suffix
 
         group_id = note.get("group_id")
         group_name = group_map.get(str(group_id)) if group_id else None
@@ -489,7 +502,6 @@ class ObsidianManager:
         body = _FRONTMATTER_RE.sub("", raw_md).strip()
         source_url = _extract_source_url(note, body)
 
-        assets_folder_name = cfg["assets_dir"] or "assets"
         copied_assets: List[Tuple[str, Optional[Path], Optional[bytes]]] = []
         used_asset_names: Dict[str, str] = {}
 
@@ -511,11 +523,11 @@ class ObsidianManager:
                     candidate_name = f"{raw_name}_{idx}{suffix}"
                     idx += 1
                 used_asset_names[key] = candidate_name
-                rel_asset_posix = f"{assets_folder_name}/{short_id}/{candidate_name}"
+                rel_asset_posix = f"{asset_dir}/{candidate_name}"
                 copied_assets.append((rel_asset_posix, local_img, None))
             else:
                 candidate_name = used_asset_names[key]
-                rel_asset_posix = f"{assets_folder_name}/{short_id}/{candidate_name}"
+                rel_asset_posix = f"{asset_dir}/{candidate_name}"
 
             if cfg["link_style"] == "wikilink":
                 vault_rel_prefix = "/".join(rel_dir_parts + [rel_asset_posix]) if rel_dir_parts else rel_asset_posix
@@ -529,7 +541,7 @@ class ObsidianManager:
 
         if mindmap_svg and mindmap_svg.strip().startswith("<svg"):
             svg_name = f"{safe_title}-思维导图.svg"
-            rel_svg_posix = f"{assets_folder_name}/{short_id}/{svg_name}"
+            rel_svg_posix = f"{asset_dir}/{svg_name}"
             copied_assets.append((rel_svg_posix, None, mindmap_svg.encode("utf-8")))
             if cfg["link_style"] == "wikilink":
                 vault_svg_path = "/".join(rel_dir_parts + [rel_svg_posix]) if rel_dir_parts else rel_svg_posix
@@ -561,6 +573,7 @@ class ObsidianManager:
             "short_id": short_id,
             "title": title,
             "safe_title": safe_title,
+            "bundle_title": sanitize_filename(title, max_len=80 - len(suffix)) + suffix,
             "rel_dir_parts": rel_dir_parts,
             "markdown": final_markdown,
             "assets": copied_assets,
@@ -572,11 +585,18 @@ class ObsidianManager:
         note_id: Optional[str] = None,
         note_ids: Optional[List[str]] = None,
         group_id: Optional[str] = None,
+        revision: Optional[str] = None,
+        plain_only: bool = False,
     ) -> List[Dict[str, Any]]:
         if note_id and note_id.strip():
             single = library_dao.get_note(note_id.strip())
             if not single:
                 raise LookupError("笔记不存在")
+            if revision is not None:
+                check_revision(single, revision)
+            if plain_only and single.get("markdown"):
+                body = re.sub(r"^[ \t]*!\[[^\]]*\]\(\s*/media/vision/[^)]+\)[ \t]*$", "", latest_markdown(single["markdown"]), flags=re.I | re.M)
+                single = {**single, "markdown": re.sub(r"\n{3,}", "\n\n", body).strip()}
             return [single]
 
         if note_ids:
@@ -621,7 +641,8 @@ class ObsidianManager:
         note_ids: Optional[List[str]] = None,
         group_id: Optional[str] = None,
         mindmap_svg: Optional[str] = None,
-        markdown_override: Optional[str] = None,
+        revision: Optional[str] = None,
+        plain_only: bool = False,
         discover_fn=discover_obsidian_vaults,
     ) -> Dict[str, Any]:
         payload = self.get_config_payload(discover_fn=discover_fn)
@@ -632,12 +653,11 @@ class ObsidianManager:
         vault_root = validate_vault_directory(payload["vault_path"])
         vault_name = vault_root.name or str(vault_root)
 
-        notes = self._collect_target_notes(note_id=note_id, note_ids=note_ids, group_id=group_id)
+        notes = self._collect_target_notes(
+            note_id=note_id, note_ids=note_ids, group_id=group_id, revision=revision, plain_only=plain_only,
+        )
         if not notes:
             raise ValueError("没有找到可导入的笔记")
-
-        if markdown_override and len(notes) == 1:
-            notes = [{**notes[0], "markdown": markdown_override}]
 
         group_map = {str(g["id"]): str(g["name"]) for g in library_dao.list_groups()}
 
@@ -744,16 +764,17 @@ class ObsidianManager:
         note_ids: Optional[List[str]] = None,
         group_id: Optional[str] = None,
         mindmap_svg: Optional[str] = None,
-        markdown_override: Optional[str] = None,
+        revision: Optional[str] = None,
+        plain_only: bool = False,
     ) -> Tuple[io.BytesIO, str]:
         with _LOCK:
             cfg = self._read_unlocked()
 
-        notes = self._collect_target_notes(note_id=note_id, note_ids=note_ids, group_id=group_id)
+        notes = self._collect_target_notes(
+            note_id=note_id, note_ids=note_ids, group_id=group_id, revision=revision, plain_only=plain_only,
+        )
         if not notes:
             raise ValueError("没有找到可导出的笔记")
-        if markdown_override and len(notes) == 1:
-            notes = [{**notes[0], "markdown": markdown_override}]
 
         group_map = {str(g["id"]): str(g["name"]) for g in library_dao.list_groups()}
 
@@ -797,8 +818,7 @@ class ObsidianManager:
 
         buf.seek(0)
         if len(notes) == 1:
-            bundle_title = sanitize_filename(clean_export_title(notes[0].get("title") or "笔记"), max_len=80)
-            zip_filename = f"{bundle_title}-Obsidian包.zip"
+            zip_filename = f"{artifact['bundle_title']}-Obsidian包.zip"
         elif group_id and group_id in group_map:
             zip_filename = f"{sanitize_filename(group_map[group_id], max_len=60)}-Obsidian专题包.zip"
         else:

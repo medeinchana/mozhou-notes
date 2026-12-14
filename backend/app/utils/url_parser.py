@@ -92,7 +92,11 @@ def resolve_video_source(url: str, platform: str) -> tuple[str, Optional[str]]:
         if not target:
             raise ValueError("电脑未能展开 B 站短链，请重试或粘贴视频页地址。")
         url = normalize_video_url(target)
-    return url, extract_video_id(url, platform)
+    video_id = extract_video_id(url, platform)
+    # 合集、单条及手机投递都按具体分集占位，不能把整套课程标成已添加。
+    if platform == "bilibili" and video_id and (page := extract_bilibili_p_number(url)):
+        video_id = f"{video_id}_p{page}"
+    return url, video_id
 
 
 def extract_bilibili_p_number(url: str) -> Optional[int]:

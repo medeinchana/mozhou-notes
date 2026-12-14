@@ -692,8 +692,7 @@ def test_fastapi_prepare_prepared_commit_and_illustrate_endpoints(isolated_env, 
     analyze_calls: List[tuple] = []
 
     def _fake_analyze(video, task_id, mode="keyframes", transcript=None, caption="", public_upload_consent=False, course_detail=False):
-        if mode == "agent-clips":
-            assert public_upload_consent is True
+        assert mode == "keyframes" and not public_upload_consent
         analyze_calls.append((str(video), task_id, mode, course_detail))
         vdir = visual_analysis._directory(task_id, mode)
         res = {
@@ -709,9 +708,6 @@ def test_fastapi_prepare_prepared_commit_and_illustrate_endpoints(isolated_env, 
                 }
             ],
         }
-        if mode == "agent-clips":
-            res["markdown"] = "自动选段：运行并显示计算结果"
-            res["frames"] = []
         (vdir / "result.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
         (vdir / "state.json").write_text(json.dumps(res, ensure_ascii=False), encoding="utf-8")
         return res
@@ -759,15 +755,13 @@ def test_fastapi_prepare_prepared_commit_and_illustrate_endpoints(isolated_env, 
     assert len(analyze_calls) == 1
     assert r_ill_cached.json()["data"]["style"] == "feynman"
 
-    # An explicit mode must use only that mode's evidence, and fresh public uploads need consent.
-    req = {"mode": "agent-clips", "style": "skill", "provider_id": "deepseek", "model_name": "deepseek-v4.1-flash"}
-    blocked = client.post(f"/api/notes/{tid2}/illustrate", json=req).json()
-    assert blocked["code"] == 400 and "同意" in blocked["msg"]
-    assert len(analyze_calls) == 1
-    allowed = client.post(f"/api/notes/{tid2}/illustrate", json={**req, "public_upload_consent": True}).json()
-    assert allowed["code"] == 0 and analyze_calls[-1][2] == "agent-clips"
-    assert "自动选段：运行并显示计算结果" in captured_sources[-1].extras
-    assert "展示损失函数下降曲线" not in captured_sources[-1].extras
+    # Legacy clients cannot re-enable the old public upload path.
+    for consent in (False, True):
+        req = {"mode": "agent-clips", "public_upload_consent": consent, "style": "skill",
+               "provider_id": "deepseek", "model_name": "deepseek-v4.1-flash"}
+        blocked = client.post(f"/api/notes/{tid2}/illustrate", json=req).json()
+        assert blocked["code"] == 400 and "停用" in blocked["msg"]
+        assert len(analyze_calls) == 1
 
     # 5. Synchronous POST /api/notes/prepare (async_mode=False, illustrated=False)
     r_sync = client.post(

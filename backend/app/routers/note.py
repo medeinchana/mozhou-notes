@@ -18,7 +18,7 @@ from app.enmus.note_enums import DownloadQuality
 from app.exceptions.note import NoteError
 from app.db.library_dao import delete_by_source, get_note, get_note_metadata, set_note_status, upsert_note, upsert_notes
 from app.services.note import NoteGenerator, infer_initial_content_kind, is_known_gallery_or_article_url, logger
-from app.services.task_serial_executor import MAX_TASK_WORKERS, task_serial_executor
+from app.services.task_serial_executor import DEFAULT_BATCH_CONCURRENCY, MAX_TASK_WORKERS, task_serial_executor
 from app.services.task_status import update_status
 from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import parse_for_response
@@ -175,7 +175,7 @@ class BatchRequest(BaseModel):
     style: Optional[str] = "detailed"
     format: Optional[list] = []
     group_id: Optional[str] = None
-    batch_concurrency: int = Field(default=MAX_TASK_WORKERS, ge=1, le=MAX_TASK_WORKERS)
+    batch_concurrency: int = Field(default=DEFAULT_BATCH_CONCURRENCY, ge=1, le=MAX_TASK_WORKERS)
     image_recognition: bool = False
     visual_mode: Literal['keyframes', 'agent-clips'] = 'keyframes'
     visual_public_upload_consent: bool = False
@@ -416,8 +416,8 @@ def generate_note(data: VideoRequest, background_tasks: BackgroundTasks):
     try:
         initial_kind = infer_initial_content_kind(data.video_url, data.platform)
         if data.image_recognition:
-            if data.visual_mode == 'agent-clips' and not data.visual_public_upload_consent:
-                return R.error(msg='请先同意精选片段的转写发送及 Uguu 公网临时托管。', code=400)
+            if data.visual_mode != 'keyframes':
+                return R.error(msg='自动选段已停用，请使用智能识别。', code=400)
             if initial_kind != 'article':
                 from app.services.visual_analysis import configuration
                 visual_config = configuration()
@@ -534,8 +534,8 @@ def generate_batch(data: BatchRequest, background_tasks: BackgroundTasks):
         return R.error(msg="请选择模型和供应商")
 
     if data.image_recognition:
-        if data.visual_mode == 'agent-clips' and not data.visual_public_upload_consent:
-            return R.error(msg='请先同意精选片段的转写发送及 Uguu 公网临时托管。', code=400)
+        if data.visual_mode != 'keyframes':
+            return R.error(msg='自动选段已停用，请使用智能识别。', code=400)
         from app.services.visual_analysis import configuration
         visual_config = configuration()
         mode_ready = (visual_config.get('mode_ready') or {}).get(data.visual_mode, visual_config.get('ready', False))
@@ -575,13 +575,14 @@ def generate_batch(data: BatchRequest, background_tasks: BackgroundTasks):
     upsert_notes(rows)
     task_ids = [job.task_id for job in jobs]
 
+    concurrency = min(data.batch_concurrency, task_serial_executor.max_workers, len(jobs))
     background_tasks.add_task(
-        task_serial_executor.run_batch, _execute_note_task, ((job,) for job in jobs), data.batch_concurrency,
+        task_serial_executor.run_batch, _execute_note_task, ((job,) for job in jobs), concurrency,
     )
     return R.success({
         "task_ids": task_ids,
         "count": len(task_ids),
-        "concurrency": data.batch_concurrency,
+        "concurrency": concurrency,
     })
 
 
@@ -683,7 +684,7 @@ def get_task_status(task_id: str):
             if not isinstance(data, dict) or not (data.get("markdown") or data.get("transcript")):
                 raise ValueError("invalid result")
             status = TaskStatus.SUCCESS.value
-            result = data
+            result = {key: value for key, value in data.items() if key != "versions"}
         except FileNotFoundError:
             if not status:
                 status = (get_note_metadata(task_id) or {}).get("status")

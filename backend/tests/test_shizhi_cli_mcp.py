@@ -144,11 +144,11 @@ def test_agent_router_status_audit_and_sync(tmp_path, monkeypatch):
     r_status = client.get("/api/agent/status").json()
     assert r_status["code"] == 0
     data = r_status["data"]
-    assert data["cli_command"] == "shizhi"
+    assert data["cli_command"] == "mozhou"
     assert data["cli_installed"] is False
     assert data["agy_skill_installed"] is False
     assert data["codex_skill_installed"] is False
-    assert data["mcp_command"] == "shizhi mcp --stdio"
+    assert data["mcp_command"] == "mozhou mcp --stdio"
     assert data["delete_disabled"] is True
     assert data["secrets_protected"] is True
     assert "transcribe" in data["capabilities"]
@@ -191,9 +191,9 @@ def test_installer_writes_shims_and_skills_without_gemini_duplicate(tmp_path):
 
     cmd_path = tmp_path / ".local" / "bin" / "shizhi.cmd"
     sh_path = tmp_path / ".local" / "bin" / "shizhi"
-    agy_path = tmp_path / ".agents" / "skills" / "shizhi" / "SKILL.md"
-    codex_path = tmp_path / ".codex" / "skills" / "shizhi" / "SKILL.md"
-    gemini_dup = tmp_path / ".gemini" / "config" / "skills" / "shizhi" / "SKILL.md"
+    agy_path = tmp_path / ".agents" / "skills" / "mozhou-notes" / "SKILL.md"
+    codex_path = tmp_path / ".codex" / "skills" / "mozhou-notes" / "SKILL.md"
+    gemini_dup = tmp_path / ".gemini" / "config" / "skills" / "mozhou-notes" / "SKILL.md"
 
     assert cmd_path.is_file()
     assert sh_path.is_file()
@@ -211,7 +211,14 @@ def test_installer_writes_shims_and_skills_without_gemini_duplicate(tmp_path):
 
     skill_text = agy_path.read_text(encoding="utf-8")
     assert skill_text.startswith("---\n")
-    assert "name: shizhi" in skill_text
+    assert "name: mozhou-notes" in skill_text
+    assert "拾知小屋" not in skill_text
+    assert "mozhou prepare" in skill_text and "mozhou commit" in skill_text
+    for path in (agy_path, codex_path):
+        assert "墨舟笔记" in (path.parent / "agents" / "openai.yaml").read_text(encoding="utf8")
+        assert not (path.parent.parent / "shizhi" / "SKILL.md").exists()
+    assert (cmd_path.parent / "mozhou.cmd").read_bytes() == cmd_path.read_bytes()
+    assert (sh_path.parent / "mozhou").read_bytes() == sh_path.read_bytes()
     assert codex_path.read_text(encoding="utf-8") == skill_text
 
     status = installer.check_install_status(home_dir=tmp_path)
@@ -434,10 +441,10 @@ def test_cli_online_mocked_http_flows(tmp_path, monkeypatch, capsys):
     assert vis_out["vision"]["status"] == "done"
     assert vis_out["merged"]["markdown"] == "# 融合后主笔记"
 
-    # 4. Vision agent-clips without --consent MUST fail cleanly
+    # 4. Retired video upload mode must fail before any request
     assert cli_main(["vision", "task-123", "--mode", "agent-clips", "--json"], client=client) == 1
     vis_err = json.loads(capsys.readouterr().out)
-    assert vis_err["ok"] is False and "consent" in vis_err["error"]
+    assert vis_err["ok"] is False and "已停用" in vis_err["error"]
 
     # 5. Rewrite & Ask
     assert cli_main(["rewrite", "task-123", "--style", "费曼讲解", "--no-visual", "--json"], client=client) == 0
@@ -687,7 +694,7 @@ def test_mcp_server_newline_jsonrpc_and_zero_delete_tools(tmp_path, monkeypatch)
     assert [m["id"] for m in lines] == [1, 2, 3, 4, 5, 6]
 
     assert lines[0]["result"]["protocolVersion"] == "2024-11-05"
-    assert lines[0]["result"]["serverInfo"]["name"] == "shizhi"
+    assert lines[0]["result"]["serverInfo"]["name"] == "mozhou"
     assert lines[1]["result"] == {}
 
     tools = lines[2]["result"]["tools"]

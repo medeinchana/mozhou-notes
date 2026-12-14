@@ -11,6 +11,7 @@ _VIDEO_TASK_COLUMNS = {
     "duration": "INTEGER DEFAULT 0",
     "cover_url": "VARCHAR",
     "status": "VARCHAR DEFAULT 'SUCCESS'",
+    "version_count": "INTEGER DEFAULT 1",
     "updated_at": "DATETIME",
 }
 

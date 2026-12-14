@@ -10,7 +10,7 @@ import threading
 from typing import Any, Dict, List, Optional
 import uuid
 
-from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, STYLE_PROMPTS
+from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, STYLE_PROMPTS, builtin_style_prompt
 
 DEFAULT_STYLE_ID = "detailed"
 DEFAULT_CONFIG_PATH = "config/note_styles.json"
@@ -69,7 +69,7 @@ def _format_builtin_item(item: Dict[str, str]) -> Dict[str, Any]:
         "label": item["label"],
         "description": item["description"],
         "category": item["category"],
-        "prompt": item["prompt"],
+        "prompt": builtin_style_prompt(item["value"]),
         "builtin": True,
     }
 
@@ -275,7 +275,7 @@ class NoteStyleConfigManager:
         if not cleaned:
             return ""
         if cleaned in STYLE_PROMPTS:
-            return STYLE_PROMPTS[cleaned]
+            return builtin_style_prompt(cleaned)
         with _LOCK:
             data = self._read_raw()
             for item in data["custom_styles"]:

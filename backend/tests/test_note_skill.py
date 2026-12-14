@@ -16,6 +16,7 @@ from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, STYLE_PROMPTS
 from app.gpt.universal_gpt import UniversalGPT
 from app.models.gpt_model import GPTSource
 from app.models.transcriber_model import TranscriptSegment
+from app.services import agent_workflow, note as note_service
 from app.services.agent_workflow import _resolve_style_and_prompt
 from app.services.note_style_manager import (
     DEFAULT_STYLE_ID,
@@ -26,18 +27,37 @@ from app.services.note_style_manager import (
 )
 
 
-def test_note_skill_uses_langgpt_structure():
+def test_course_style_matches_catalog_agent_and_writer(tmp_path, monkeypatch):
+    monkeypatch.setenv("NOTE_STYLES_CONFIG_PATH", str(tmp_path / "styles.json"))
     skill = load_note_skill()
-    assert "# Role:" in skill
-    assert "## Profile" in skill
-    assert "## Goal" in skill
-    assert "## Skills" in skill
-    assert "## Rules" in skill
-    assert "## Workflow" in skill
-    assert "## Output Template" in skill
-    assert "Version: 4.0" in skill
-    assert "/media/vision/" in skill
-    assert "总而言之" in skill
+    course = next(s for s in NoteStyleConfigManager().list_all()["builtin"] if s["value"] == "skill")
+    assert course["label"] == "墨舟课程笔记"
+    assert "哔站拾课" not in skill and "拾知小屋" not in skill
+    assert "/media/vision/" in skill and "合上视频练一遍" in skill
+    assert course["prompt"].count(skill) == 1
+    assert _resolve_style_and_prompt(course["label"]) == ("skill", course["prompt"])
+    assert _resolve_style_and_prompt("课程笔记（Skill）") == ("skill", course["prompt"])
+    assert get_style_format("skill") == course["prompt"]
+
+
+def test_course_rules_reach_merge_and_invalidate_previous_checkpoint(tmp_path, monkeypatch):
+    from app.gpt import style_prompts
+
+    monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path))
+    rules = tmp_path / "SKILL.md"
+    rules.write_text("自定义课程规则 v1", encoding="utf8")
+    monkeypatch.setattr(style_prompts, "SKILL_PATH", rules)
+    source = GPTSource(segment=[], title="课堂", tags="", style="skill", checkpoint_key="course")
+    gpt = UniversalGPT(None, model="offline")
+    signature = gpt._build_source_signature(source)
+    gpt._save_checkpoint("course", signature, ["推导", "课堂代码"], "merge")
+    monkeypatch.setattr(gpt, "_completion_text", lambda messages: messages[0]["content"])
+    merged = gpt.summarize(source)
+    assert merged.count("自定义课程规则 v1") == 1
+    rules.write_text("自定义课程规则 v2", encoding="utf8")
+    assert gpt._build_source_signature(source) != signature
+    assert "自定义课程规则 v2" in get_style_format("skill")
+    assert "自定义课程规则" not in get_style_format("feynman")
 
 
 def test_note_skill_is_injected_only_when_selected():
@@ -80,7 +100,7 @@ def test_original_bilinote_style_mapping_is_restored():
     assert STYLE_PROMPTS["detailed"].startswith("2. **详细记录**")
     assert STYLE_PROMPTS["academic"].startswith("3. **学术风格**")
     assert STYLE_PROMPTS["tutorial"].startswith("9.**教程笔记**")
-    assert "课程笔记（Skill）" in STYLE_PROMPTS["skill"]
+    assert "墨舟课程笔记" in STYLE_PROMPTS["skill"]
 
 
 def test_builtin_style_catalog_has_all_13_distinct_modern_styles():
@@ -137,6 +157,8 @@ def test_builtin_style_reaches_agent_and_every_stage_of_long_notes(item, tmp_pat
     monkeypatch.setenv("NOTE_OUTPUT_DIR", str(tmp_path))
     key, prompt = item["value"], item["prompt"]
     assert _resolve_style_and_prompt(item["label"]) == (key, prompt)
+    assert prompt.count("## 核对材料与交稿") == 1
+    assert len(prompt) <= MAX_PROMPT_LENGTH
 
     gpt = UniversalGPT(None, model="offline")
     source = GPTSource(
@@ -159,6 +181,28 @@ def test_builtin_style_reaches_agent_and_every_stage_of_long_notes(item, tmp_pat
     assert "片段1" in requests[-1] and "片段2" in requests[-1]
     assert all(text.count(prompt) == 1 for text in requests)
     assert all("视频笔记生成 Skill" not in text for text in requests)
+
+
+def test_illustrations_follow_style_without_turning_cards_into_long_notes():
+    frames = [{"url": f"/media/vision/example/{i}.jpg", "timestamp_ms": i * 3000} for i in range(1, 8)]
+    gallery = note_service._build_gallery_visual_extras("原图文字", frames, style="minimal")
+    guide = agent_workflow._build_illustration_guide("example", "minimal", True, 2, 7, is_image_post=True)
+    video = note_service._build_illustrated_visual_extras("原帧文字", frames, style="minimal")
+    assert "深度图文笔记" not in gallery + guide
+    assert "4–10" not in video
+    assert "原图文字" in gallery and "原帧文字" in video
+    assert all(f["url"] in video and f["url"] in gallery for f in frames)
+    card = note_service._ensure_illustrated_markdown_has_images(
+        "## 验证结果\n\n还未重跑。", "example", {"frames": frames}, style="minimal",
+    )
+    assert card.count("/media/vision/") == 1
+
+
+def test_course_keeps_original_illustration_rules():
+    frames = [{"url": "/media/vision/example/1.jpg"}]
+    assert "## 核对材料与交稿" not in get_style_format("skill")
+    assert "深度图文笔记" in note_service._build_gallery_visual_extras("原图", frames, style="skill")
+    assert "4–10" in note_service._build_illustrated_visual_extras("原帧", frames, style="skill")
 
 
 def test_resume_merge_uses_selected_template_and_rejects_stale_prompt(tmp_path, monkeypatch):

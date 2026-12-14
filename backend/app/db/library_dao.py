@@ -20,6 +20,7 @@ from app.utils.task_locks import task_submission_lock
 logger = get_logger(__name__)
 
 NOTE_OUTPUT_DIR = Path(os.getenv("NOTE_OUTPUT_DIR", "note_results"))
+GROUP_NAME_LIMIT = 20
 
 
 def _iso(value) -> Optional[str]:
@@ -40,6 +41,7 @@ def _note_dict(task: VideoTask) -> Dict[str, Any]:
         "cover_url": task.cover_url,
         "group_id": task.group_id,
         "status": task.status or "SUCCESS",
+        "version_count": task.version_count or 1,
         "created_at": _iso(task.created_at),
         "updated_at": _iso(task.updated_at),
     }
@@ -70,10 +72,14 @@ def list_groups() -> List[Dict[str, Any]]:
 
 
 def existing_video_ids() -> set:
-    """返回已存在任务的 video_id，用于批量生成时跳过。"""
+    """已完成和仍在队列中的分集跳过，失败或缺失结果的分集允许重新选择。"""
     db = SessionLocal()
     try:
-        return {row[0] for row in db.query(VideoTask.video_id).all() if row[0]}
+        rows = db.query(VideoTask.video_id, VideoTask.task_id, VideoTask.status).filter(
+            VideoTask.platform == "bilibili", VideoTask.status != "FAILED",
+        )
+        missing = _missing_results()
+        return {vid for vid, tid, status in rows if vid and not (status == "SUCCESS" and tid in missing)}
     finally:
         db.close()
 
@@ -82,8 +88,8 @@ def create_group(name: str) -> Dict[str, Any]:
     name = (name or "").strip()
     if not name:
         raise ValueError("分组名不能为空")
-    if len(name) > 20:
-        raise ValueError("分组名最多 20 个字符")
+    if len(name) > GROUP_NAME_LIMIT:
+        raise ValueError(f"分组名最多 {GROUP_NAME_LIMIT} 个字符")
 
     db = SessionLocal()
     try:
@@ -144,6 +150,13 @@ def _unpublished_requests(root: Path, modified_ns: int) -> frozenset[str]:
     return frozenset(key for key in requests if f"{key}.json" not in names)
 
 
+def _missing_results() -> frozenset[str]:
+    try:
+        return _unpublished_requests(NOTE_OUTPUT_DIR, NOTE_OUTPUT_DIR.stat().st_mtime_ns)
+    except OSError:
+        return frozenset()
+
+
 def list_notes(
     q: Optional[str] = None,
     group_id: Optional[str] = None,
@@ -161,12 +174,7 @@ def list_notes(
             query = query.filter(VideoTask.group_id.is_(None))
         elif group_id:
             query = query.filter(VideoTask.group_id == group_id)
-        missing = frozenset()
-        if not status or status in ("SUCCESS", "FAILED"):
-            try:
-                missing = _unpublished_requests(NOTE_OUTPUT_DIR, NOTE_OUTPUT_DIR.stat().st_mtime_ns)
-            except OSError:
-                pass
+        missing = _missing_results() if not status or status in ("SUCCESS", "FAILED") else frozenset()
         if missing and status == "SUCCESS":
             query = query.filter(VideoTask.status == status, VideoTask.task_id.notin_(missing))
         elif missing and status == "FAILED":
@@ -204,6 +212,12 @@ def get_note_metadata(task_id: str) -> Optional[Dict[str, Any]]:
         db.close()
 
 
+def get_batch_metadata(task_ids: List[str]) -> Dict[str, Dict[str, Any]]:
+    with SessionLocal() as db:
+        rows = db.query(VideoTask).filter(VideoTask.task_id.in_(task_ids))
+        return {row.task_id: _note_dict(row) for row in rows}
+
+
 def read_result(task_id: str, *, for_response: bool = False) -> dict:
     result_path = NOTE_OUTPUT_DIR / f"{task_id}.json"
     try:
@@ -220,15 +234,22 @@ def read_result(task_id: str, *, for_response: bool = False) -> dict:
 def get_note(task_id: str, *, for_response: bool = False) -> Optional[Dict[str, Any]]:
     data = get_note_metadata(task_id)
     if data and (content := read_result(task_id, for_response=for_response)):
+        from app.services.note_versions import version_info
         data.update(
-            markdown=content.get("markdown", ""),
+            **version_info(NOTE_OUTPUT_DIR / f"{task_id}.json", content),
             transcript=content.get("transcript", {}),
             audio_meta=content.get("audio_meta", {}),
-            style=content.get("style"),
         )
+        if not for_response and isinstance(content.get("markdown"), list):
+            data["markdown"] = content["markdown"]
     elif data and data["status"] == "SUCCESS" and (NOTE_OUTPUT_DIR / f"{task_id}.request.json").is_file():
         data["status"] = "FAILED"
     return data
+
+
+def set_version_count(task_id: str, count: int) -> None:
+    with SessionLocal.begin() as db:
+        db.query(VideoTask).filter_by(task_id=task_id).update({VideoTask.version_count: count})
 
 
 def update_note_media(task_id: str, fields: Dict[str, Any]) -> None:

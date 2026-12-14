@@ -50,8 +50,8 @@ def _json_parent() -> argparse.ArgumentParser:
 def build_parser() -> argparse.ArgumentParser:
     common = _json_parent()
     parser = argparse.ArgumentParser(
-        prog="shizhi",
-        description="拾知小屋（ShizhiHouse）全局学习工作流 CLI 与 Stdio MCP 服务",
+        prog="mozhou",
+        description="墨舟笔记全局学习工作流 CLI 与 Stdio MCP 服务",
     )
     parser.add_argument(
         "--json",
@@ -64,14 +64,14 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     # open
-    p_open = sub.add_parser("open", parents=[common], help="启动或连接拾知小屋前后端并在浏览器打开")
+    p_open = sub.add_parser("open", parents=[common], help="启动或连接墨舟笔记前后端并在浏览器打开")
     p_open.add_argument("--no-browser", action="store_true", help="仅拉起服务，不自动打开浏览器")
 
     # status
     sub.add_parser("status", parents=[common], help="查看后端连通性、转写引擎与全局安装状态")
 
     # skill
-    sub.add_parser("skill", parents=[common], help="打印拾知小屋全局 SKILL.md 规范全文")
+    sub.add_parser("skill", parents=[common], help="打印墨舟笔记全局 SKILL.md 规范全文")
 
     # prepare
     p_prep = sub.add_parser(
@@ -116,11 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_note.add_argument("--vision", action="store_true", help="同步启用画面识别")
     p_note.add_argument(
         "--vision-mode",
-        choices=("keyframes", "agent-clips"),
+        metavar="keyframes",
         default="keyframes",
         help="画面识别模式（默认 keyframes）",
     )
-    p_note.add_argument("--consent", action="store_true", help="确认同意 agent-clips 公网临时托管")
+    p_note.add_argument("--consent", action="store_true", help=argparse.SUPPRESS)
     p_note.add_argument("--group", default=None, help="目标分组名或分组 ID（不存在时自动创建）")
     p_note.add_argument("--model", default=None, help="指定模型名（默认优先 deepseek-v4.1-flash）")
     p_note.add_argument("--wait", action="store_true", help="轮询等待笔记生成完成")
@@ -145,14 +145,14 @@ def build_parser() -> argparse.ArgumentParser:
     # vision
     p_vis = sub.add_parser("vision", parents=[common], help="对已有笔记触发画面识别并可选融合回主笔记")
     p_vis.add_argument("note_id", help="笔记 task_id")
-    p_vis.add_argument("--mode", choices=("keyframes", "agent-clips"), default="keyframes", help="画面识别模式")
-    p_vis.add_argument("--consent", action="store_true", help="确认同意 agent-clips 公网临时托管")
+    p_vis.add_argument("--mode", metavar="keyframes", default="keyframes", help="画面识别模式")
+    p_vis.add_argument("--consent", action="store_true", help=argparse.SUPPRESS)
     p_vis.add_argument("--merge", action="store_true", help="识别完成后融合更新至主笔记")
     p_vis.add_argument("--wait", action="store_true", help="等待画面识别完成")
     p_vis.add_argument("--timeout", type=int, default=600, help="等待超时秒数（默认 600）")
 
     # rewrite
-    p_rw = sub.add_parser("rewrite", parents=[common], help="按指定风格重写已有笔记")
+    p_rw = sub.add_parser("rewrite", parents=[common], help="新增指定风格的笔记版本，已生成的风格直接切换")
     p_rw.add_argument("note_id", help="笔记 task_id")
     p_rw.add_argument("--style", required=True, help="目标笔记风格标识或名称")
     p_rw.add_argument("--no-visual", action="store_true", help="重写时不包含画面识别内容")
@@ -225,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("--out", required=True, help="输出文件路径（.md 或 .zip）")
 
     # install-skills
-    sub.add_parser("install-skills", parents=[common], help="重新安装 shizhi 全局命令与 agy / codex Skill")
+    sub.add_parser("install-skills", parents=[common], help="重新安装 mozhou 全局命令与 agy / codex Skill")
 
     # mcp
     p_mcp = sub.add_parser("mcp", parents=[common], help="启动 Stdio MCP Server")
@@ -237,7 +237,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _format_human(command: str, data: Any) -> str:
     if command == "status" and isinstance(data, dict):
         lines = [
-            f"ShizhiHouse ({data.get('mode', 'offline')}) | Backend: {data.get('backend_url')}",
+            f"墨舟笔记 ({data.get('mode', 'offline')}) | Backend: {data.get('backend_url')}",
             f"CLI: {'ready' if data.get('cli_installed') else 'missing'} ({data.get('cli_path')})",
             f"Antigravity Skill: {'ready' if data.get('agy_skill_installed') else 'missing'} ({data.get('agy_skill_path')})",
             f"Codex Skill: {'ready' if data.get('codex_skill_installed') else 'missing'} ({data.get('codex_skill_path')})",
@@ -259,7 +259,7 @@ def _format_human(command: str, data: Any) -> str:
 
     if command == "open" and isinstance(data, dict):
         return (
-            f"ShizhiHouse [{data.get('mode')}] backend={data.get('backend_url')} "
+            f"墨舟笔记 [{data.get('mode')}] backend={data.get('backend_url')} "
             f"frontend={data.get('frontend_url') or 'desktop'} "
             f"browser_opened={data.get('browser_opened')}"
         )
@@ -607,7 +607,7 @@ def _dispatch(args: argparse.Namespace, client: ShizhiClient) -> Tuple[str, str,
         raise ShizhiClientError("请提供 <note_id> 或 --group <分组名或ID>")
 
     if cmd == "install-skills":
-        return "install-skills", "shizhi CLI + agy/codex Skill", client.install_skills()
+        return "install-skills", "mozhou CLI + agy/codex Skill", client.install_skills()
 
     raise ShizhiClientError(f"未知命令：{cmd}")
 
@@ -629,7 +629,7 @@ def main(
 
     if args.command == "mcp":
         if not args.stdio:
-            sys.stderr.write("请使用 `shizhi mcp --stdio` 启动 Stdio MCP Server。\n")
+            sys.stderr.write("请使用 `mozhou mcp --stdio` 启动 Stdio MCP Server。\n")
             return 2
         from app.cli.mcp_server import run_stdio_server
 

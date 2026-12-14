@@ -1,8 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { useRoute } from 'vue-router'
 import { ArrowRight, CheckCircle2, LoaderCircle, Sparkles } from 'lucide-vue-next'
-import { api, type ApiVisualConfig, type VisualMode } from '@/services/api'
+import { api, type ApiVisualConfig } from '@/services/api'
 import { createMarkdownRenderer, handleArticleCodeCopy } from '@/utils/markdown'
 import VisualModePicker from './VisualModePicker.vue'
 
@@ -21,38 +20,35 @@ const merging = ref(false)
 const mergedSuccess = ref('')
 const mergeError = ref('')
 const error = ref('')
-const mode = ref<VisualMode>(useRoute().query.mode === 'agent-clips' ? 'agent-clips' : 'keyframes')
-const uploadConsent = ref(false)
+const mode = 'keyframes'
 const md = createMarkdownRenderer()
 const html = computed(() => md.render(result.value.markdown || ''))
 let timer: number | undefined
 
 const activeModelLabel = computed(() => {
-  if (mode.value === 'agent-clips') return 'LongCat-2.5'
   return config.value?.model || config.value?.model_name || '未配置视觉模型'
 })
 
 const modeReady = computed(() => {
   if (!config.value) return false
-  if (mode.value === 'keyframes') return Boolean(config.value.mode_ready?.keyframes ?? config.value.ready)
-  return Boolean(config.value.mode_ready?.['agent-clips'])
+  return Boolean(config.value.mode_ready?.keyframes ?? config.value.ready)
 })
 
 const modeMissing = computed(() => {
   if (!config.value) return []
-  return config.value.mode_missing?.[mode.value] ?? config.value.missing ?? []
+  return config.value.mode_missing?.[mode] ?? config.value.missing ?? []
 })
 
 async function refresh() {
   const requestedId = props.noteId
-  const requestedMode = mode.value
+  const requestedMode = mode
   try {
     const value = await api.getNoteVisual(requestedId, requestedMode)
-    if (props.noteId !== requestedId || mode.value !== requestedMode) return
+    if (props.noteId !== requestedId) return
     result.value = value
     error.value = ''
   } catch (cause) {
-    if (props.noteId === requestedId && mode.value === requestedMode) {
+    if (props.noteId === requestedId) {
       error.value = cause instanceof Error ? cause.message : String(cause)
     }
   }
@@ -76,20 +72,18 @@ async function load() {
 async function analyze() {
   if (busy.value || active.value) return
   const requestedId = props.noteId
-  const requestedMode = mode.value
-  if (requestedMode === 'agent-clips' && !uploadConsent.value) return
+  const requestedMode = mode
   busy.value = true
   error.value = ''
   mergedSuccess.value = ''
   mergeError.value = ''
   try {
-    const job = await api.analyzeNoteVideo(requestedId, requestedMode, uploadConsent.value)
-    if (props.noteId !== requestedId || mode.value !== requestedMode) return
-    uploadConsent.value = false
+    const job = await api.analyzeNoteVideo(requestedId, requestedMode)
+    if (props.noteId !== requestedId) return
     result.value = { status: job.status, mode: requestedMode }
     await refresh()
   } catch (cause) {
-    if (props.noteId === requestedId && mode.value === requestedMode) {
+    if (props.noteId === requestedId) {
       error.value = cause instanceof Error ? cause.message : String(cause)
     }
   } finally {
@@ -103,7 +97,7 @@ async function mergeIntoNote() {
   mergeError.value = ''
   mergedSuccess.value = ''
   try {
-    const response = await api.mergeNoteVisual(props.noteId, mode.value)
+    const response = await api.mergeNoteVisual(props.noteId, mode)
     emit('merged', response.markdown || '')
     mergedSuccess.value = '已融合画面识别要点与关键帧截图，主笔记和 AI 问答向量索引已同步更新。'
   } catch (cause) {
@@ -120,13 +114,6 @@ onMounted(() => {
   }, 3000)
 })
 watch(() => props.noteId, () => {
-  uploadConsent.value = false
-  void load()
-})
-watch(mode, () => {
-  error.value = ''
-  mergedSuccess.value = ''
-  mergeError.value = ''
   void load()
 })
 onUnmounted(() => {
@@ -139,8 +126,6 @@ onUnmounted(() => {
     <div class="rounded-xl border border-line bg-paper/75 p-5 space-y-3.5">
       <h2 class="text-[17px] font-semibold text-ink">画面识别</h2>
       <VisualModePicker
-        v-model="mode"
-        v-model:consent="uploadConsent"
         label="已有视频识别方式"
         :config="config"
         :model-name="activeModelLabel"
@@ -157,7 +142,7 @@ onUnmounted(() => {
       <div v-else class="flex flex-wrap items-center gap-2.5 pt-1">
         <button
           type="button"
-          :disabled="busy || !modeReady || active || (mode === 'agent-clips' && !uploadConsent)"
+          :disabled="busy || !modeReady || active"
           class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-xs font-medium text-white disabled:opacity-50"
           @click="analyze"
         >
@@ -188,18 +173,13 @@ onUnmounted(() => {
       <div v-if="result.status === 'done'" class="space-y-2 rounded-xl border border-line bg-surface-2/60 p-4 text-xs">
         <p class="font-medium text-accent" role="status">
           {{
-            mode === 'agent-clips'
-              ? `已自动分析 ${result.clip_count ?? 0} 段 · 共 ${result.selected_duration_seconds ?? 0} 秒`
-              : `已识别 ${result.frame_count ?? 0} 帧${result.scout_stats?.detail_requested ? ` · 高清复核 ${result.scout_stats.detail_reviewed ?? 0}/${result.scout_stats.detail_requested} 帧` : ''}`
+            `已识别 ${result.frame_count ?? 0} 帧${result.scout_stats?.detail_requested ? ` · 高清复核 ${result.scout_stats.detail_reviewed ?? 0}/${result.scout_stats.detail_requested} 帧` : ''}`
           }}
           · {{ result.model || activeModelLabel }}
         </p>
         <p class="flex items-center gap-1.5 text-success">
           <CheckCircle2 :size="14" class="shrink-0" />
           <span>AI 问答向量库已自动同步，可在「AI 问答」页签直接就 PPT、公式、板书和画面细节提问。</span>
-        </p>
-        <p v-if="mode === 'agent-clips'" class="text-muted">
-          分析范围约占原视频时长的 {{ Math.round((result.selection_coverage ?? 0) * 100) }}%，片段内动作时间点为模型估计，请结合本地视频预览核对。
         </p>
       </div>
 

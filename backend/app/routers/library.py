@@ -16,13 +16,15 @@ from app.db import library_dao
 from app.enmus.task_status_enums import TaskStatus
 from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import latest_markdown
-from app.services.task_serial_executor import task_serial_executor
+from app.services.task_serial_executor import DEFAULT_BATCH_CONCURRENCY, task_serial_executor
+from app.services.note_versions import check_revision, save_version, version_info
 from app.utils.response import ResponseWrapper as R
-from app.utils.task_locks import has_active_analysis
+from app.utils.task_locks import has_active_analysis, visual_lock
 
 router = APIRouter()
 _visual_batch_lock = threading.Lock()
 _visual_batch: list[dict] = []
+MAX_VISUAL_BATCH = 200
 
 
 class VisualAnalysisRequest(BaseModel):
@@ -31,10 +33,11 @@ class VisualAnalysisRequest(BaseModel):
 
 
 class VisualBatchRequest(VisualAnalysisRequest):
-    note_ids: list[str] = Field(min_length=1, max_length=50)
+    note_ids: list[str] = Field(min_length=1, max_length=MAX_VISUAL_BATCH)
 
 
 class VisualConfigUpdateRequest(BaseModel):
+    keyframe_strategy: Optional[Literal['budget', 'full']] = None
     provider_id: Optional[str] = None
     model_name: Optional[str] = None
     longcat_api_key: Optional[str] = None
@@ -64,6 +67,11 @@ def _reindex_task_safe(task_id: str) -> None:
     refresh_index(task_id)
 
 
+def active_visual_tasks() -> set[str]:
+    with _visual_batch_lock:
+        return {item["id"] for item in _visual_batch if item["status"] in ("queued", "running")}
+
+
 @router.get('/visual_batch')
 def visual_batch_status():
     with _visual_batch_lock:
@@ -79,11 +87,10 @@ def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTas
         find_gallery_images,
         find_video,
         is_vision_model_ready,
-        selection_segments,
     )
 
-    if data.mode == 'agent-clips' and not data.public_upload_consent:
-        return R.error(msg='请先同意精选片段的转写发送和公网临时托管。', code=400)
+    if data.mode != 'keyframes':
+        return R.error(msg='自动选段已停用，请使用智能识别。', code=400)
 
     config = configuration()
     mode_ready = (config.get('mode_ready') or {}).get(data.mode, config.get('ready', False))
@@ -95,48 +102,46 @@ def start_visual_batch(data: VisualBatchRequest, background_tasks: BackgroundTas
             return R.error(msg='已有一批视频正在处理。', code=409)
         items = []
         jobs = []
+        metadata = library_dao.get_batch_metadata(data.note_ids)
         for task_id in dict.fromkeys(data.note_ids):
-            note = library_dao.get_note(task_id)
+            note = metadata.get(task_id)
             item = {'id': task_id, 'title': (note or {}).get('title') or task_id, 'status': 'queued', 'mode': data.mode}
             items.append(item)
             if not note or note.get('status') != 'SUCCESS':
                 item.update(status='skipped', message='请先完成笔记生成。')
                 continue
+            jobs.append((item,))
+        _visual_batch[:] = items
+        snapshot = [item.copy() for item in items]
+
+    def process(item):
+        from app.services.note import merge_visual_into_note
+
+        def skip(message):
+            with _visual_batch_lock:
+                item.update(status='skipped', message=message)
+
+        with _visual_batch_lock:
+            item.update(status='running', message='正在提取并识别关键画面…')
+        try:
+            # 开始处理时再读正文，避免排队时保留整批视频的转写。
+            task_id = item['id']
+            note = library_dao.get_note(task_id)
+            if not note or note.get('status') != 'SUCCESS':
+                return skip('请先完成笔记生成。')
             audio_meta = note.get('audio_meta') or {}
             video = find_video(audio_meta)
             gallery_imgs = [] if video is not None else find_gallery_images(audio_meta)
             if video is None and not gallery_imgs:
-                item.update(status='skipped', message='找不到本地视频或图文缓存。')
-                continue
+                return skip('找不到本地视频或图文缓存。')
             if video is not None and not mode_ready:
-                item.update(status='skipped', message='画面识别缺少配置：' + '、'.join(mode_missing))
-                continue
+                return skip('画面识别缺少配置：' + '、'.join(mode_missing))
             transcript = note.get('transcript')
-            if data.mode == 'agent-clips':
-                if gallery_imgs:
-                    item.update(status='skipped', message='图文帖请使用智能关键帧模式识别。')
-                    continue
-                try:
-                    selection_segments(transcript)
-                except ValueError as error:
-                    item.update(status='skipped', message=str(error))
-                    continue
-            jobs.append((item, video, gallery_imgs, transcript, _course_detail(task_id, note)))
-        _visual_batch[:] = items
-        snapshot = [item.copy() for item in items]
-
-    def process(item, video, gallery_imgs, transcript, course_detail):
-        from app.services.note import merge_visual_into_note
-
-        with _visual_batch_lock:
-            item['status'] = 'running'
-            item['message'] = '正在提取并识别关键画面…'
-        try:
             if gallery_imgs:
                 analyze_gallery(gallery_imgs, item['id'], transcript=transcript, caption=item['title'])
             else:
                 analyze(video, item['id'], data.mode, transcript, item['title'], data.public_upload_consent,
-                        course_detail=course_detail)
+                        course_detail=_course_detail(task_id, note))
             fresh_note = library_dao.get_note(item['id']) or {}
             existing_md = str(fresh_note.get('markdown') or '')
             if f"/media/vision/{item['id']}/" not in existing_md:
@@ -169,6 +174,7 @@ def update_visual_config(data: VisualConfigUpdateRequest):
     from app.services.visual_analysis import configuration
     from app.services.visual_config_manager import VisualConfigManager
     VisualConfigManager().update_config(
+        keyframe_strategy=data.keyframe_strategy,
         provider_id=data.provider_id,
         model_name=data.model_name,
         longcat_api_key=data.longcat_api_key,
@@ -195,7 +201,6 @@ def analyze_note_video(task_id: str, background_tasks: BackgroundTasks, data: Vi
         reserve,
         run_reserved,
         run_reserved_gallery,
-        selection_segments,
     )
     note = library_dao.get_note(task_id)
     if not note or note.get('status') != 'SUCCESS':
@@ -213,13 +218,6 @@ def analyze_note_video(task_id: str, background_tasks: BackgroundTasks, data: Vi
             return R.error(msg='画面识别缺少配置：请先在「设置 → 画面识别」中配置视觉模型。', code=400)
     elif not mode_ready:
         return R.error(msg='画面识别缺少配置：' + '、'.join(mode_missing), code=400)
-    if data.mode == 'agent-clips':
-        if not data.public_upload_consent:
-            return R.error(msg='精选片段需要同意将转写发送到 LongCat，并将含音轨片段上传到 Uguu 公网临时空间（约 3 小时后自动删除）。', code=400)
-        try:
-            selection_segments(note.get('transcript'))
-        except ValueError as error:
-            return R.error(msg=str(error), code=400)
     if video is None and not gallery_imgs:
         return R.error(msg='本地没有这篇笔记的视频或图文缓存。请在工作台生成时启用画面识别以保留媒体。', code=400)
     if not reserve(task_id, data.mode, queued=True):
@@ -306,6 +304,13 @@ class NoteRewriteRequest(BaseModel):
     provider_id: Optional[str] = None
     model_name: Optional[str] = None
     include_visual: bool = True
+    replace_version_id: Optional[str] = None
+    revision: Optional[str] = None
+
+
+class NoteVersionEdit(BaseModel):
+    markdown: str
+    revision: str
 
 
 class NotePrepareRequest(BaseModel):
@@ -397,7 +402,14 @@ def list_notes(
         if mobile:
             from app.services.mobile_sync import add_stamps
             add_stamps(items)
-        return R.success(data={"items": items, "total": total, "page": page, "page_size": page_size})
+        limits = {
+            "concurrency": task_serial_executor.max_workers,
+            "default_concurrency": min(DEFAULT_BATCH_CONCURRENCY, task_serial_executor.max_workers),
+            "visual_batch": MAX_VISUAL_BATCH,
+            "group_name": library_dao.GROUP_NAME_LIMIT,
+        }
+        return R.success(data={"items": items, "total": total, "page": page, "page_size": page_size,
+                               "task_limits": limits})
     except Exception as exc:
         return R.error(msg=exc)
 
@@ -484,6 +496,10 @@ def import_notes(data: NoteImportRequest):
                 "status": item.get("status", "SUCCESS"), "group_id": item.get("group_id"),
             }))
         library_dao.NOTE_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        existing = library_dao.get_batch_metadata([task_id for task_id, _ in records])
+        if any(existing.get(key, {}).get("version_count", 1) > 1 and (row.get("markdown") or row.get("transcript"))
+               for key, row in records):
+            return R.error(msg="导入内容与已有多版本笔记冲突，请换用新的任务编号。", code=409)
         for task_id, item in records:
             if item.get("markdown") or item.get("transcript"):
                 result_path = library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json"
@@ -650,9 +666,7 @@ def _delete_tasks(data: NoteBatchDeleteRequest, *, single: bool = False):
         selected = set(data.task_ids)
         for members in data.delete_groups.values():
             selected.update(members)
-        with _visual_batch_lock:
-            in_batch = any(item["id"] in selected and item["status"] in ("queued", "running") for item in _visual_batch)
-        if in_batch or has_active_analysis(selected):
+        if selected & active_visual_tasks() or has_active_analysis(selected):
             return R.error(msg="所选任务正在配图，请在配图完成后删除。", code=409)
         count = library_dao.delete_notes(data.task_ids, delete_groups=data.delete_groups)
         return R.success(data=None if single else {"deleted": count}, msg="笔记已删除")
@@ -674,6 +688,49 @@ def delete_note(task_id: str):
     return _delete_tasks(NoteBatchDeleteRequest(task_ids=[task_id]), single=True)
 
 
+def _change_version(task_id: str, version_id: str, action: str, revision: str | None, markdown: str = ""):
+    note = library_dao.get_note_metadata(task_id)
+    if not note:
+        return R.error(msg="笔记不存在", code=404)
+    if note["status"] != "SUCCESS" or has_active_analysis({task_id}) or task_id in active_visual_tasks():
+        return R.error(msg="请等当前笔记处理完成后再操作。", code=409)
+    path = library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json"
+    try:
+        data = json.loads(path.read_bytes())
+        info = version_info(path, data)
+        if revision is not None or action != "activate":
+            check_revision(info, revision)
+        if action == "activate":
+            if version_id != info["active_version_id"]:
+                info = save_version(path, data, select=version_id)
+        elif action == "delete":
+            info = save_version(path, data, delete=version_id)
+        else:
+            if version_id != info["active_version_id"]:
+                raise ValueError("只能编辑当前版本，请刷新后重试。")
+            info = save_version(path, data, markdown=markdown)
+        return R.success(data=info)
+    except ValueError as exc:
+        return R.error(msg=str(exc), code=409)
+    except OSError as exc:
+        return R.error(msg=f"无法读写笔记版本：{exc}", code=500)
+
+
+@router.post("/notes/{task_id}/versions/{version_id}/activate")
+def activate_version(task_id: str, version_id: str, revision: Optional[str] = None):
+    return _change_version(task_id, version_id, "activate", revision)
+
+
+@router.patch("/notes/{task_id}/versions/{version_id}")
+def edit_version(task_id: str, version_id: str, data: NoteVersionEdit):
+    return _change_version(task_id, version_id, "edit", data.revision, data.markdown)
+
+
+@router.delete("/notes/{task_id}/versions/{version_id}")
+def delete_version(task_id: str, version_id: str, revision: str):
+    return _change_version(task_id, version_id, "delete", revision)
+
+
 @router.post("/notes/{task_id}/rewrite")
 def rewrite_note(task_id: str, data: NoteRewriteRequest):
     from app.services.note import rewrite_note_with_style
@@ -686,14 +743,17 @@ def rewrite_note(task_id: str, data: NoteRewriteRequest):
     if not style:
         return R.error(msg="请选择目标笔记风格", code=400)
     try:
-        rewritten = task_serial_executor.run(
-            rewrite_note_with_style,
-            task_id=task_id,
-            style=style,
-            provider_id=data.provider_id,
-            model_name=data.model_name,
-            include_visual=data.include_visual,
-        )
+        with visual_lock(task_id, "versions"):
+            rewritten = task_serial_executor.run(
+                rewrite_note_with_style,
+                task_id=task_id,
+                style=style,
+                provider_id=data.provider_id,
+                model_name=data.model_name,
+                include_visual=data.include_visual,
+                replace_version_id=data.replace_version_id,
+                revision=data.revision,
+            )
         return R.success(data=rewritten, msg="已按新风格重写笔记")
     except ValueError as error:
         return R.error(msg=str(error), code=400)

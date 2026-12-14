@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia'
-import { api, type ApiNote } from '@/services/api'
+import { api, type ApiNote, type TaskLimits } from '@/services/api'
 import { cleanNoteTitle } from '@/utils/note'
 import { platformDisplayLabel } from '@/utils/videoSource'
 
@@ -14,6 +14,7 @@ export interface NoteSummary {
   duration: string
   durationSeconds: number
   style: string
+  versionCount: number
   status: 'done' | 'prepared' | 'running' | 'pending' | 'failed'
   createdAt: string
   relativeDate: string
@@ -33,6 +34,7 @@ export function canDeleteTask(note: NoteSummary) {
 }
 
 interface LibraryState {
+  taskLimits: TaskLimits
   groups: NoteGroup[]
   notes: NoteSummary[]
   collapsed: Record<string, boolean>
@@ -113,6 +115,7 @@ function toSummary(note: ApiNote): NoteSummary {
     duration: formatDuration(note.duration),
     durationSeconds: Number(note.duration || 0),
     style: `${label}笔记`,
+    versionCount: note.version_count ?? 1,
     status,
     createdAt: formatDate(note.created_at),
     relativeDate: formatRelativeDate(note.updated_at || note.created_at),
@@ -159,6 +162,8 @@ export function sortFolderNotes(notes: NoteSummary[]): NoteSummary[] {
 
 export const useLibraryStore = defineStore('library', {
   state: (): LibraryState => ({
+    // 连接尚未更新的后端时，沿用其支持的范围。
+    taskLimits: { concurrency: 3, default_concurrency: 3, visual_batch: 50, group_name: 20 },
     groups: [],
     notes: [],
     collapsed: {},
@@ -225,6 +230,7 @@ export const useLibraryStore = defineStore('library', {
         }
         // 删除期间返回的旧轮询结果不能把任务或文件夹加回来。
         if (this.notes !== previousNotes) return
+        if (firstPage.task_limits) this.taskLimits = firstPage.task_limits
         this.groups = groups.map(g => ({ id: g.id, name: g.name, order: g.order }))
         this.notes = items.map(toSummary)
         this.loaded = true
@@ -309,7 +315,7 @@ export const useLibraryStore = defineStore('library', {
     addPendingNote(
       note: Omit<
         NoteSummary,
-        'status' | 'createdAt' | 'relativeDate' | 'createdAtTs' | 'updatedAtTs' | 'coverUrl' | 'durationSeconds' | 'platform'
+        'status' | 'createdAt' | 'relativeDate' | 'createdAtTs' | 'updatedAtTs' | 'coverUrl' | 'durationSeconds' | 'platform' | 'versionCount'
       > & {
         coverUrl?: string | null
         durationSeconds?: number
@@ -322,6 +328,7 @@ export const useLibraryStore = defineStore('library', {
         platform: note.platform || '',
         coverUrl: note.coverUrl ?? null,
         durationSeconds: note.durationSeconds ?? 0,
+        versionCount: 1,
         status: 'pending',
         createdAt: '刚刚',
         relativeDate: '刚刚',

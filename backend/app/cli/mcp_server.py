@@ -17,14 +17,14 @@ from typing import Any, BinaryIO, Dict, List, Optional, Tuple
 from app.cli.client import ShizhiClient, ShizhiClientError
 from app.services.agent_audit import record_event, sanitize_payload, sanitize_text
 
-SERVER_NAME = "shizhi"
+SERVER_NAME = "mozhou"
 SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "shizhi_status",
-        "description": "查看拾知小屋在线/离线状态、本地 FunASR/CUDA 就绪状态、CLI 与全局 Skill 安装状态及安全策略。",
+        "description": "查看墨舟笔记在线/离线状态、本地 FunASR/CUDA 就绪状态、CLI 与全局 Skill 安装状态及安全策略。",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -33,7 +33,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "shizhi_open",
-        "description": "启动或连接拾知小屋前后端服务，可选自动打开浏览器实时预览。",
+        "description": "启动或连接墨舟笔记前后端服务，可选自动打开浏览器实时预览。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -110,13 +110,8 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "vision": {"type": "boolean", "description": "是否同时运行画面识别", "default": False},
                 "vision_mode": {
                     "type": "string",
-                    "enum": ["keyframes", "agent-clips"],
+                    "enum": ["keyframes"],
                     "default": "keyframes",
-                },
-                "consent": {
-                    "type": "boolean",
-                    "description": "仅当 vision_mode=agent-clips 时，表示用户已明确同意公网临时托管",
-                    "default": False,
                 },
                 "group": {"type": "string", "description": "目标分组名或 ID（不存在时自动创建）"},
                 "model": {"type": "string", "description": "可选指定模型名（默认优先 deepseek-v4.1-flash）"},
@@ -129,7 +124,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "shizhi_download",
-        "description": "下载在线视频或音频到拾知小屋媒体区，支持时间切片。",
+        "description": "下载在线视频或音频到墨舟笔记媒体区，支持时间切片。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -161,13 +156,12 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "shizhi_vision",
-        "description": "对已有笔记执行画面识别（keyframes 或需授权的 agent-clips），并可选融合进主笔记。",
+        "description": "对已有笔记执行关键帧画面识别，并可选融合进主笔记。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "note_id": {"type": "string", "description": "笔记 task_id"},
-                "mode": {"type": "string", "enum": ["keyframes", "agent-clips"], "default": "keyframes"},
-                "consent": {"type": "boolean", "default": False},
+                "mode": {"type": "string", "enum": ["keyframes"], "default": "keyframes"},
                 "merge": {"type": "boolean", "description": "识别完成后融合更新主笔记", "default": False},
                 "wait": {"type": "boolean", "default": False},
                 "timeout": {"type": "integer", "default": 600},
@@ -193,7 +187,7 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "shizhi_list",
-        "description": "列出或搜索拾知小屋知识库中的笔记（支持标题/正文检索、分组与状态过滤）。",
+        "description": "列出或搜索墨舟笔记知识库中的笔记（支持标题/正文检索、分组与状态过滤）。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -370,7 +364,6 @@ def _execute_tool(client: ShizhiClient, name: str, args: Dict[str, Any]) -> Tupl
                 section=args.get("section"),
                 vision=bool(args.get("vision", False)),
                 vision_mode=str(args.get("vision_mode") or "keyframes"),
-                consent=bool(args.get("consent", False)),
                 group=args.get("group"),
                 model=args.get("model"),
                 wait=bool(args.get("wait", False)),
@@ -411,7 +404,6 @@ def _execute_tool(client: ShizhiClient, name: str, args: Dict[str, Any]) -> Tupl
             client.analyze_vision(
                 note_id,
                 mode=str(args.get("mode") or "keyframes"),
-                consent=bool(args.get("consent", False)),
                 merge=bool(args.get("merge", False)),
                 wait=bool(args.get("wait", False)),
                 timeout=int(args.get("timeout", 600)),

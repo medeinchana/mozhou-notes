@@ -1,0 +1,4 @@
+interface:
+  display_name: "墨舟笔记"
+  short_description: "发来链接，选好风格，结合讲解与画面整理课程笔记并存入墨舟"
+  default_prompt: "请用 $mozhou-notes 把这个视频整理成墨舟课程笔记，核对画面里的公式和代码，保存到笔记库。"

@@ -58,10 +58,10 @@ description: >-
 | 打开/拉起拾知小屋 | `shizhi open [--no-browser] [--json]` |
 | 查看状态、健康与安装 | `shizhi status [--json]` |
 | 查看本规范全文 | `shizhi skill` |
-| 自动模型全托管生成笔记 | `shizhi note <source> [--style <style>] [--section 10:00-25:00] [--vision] [--vision-mode keyframes\|agent-clips] [--consent] [--group <分组>] [--model <模型>] [--wait] [--timeout 600] [--json]` |
+| 自动模型全托管生成笔记 | `shizhi note <source> [--style <style>] [--section 10:00-25:00] [--vision] [--group <分组>] [--model <模型>] [--wait] [--timeout 600] [--json]` |
 | 独立下载视频或音频 | `shizhi download <url> [--audio-only] [--quality fast\|medium\|slow] [--section 01:00-03:00] [--wait] [--json]` |
 | 独立本地转写（FunASR） | `shizhi transcribe <file> [--hotwords "词1 词2"] [--srt out.srt] [--out out.txt] [--json]` |
-| 画面识别（及融合主笔记） | `shizhi vision <note_id> [--mode keyframes\|agent-clips] [--consent] [--merge] [--wait] [--json]` |
+| 画面识别（及融合主笔记） | `shizhi vision <note_id> [--merge] [--wait] [--json]` |
 | 按新风格重写已有笔记 | `shizhi rewrite <note_id> --style <style> [--no-visual] [--model <模型>] [--json]` |
 | 列出笔记 | `shizhi list [--q <关键词>] [--group <分组名或ID>] [--status SUCCESS\|PREPARED] [--limit 20] [--json]` |
 | 检索笔记（标题 + 正文片段） | `shizhi search <query> [--limit 20] [--json]` |
@@ -84,7 +84,7 @@ description: >-
 ## 安全与隐私边界（强制遵守）
 - **禁止破坏性操作**：CLI 与 MCP（共 17 个安全工具）均**故意不提供**任何删除笔记、删除分组、删除风格或清空媒体缓存的接口；如需删除必须由用户在网页端手动操作。
 - **严禁泄露敏感凭据**：绝不输出或记录明文 API Key（`sk-...`）、`LONGCAT_API_KEY`、Bearer Token 或平台 Cookie（`SESSDATA` 等）；所有返回与 `agent_audit.jsonl` 审计日志均自动脱敏。
-- **公网上传需用户明确授权**：`--vision-mode agent-clips` 会将精选片段临时上传至公网托管，**必须先征得用户同意**后方可传入 `--consent`。
+- **画面识别**按工作台当前设置处理关键帧。本机优先时，疑难图片可能发给 LongCat，每轮每个视频最多两次，每次最多两张。完整识别会将所选画面交给配置的视觉模型。
 
 ## 可选 MCP 接入
 - Codex：`codex mcp add shizhi -- shizhi mcp --stdio`

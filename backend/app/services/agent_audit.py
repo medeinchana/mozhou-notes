@@ -278,7 +278,7 @@ def get_agent_status(
         "agy_skill_path": install["agy_skill_path"],
         "codex_skill_installed": bool(install["codex_skill_installed"]),
         "codex_skill_path": install["codex_skill_path"],
-        "mcp_command": "shizhi mcp --stdio",
+        "mcp_command": "mozhou mcp --stdio",
         "backend_url": backend_url,
         "frontend_url": frontend_url,
         "delete_disabled": True,

@@ -1,6 +1,5 @@
 from app.gpt.base import GPT
-from app.gpt.prompt_builder import generate_base_prompt
-from app.gpt.style_prompts import STYLE_PROMPTS
+from app.gpt.prompt_builder import generate_base_prompt, get_style_format
 from app.models.gpt_model import GPTSource
 import os
 import hashlib
@@ -129,7 +128,7 @@ class UniversalGPT(GPT):
                 for seg in source.segment
             ],
         }
-        style_prompt = STYLE_PROMPTS.get((source.style or "").strip())
+        style_prompt = get_style_format(source.style)
         if style_prompt:
             payload["style_prompt"] = style_prompt
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True)
@@ -261,7 +260,7 @@ class UniversalGPT(GPT):
     def _merge_partials(
         self, partials: list, checkpoint_key: str | None, source_signature: str | None, style: str | None = None,
     ) -> str:
-        style_prompt = STYLE_PROMPTS.get((style or "").strip(), "")
+        style_prompt = get_style_format(style)
 
         def build_messages(texts, *_args, **_kwargs):
             return self._build_merge_messages(texts, style_prompt)

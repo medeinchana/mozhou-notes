@@ -1,4 +1,4 @@
-"""Global CLI shim & Antigravity/Codex Skill installer for ShizhiHouse (`shizhi`)."""
+"""Global CLI shim & Antigravity/Codex Skill installer for 墨舟笔记 (`mozhou`)."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ from typing import Any, Dict, Optional
 
 
 def get_repo_root() -> Path:
-    """Resolve ShizhiHouse repository root regardless of caller CWD."""
+    """Resolve 墨舟笔记 repository root regardless of caller CWD."""
     env_root = os.getenv("SHIZHI_REPO_ROOT")
     if env_root:
         candidate = Path(env_root).expanduser().resolve()
@@ -40,18 +40,18 @@ def get_python_executable(repo_root: Optional[Path] = None) -> Path:
 
 def get_skill_source(repo_root: Optional[Path] = None) -> Path:
     root = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
-    return root / "skills" / "shizhi" / "SKILL.md"
+    return root / "skills" / "mozhou-notes" / "SKILL.md"
 
 
 def get_install_targets(home_dir: Optional[Path] = None) -> Dict[str, Path]:
     """Return all global install target paths (never touches ~/.gemini/config/skills/)."""
     home = Path(home_dir).expanduser().resolve() if home_dir is not None else Path.home().resolve()
     bin_dir = home / ".local" / "bin"
-    cli_cmd = bin_dir / "shizhi.cmd"
-    cli_sh = bin_dir / "shizhi"
+    cli_cmd = bin_dir / "mozhou.cmd"
+    cli_sh = bin_dir / "mozhou"
     cli_primary = cli_cmd if os.name == "nt" else cli_sh
-    agy_skill = home / ".agents" / "skills" / "shizhi" / "SKILL.md"
-    codex_skill = home / ".codex" / "skills" / "shizhi" / "SKILL.md"
+    agy_skill = home / ".agents" / "skills" / "mozhou-notes" / "SKILL.md"
+    codex_skill = home / ".codex" / "skills" / "mozhou-notes" / "SKILL.md"
     return {
         "home": home,
         "bin_dir": bin_dir,
@@ -123,7 +123,7 @@ def install_cli_shims(
     repo_root: Optional[Path] = None,
     python_exe: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Write both Windows (`shizhi.cmd`) and POSIX/Git Bash (`shizhi`) global shims."""
+    """Write both Windows (`mozhou.cmd`) and POSIX/Git Bash (`mozhou`) global shims."""
     root = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
     backend_dir = get_backend_dir(root)
     py_exe = Path(python_exe).resolve() if python_exe is not None else get_python_executable(root)
@@ -132,14 +132,16 @@ def install_cli_shims(
     cmd_content = _render_cmd_shim(root, backend_dir, py_exe)
     sh_content = _render_posix_shim(root, backend_dir, py_exe)
 
-    _write_text_atomic(targets["cli_cmd"], cmd_content, newline="")
-    _write_text_atomic(targets["cli_sh"], sh_content, newline="")
-
-    try:
-        mode = targets["cli_sh"].stat().st_mode
-        targets["cli_sh"].chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    except OSError:
-        pass
+    # 保留旧命令供已经接入的 MCP 客户端和脚本使用。
+    for name in ("mozhou", "shizhi"):
+        cmd = targets["bin_dir"] / f"{name}.cmd"
+        script = targets["bin_dir"] / name
+        _write_text_atomic(cmd, cmd_content, newline="")
+        _write_text_atomic(script, sh_content, newline="")
+        try:
+            script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
 
     return {
         "cli_cmd": str(targets["cli_cmd"]),
@@ -156,17 +158,19 @@ def install_skills(
     home_dir: Optional[Path] = None,
     repo_root: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Copy `skills/shizhi/SKILL.md` to Antigravity (`~/.agents/skills`) and Codex (`~/.codex/skills`)."""
+    """Copy `skills/mozhou-notes/SKILL.md` to Antigravity (`~/.agents/skills`) and Codex (`~/.codex/skills`)."""
     root = Path(repo_root).resolve() if repo_root is not None else get_repo_root()
     source = get_skill_source(root)
     if not source.is_file():
         raise FileNotFoundError(f"找不到全局 Skill 源文件：{source}")
 
     content = source.read_text(encoding="utf-8")
+    metadata = (source.parent / "agents" / "openai.yaml").read_text(encoding="utf-8")
     targets = get_install_targets(home_dir)
 
-    _write_text_atomic(targets["agy_skill"], content)
-    _write_text_atomic(targets["codex_skill"], content)
+    for target in (targets["agy_skill"], targets["codex_skill"]):
+        _write_text_atomic(target, content)
+        _write_text_atomic(target.parent / "agents" / "openai.yaml", metadata)
 
     return {
         "source": str(source),
@@ -187,7 +191,7 @@ def install_all(
     cli_res = install_cli_shims(home_dir=home_dir, repo_root=repo_root, python_exe=python_exe)
     skill_res = install_skills(home_dir=home_dir, repo_root=repo_root)
     return {
-        "cli_command": "shizhi",
+        "cli_command": "mozhou",
         "cli_installed": cli_res["installed"],
         "cli_path": cli_res["cli_primary"],
         "cli_cmd_path": cli_res["cli_cmd"],
@@ -206,7 +210,7 @@ def check_install_status(home_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Inspect global CLI & Skill installation status on disk."""
     targets = get_install_targets(home_dir)
     return {
-        "cli_command": "shizhi",
+        "cli_command": "mozhou",
         "cli_installed": targets["cli_primary"].is_file(),
         "cli_path": str(targets["cli_primary"]),
         "agy_skill_installed": targets["agy_skill"].is_file(),

@@ -1,27 +1,6 @@
-import os
-from pathlib import Path
-
 from app.gpt.prompt import BASE_PROMPT
-from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, STYLE_PROMPTS
+from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, load_note_skill
 from app.services.note_style_manager import NoteStyleConfigManager
-
-SKILL_PATH = Path(
-    os.getenv(
-        "NOTE_SKILL_PATH",
-        Path(__file__).resolve().parents[2] / "skills" / "note_generation" / "SKILL.md",
-    )
-)
-
-
-def load_note_skill() -> str:
-    """加载视频笔记生成 Skill；文件不存在时保持原有 prompt 行为。"""
-    try:
-        if SKILL_PATH.exists():
-            return SKILL_PATH.read_text(encoding="utf-8").strip()
-    except Exception:
-        pass
-    return ""
-
 
 note_formats = [
     {"label": "目录", "value": "toc"},
@@ -84,11 +63,6 @@ def generate_base_prompt(title, segment_text, tags, _format=None, style=None, ex
         style_prompt = get_style_format(style)
         if style_prompt:
             prompt += "\n" + style_prompt
-        # Skill 是可选风格，不默认注入；只有显式选择才加载完整 Skill
-        if style == "skill":
-            skill = load_note_skill()
-            if skill:
-                prompt += "\n\n【视频笔记生成 Skill（优先级高于上文冲突部分）】\n" + skill
 
     # 添加额外内容
     if extras:
@@ -116,8 +90,6 @@ def get_style_format(style):
     cleaned = style.strip()
     if not cleaned:
         return ""
-    if cleaned in STYLE_PROMPTS:
-        return STYLE_PROMPTS[cleaned]
     return NoteStyleConfigManager().resolve_style_prompt(cleaned)
 
 

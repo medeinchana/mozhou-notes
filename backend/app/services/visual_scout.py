@@ -667,9 +667,11 @@ def scout_video(
     workers: int = 6,
     course_detail: bool = False,
     segments: Optional[List[Dict[str, Any]]] = None,
+    make_sheets: bool = True,
 ) -> Dict[str, Any]:
     video, target = Path(video_path), Path(output_dir)
-    options = dict(max_frames=max_frames, workers=workers, course_detail=course_detail, segments=segments)
+    options = dict(max_frames=max_frames, workers=workers, course_detail=course_detail, segments=segments,
+                   make_sheets=make_sheets)
     if target.parent.name != "vision" or not video.is_file():
         return _extract_scout(video, target, **options)
     bounds = [(s.get("start"), s.get("end")) for s in segments or [] if isinstance(s, dict)] if course_detail else []
@@ -682,21 +684,28 @@ def scout_video(
             try:
                 record = json.loads(index.read_bytes())
                 scout = _restore_scout(record, target)
-                checksums = record["checksums"]
             except (OSError, TypeError, ValueError, KeyError):
                 logger.info("关键帧缓存已失效，将重新抽帧")
         if scout is None:
             scout = _extract_scout(video, target, **options)
             if scout["stats"].get("scan_incomplete"):
                 return scout
-            checksums = {f["rel_path"]: hashlib.sha256(Path(f["path"]).read_bytes()).hexdigest()
-                         for f in scout["frames"] + scout["sheets"]}
+        elif make_sheets and not scout["sheets"]:
+            # 完整模式复用本机 OCR 的原帧，只补齐拼图。
+            scout["sheets"] = build_contact_sheets(scout["frames"], target / "sheets", target, course_detail=course_detail)
+            scout["sheet_count"] = len(scout["sheets"])
+        checksums = {f["rel_path"]: hashlib.sha256(Path(f["path"]).read_bytes()).hexdigest()
+                     for f in scout["frames"] + scout["sheets"]}
         scout["cache_key"] = digest(key, checksums)
         atomic_json(index, {"task": target.name, "scout": scout, "checksums": checksums})
+        if not make_sheets and scout["sheets"]:
+            scout["sheets"] = []
+            scout["sheet_count"] = 0
+            scout["cache_key"] = digest(key, {f["rel_path"]: checksums[f["rel_path"]] for f in scout["frames"]})
         return scout
 
 
-def _extract_scout(video_path, output_dir, *, max_frames, workers, course_detail, segments):
+def _extract_scout(video_path, output_dir, *, max_frames, workers, course_detail, segments, make_sheets=True):
     """一站式本地视觉侦察：并行快抽 -> 去黑/去糊/去静帧/YuNet人脸降权 -> 保存单帧与 2×2 拼图。"""
     video_path = Path(video_path)
     output_dir = Path(output_dir)
@@ -793,7 +802,7 @@ def _extract_scout(video_path, output_dir, *, max_frames, workers, course_detail
                 }
             )
 
-        sheets = build_contact_sheets(final_frames, sheets_dir, output_dir, course_detail=course_detail)
+        sheets = build_contact_sheets(final_frames, sheets_dir, output_dir, course_detail=course_detail) if make_sheets else []
 
     return {
         "duration_seconds": round(duration, 3),
@@ -955,89 +964,3 @@ def detect_scene_timestamps(
             times = settled
         times = [times[i] for i in np.linspace(0, len(times) - 1, min(len(times), 80), dtype=int)]
     return times
-
-
-def cut_video_clips(
-    video_path: Path,
-    output_dir: Path,
-    clips: List[Dict[str, Any]],
-) -> List[Dict[str, Any]]:
-    """使用内置 FFmpeg 裁切 720p H.264 精选视频片段供 LongCat-2.5 分析与本地预览。"""
-    ffmpeg = find_media_tool("ffmpeg")
-    if not ffmpeg:
-        raise RuntimeError("未找到 ffmpeg，无法裁切精选视频片段。")
-    clips_dir = Path(output_dir) / "clips"
-    clips_dir.mkdir(parents=True, exist_ok=True)
-
-    results: List[Dict[str, Any]] = []
-    for index, clip in enumerate(clips, start=1):
-        start_ms = int(clip["start_ms"])
-        end_ms = int(clip["end_ms"])
-        if start_ms < 0 or end_ms <= start_ms:
-            raise RuntimeError(f"精选片段时间区间非法: {start_ms}–{end_ms} ms")
-        stable_id = str(clip.get("id") or f"clip-{index:03d}")
-        destination = clips_dir / f"{stable_id}-{start_ms:09d}-{end_ms:09d}.mp4"
-        if not destination.is_file() or destination.stat().st_size <= 0:
-            temporary = destination.with_name(f".{destination.stem}-{uuid.uuid4().hex}.tmp.mp4")
-            cmd = [
-                ffmpeg,
-                "-y",
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-ss",
-                f"{start_ms / 1000.0:.3f}",
-                "-i",
-                str(video_path),
-                "-t",
-                f"{(end_ms - start_ms) / 1000.0:.3f}",
-                "-map",
-                "0:v:0",
-                "-map",
-                "0:a?",
-                "-vf",
-                "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,fps=12",
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "26",
-                "-pix_fmt",
-                "yuv420p",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "64k",
-                "-movflags",
-                "+faststart",
-                str(temporary),
-            ]
-            try:
-                completed = subprocess.run(
-                    cmd,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                    timeout=900,
-                )
-            except subprocess.TimeoutExpired as exc:
-                temporary.unlink(missing_ok=True)
-                raise RuntimeError(f"裁切片段 {stable_id} 超时。") from exc
-            if completed.returncode != 0 or not temporary.is_file() or temporary.stat().st_size <= 0:
-                temporary.unlink(missing_ok=True)
-                detail = (completed.stderr or completed.stdout or "").strip()[:300]
-                raise RuntimeError(f"裁切片段 {stable_id} 失败: {detail}")
-            temporary.replace(destination)
-
-        info = probe_video_info(destination)
-        results.append(
-            {
-                **clip,
-                "id": stable_id,
-                "path": str(destination),
-                "rel_path": destination.resolve().relative_to(Path(output_dir).resolve()).as_posix(),
-                "media_probe": info,
-            }
-        )
-    return results

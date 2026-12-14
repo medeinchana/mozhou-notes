@@ -1,4 +1,5 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import subprocess
@@ -279,7 +280,7 @@ def test_configuration_keyframes_ready_without_longcat_or_external_skill(monkeyp
     assert cfg["ready"] is True
     assert cfg["mode_ready"] == {"keyframes": True, "agent-clips": False}
     assert cfg["mode_missing"]["keyframes"] == []
-    assert "LONGCAT_API_KEY" in cfg["mode_missing"]["agent-clips"]
+    assert "停用" in cfg["mode_missing"]["agent-clips"][0]
     assert cfg["model"] == "deepseek-v4.1-flash"
     assert cfg["max_frames"] == 40
     assert cfg["engine"] == "builtin-scout"
@@ -465,22 +466,14 @@ def test_course_sheet_keeps_small_text_outside_timestamp_badge(tmp_path):
 # 3. 内置智能拼图 keyframes 模式、缓存、锁与密钥脱敏测试
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("mode", ["keyframes", "agent-clips"])
-def test_screen_only_code_keeps_indentation_and_source_time(environment, mode):
+def test_screen_only_code_keeps_indentation_and_source_time(environment):
     lines = ["for row in rows:", "    if row[0] != 0:", "        print(row[0])"]
-    if mode == "keyframes":
-        frame = {"id": "kf-0009", "index": 9, "timestamp_ms": 72000, "rel_path": "frames/f.jpg"}
-        raw = {"notes": [{"index": 9, "timestamp_ms": 68000, "screen_text": lines}]}
-        notes = visual._parse_sheet_notes(json.dumps(raw), [frame], [frame], "test")
-    else:
-        clip = {"id": "clip1", "start_ms": 70000, "end_ms": 80000}
-        raw = {"time_base": "relative", "segments": [
-            {"start_ms": 2000, "end_ms": 4000, "screen_text": lines}
-        ]}
-        notes = visual._parse_clip_video_notes(json.dumps(raw), clip)
+    frame = {"id": "kf-0009", "index": 9, "timestamp_ms": 72000, "rel_path": "frames/f.jpg"}
+    raw = {"notes": [{"index": 9, "timestamp_ms": 68000, "screen_text": lines}]}
+    notes = visual._parse_sheet_notes(json.dumps(raw), [frame], [frame], "test")
     assert notes[0]["screen_text"] == lines
     assert notes[0]["timestamp_ms"] == 72000
-    markdown = visual._render(notes, visual._directory("demo", mode), "demo", mode)
+    markdown = visual._render(notes, visual._directory("demo"), "demo")
     extras = note_service._build_illustrated_visual_extras(markdown)
     assert "01:12" in extras
     assert "\n".join(lines) in extras
@@ -540,8 +533,6 @@ def test_shared_keyframe_observations_follow_source_and_model(environment, monke
 
 def test_smart_review_pairs_hd_frames_without_mixing_versions(environment, monkeypatch):
     video, scout_mock, chat, _ = environment
-    upload = Mock(side_effect=AssertionError("未授权视频托管"))
-    monkeypatch.setattr(visual, "_upload_to_uguu", upload)
     scout = scout_mock.side_effect
 
     def changed(*args, **kwargs):
@@ -573,7 +564,6 @@ def test_smart_review_pairs_hd_frames_without_mixing_versions(environment, monke
         assert image["image_url"]["url"] == visual._data_url(path)
     assert visual.analyze(video, "screen-detail") == result
     assert chat.call_count == 2
-    upload.assert_not_called()
 
 
 def test_detail_batches_overlap_and_keep_partial_results_in_order(monkeypatch, tmp_path):
@@ -586,7 +576,7 @@ def test_detail_batches_overlap_and_keep_partial_results_in_order(monkeypatch, t
     scout = {"frames": frames, "stats": {}}
     progress, calls = [], []
     third_started = threading.Event()
-    monkeypatch.setattr(visual, "_data_url", str)
+    monkeypatch.setattr(visual, "_data_url", lambda path, model: str(path))
     monkeypatch.setattr(visual, "_write", lambda _, state: progress.append(state["message"]))
 
     def review(client, model, content):
@@ -678,6 +668,40 @@ def test_detail_request_without_any_observation_cannot_be_cached_as_success(envi
     assert not (visual._directory("empty-observation") / "result.json").exists()
 
 
+@pytest.mark.parametrize("stage,limit", [("scout", 2), ("request", 4)])
+def test_concurrent_notes_bound_visual_work(monkeypatch, tmp_path, stage, limit):
+    ready = threading.Condition()
+    release = threading.Event()
+    started = []
+
+    def block(*args, **kwargs):
+        with ready:
+            started.append(True)
+            ready.notify_all()
+        assert release.wait(5)
+        return {} if stage == "scout" else _fake_chat_response("ok")
+
+    if stage == "scout":
+        monkeypatch.setattr(visual_scout, "scout_video", block)
+        monkeypatch.setattr(visual, "_read_frames", lambda *args: [])
+        monkeypatch.setattr(visual, "_write_jsonl", lambda *args: None)
+        work = lambda: visual._run_keyframes_mode(tmp_path / "video", tmp_path, "test", {})
+    else:
+        monkeypatch.setattr(visual, "create_chat_completion", block)
+        work = lambda: visual._call_vision_chat(None, "fixture", [])
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futures = [pool.submit(work) for _ in range(8)]
+        try:
+            with ready:
+                assert ready.wait_for(lambda: len(started) >= limit, timeout=3)
+                assert not ready.wait_for(lambda: len(started) > limit, timeout=.2)
+        finally:
+            release.set()
+        for future in futures:
+            future.result()
+    assert len(started) == 8
+
+
 def test_truncated_course_batch_is_recovered_one_sheet_at_a_time(environment):
     video, scout_mock, chat, _ = environment
     scout = scout_mock.side_effect
@@ -706,15 +730,46 @@ def test_truncated_course_batch_is_recovered_one_sheet_at_a_time(environment):
     assert chat.call_count == 3
 
 
+@pytest.mark.parametrize("course_detail", [True, False])
+def test_truncated_single_sheet_recovers_each_cell_with_its_own_timestamp(environment, course_detail):
+    import base64
+    import io
+
+    video, _, chat, _ = environment
+    partial = _fake_chat_response('{"notes":[{"index":1,"screen_text":["半截内容"]}]}')
+    partial.choices[0].finish_reason = "length"
+    chat.side_effect = [
+        partial,
+        _fake_chat_response('{"notes":[{"index":1,"screen_text":["x <= 1"]}]}'),
+        _fake_chat_response('{"notes":[{"index":2,"screen_text":["x < 1"]}]}'),
+    ]
+    result = visual.analyze(video, "recover-sheet", course_detail=course_detail)
+    assert chat.call_count == 3
+    assert "半截" not in result["markdown"]
+    directory = visual._directory("recover-sheet")
+    notes = [json.loads(line) for line in (directory / "visual_notes.jsonl").read_text("utf-8").splitlines()]
+    assert [(n["timestamp_ms"], n["screen_text"]) for n in notes] == [(1000, ["x <= 1"]), (15000, ["x < 1"])]
+    with Image.open(directory / "sheets" / "sheet-001.jpg") as sheet:
+        for index, call in enumerate(chat.call_args_list[1:], 1):
+            content = call.kwargs["messages"][0]["content"]
+            assert len(content) == 2 and f"index={index}" in content[0]["text"]
+            raw = base64.b64decode(content[1]["image_url"]["url"].split(",", 1)[1])
+            with Image.open(io.BytesIO(raw)) as cell:
+                assert cell.size == (sheet.width // 2, sheet.height // 2)
+    assert visual.analyze(video, "recover-sheet", course_detail=course_detail) == result
+    assert chat.call_count == 3
+
+
 def test_truncated_single_sheet_cannot_be_cached_as_success(environment):
     video, _, chat, _ = environment
     reply = _fake_chat_response('{"notes":[{"index":1,"screen_text":["半截代码"]}]}')
     reply.choices[0].finish_reason = "length"
-    chat.side_effect = [reply]
+    chat.side_effect = [reply, reply]
     with pytest.raises(ValueError, match="截断"):
         visual.analyze(video, "truncated-course", course_detail=True)
-    assert chat.call_count == 1
+    assert chat.call_count == 2
     assert not (visual._directory("truncated-course") / "result.json").exists()
+    assert not (visual._directory("truncated-course") / "visual_notes.jsonl").exists()
 
 
 def test_duplicate_submission_is_locked(environment):
@@ -753,155 +808,30 @@ def test_video_lookup_only_accepts_cached_media(environment):
 
 
 # ---------------------------------------------------------------------------
-# 4. 内置 agent-clips 模式测试（零外部 skill 依赖）
+# 4. 旧版片段结果仍可读取，不能提交新的托管请求。
 # ---------------------------------------------------------------------------
 
-def test_selected_clips_requires_consent_and_timestamped_transcript(environment, monkeypatch):
+def test_retired_clip_mode_refuses_new_requests_but_keeps_history(environment, monkeypatch):
     video, scout_mock, chat_mock, _ = environment
     note = {"status": "SUCCESS", "audio_meta": {"video_path": str(video)}, "transcript": {}}
     monkeypatch.setattr(library_router.library_dao, "get_note", lambda _: note)
     queue = BackgroundTasks()
-    request = library_router.VisualAnalysisRequest(mode="agent-clips")
-    assert json.loads(library_router.analyze_note_video("selected-no-consent", queue, request).body)["code"] == 400
-    request.public_upload_consent = True
-    response = json.loads(library_router.analyze_note_video("selected-no-transcript", queue, request).body)
-    assert response["code"] == 400 and "时间戳" in response["msg"]
+    for consent in (False, True):
+        request = library_router.VisualAnalysisRequest(mode="agent-clips", public_upload_consent=consent)
+        response = library_router.analyze_note_video("old-clips", queue, request)
+        assert json.loads(response.body)["code"] == 400
+        with pytest.raises(ValueError, match="不支持"):
+            visual.analyze(video, "old-clips", mode="agent-clips", public_upload_consent=consent)
     assert not queue.tasks
     scout_mock.assert_not_called()
     chat_mock.assert_not_called()
-    with pytest.raises(ValueError, match="同意"):
-        visual.analyze(video, "selected-service-guard", mode="agent-clips")
-
-
-def test_builtin_agent_clips_reuses_transcript_and_separates_caches(environment, monkeypatch):
-    video, _, _, _ = environment
-    keyframes = visual.analyze(video, "two-modes-test")
-    transcript = {"segments": [{"start": 1.25, "end": 5.5, "text": "核心演示步骤"}]}
-
-    monkeypatch.setattr(visual_scout, "probe_duration", lambda _: 60.0)
-    monkeypatch.setattr(visual_scout, "detect_scene_timestamps", lambda *_a, **_kw: [1.0, 12.5])
-
-    def fake_cut(video_path, output_dir, clips):
-        clips_dir = Path(output_dir) / "clips"
-        clips_dir.mkdir(parents=True, exist_ok=True)
-        out = []
-        for c in clips:
-            fp = clips_dir / f"{c['id']}.mp4"
-            fp.write_bytes(b"mp4-clip-data")
-            out.append({**c, "path": str(fp), "rel_path": f"clips/{fp.name}", "media_probe": {"duration_seconds": 5.0, "size_bytes": 13, "has_audio": True}})
-        return out
-
-    monkeypatch.setattr(visual_scout, "cut_video_clips", fake_cut)
-
-    def capture_frame(tool, source, sec, dest):
-        assert source == video and 1 <= sec < 2.5
-        _make_image(dest, kind="slide")
-        return True
-
-    monkeypatch.setattr(visual_scout, "extract_hd_frame", capture_frame)
-    upload_mock = Mock(return_value="https://uguu.example.invalid/clip-001.mp4")
-    monkeypatch.setattr(visual, "_upload_to_uguu", upload_mock)
-
-    call_count = {"n": 0}
-
-    def fake_longcat_chat(*, api_key, model, content, **kwargs):
-        call_count["n"] += 1
-        assert api_key == "private-longcat-key"
-        has_video = any(isinstance(b, dict) and b.get("type") == "video_url" for b in content)
-        if not has_video:
-            assert "12.50s" in content[0]["text"] and transcript["segments"][0]["text"] in content[0]["text"]
-            assert "自动选段" in content[0]["text"]
-            return json.dumps(
-                {"clips": [{"start_ms": 1000, "end_ms": 5000, "reason": "演示操作", "evidence": "核心演示步骤", "priority": 9}]},
-                ensure_ascii=False,
-            )
-        return json.dumps(
-            {
-                "time_base": "relative",
-                "segments": [
-                    {"start_ms": 1000, "end_ms": 2500, "visible_facts": ["可见代码演示"], "screen_text": ["pytest -q"], "actions": ["点击运行"], "shot_notes": [], "inferences": []}
-                ],
-            },
-            ensure_ascii=False,
-        )
-
-    monkeypatch.setattr(visual, "_longcat_chat", fake_longcat_chat)
-
-    result = visual.analyze(
-        video,
-        "two-modes-test",
-        mode="agent-clips",
-        transcript=transcript,
-        caption="课程",
-        public_upload_consent=True,
-    )
-    assert result["status"] == "done"
-    assert result["clip_count"] == 1
-    assert result["frame_count"] == 1
-    assert result["frames"][0]["url"] in result["markdown"]
-    assert "/agent-clips/frames/" in result["frames"][0]["url"]
-    assert 1000 <= result["frames"][0]["timestamp_ms"] < 2500
-    assert result["clips"][0]["url"].endswith("/agent-clips/clips/clip-001.mp4")
-    assert "可见代码演示" in result["markdown"]
-    assert visual.status("two-modes-test") == keyframes
-    assert upload_mock.call_count == 1
-    assert call_count["n"] == 2
-
-    # 缓存命中：不重复上传或调用 LongCat
-    visual.analyze(
-        video,
-        "two-modes-test",
-        mode="agent-clips",
-        transcript=transcript,
-        caption="课程",
-        public_upload_consent=True,
-    )
-    assert upload_mock.call_count == 1
-    assert call_count["n"] == 2
-
-    # 转写变化后缓存失效
-    transcript["segments"][0]["text"] = "更新后的转写"
-    visual.analyze(
-        video,
-        "two-modes-test",
-        mode="agent-clips",
-        transcript=transcript,
-        caption="课程",
-        public_upload_consent=True,
-    )
-    assert upload_mock.call_count == 2
-    assert visual.status("two-modes-test")["status"] == "done"
-
-
-def test_auto_clip_budget_keeps_high_priority_steps_when_ranges_overlap():
-    # 相邻片段连成超长区间时，不能从开头截断，把最重要的演示结果丢掉。
-    ranges = [
-        {"start_ms": 0, "end_ms": 85000, "priority": 2},
-        {"start_ms": 82000, "end_ms": 142000, "priority": 10},
-        *[{"start_ms": t, "end_ms": t + 20000} for t in range(180000, 500000, 50000)],
-    ]
-    chosen, _ = visual._normalize_clip_ranges(ranges, duration_seconds=500)
-    assert len(chosen) == 4
-    assert chosen[0]["start_ms"] <= 82000 and chosen[0]["end_ms"] >= 142000
-    assert sum(c["duration_ms"] for c in chosen) <= 180000
-    assert all(0 <= c["start_ms"] < c["end_ms"] <= 500000 and c["duration_ms"] <= 90000 for c in chosen)
-    assert all(a["end_ms"] < b["start_ms"] for a, b in zip(chosen, chosen[1:]))
-
-
-def test_selected_mode_rejects_unknown_modes_and_invalid_timestamps(environment):
+    old = {"status": "done", "mode": "agent-clips", "markdown": "旧记录"}
+    visual._write(visual._directory("old-clips", "agent-clips") / "state.json", old)
+    assert visual.status("old-clips", "agent-clips") == old
     with pytest.raises(ValueError):
         library_router.VisualAnalysisRequest(mode="arbitrary-mode")
-    with pytest.raises(ValueError, match="时间戳"):
-        visual.selection_segments(
-            {"segments": [{"start": 2, "end": 1, "text": "bad"}, {"start": float("nan"), "end": 3, "text": "bad"}]}
-        )
     with pytest.raises(ValueError):
         visual.status("safe-task-id", "../outside")
-    with pytest.raises(RuntimeError, match="timestamps"):
-        visual._parse_clip_video_notes(
-            '{"time_base":"relative","segments":[{"start_ms":1100,"end_ms":1200,"screen_text":["x"]}]}',
-            {"id":"clip-001", "start_ms":3000, "end_ms":4000},
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -999,7 +929,8 @@ def test_existing_note_without_video_does_not_start_work(environment, monkeypatc
 # 6. 一键融合进主笔记测试（Service + API）
 # ---------------------------------------------------------------------------
 
-def test_merge_visual_into_note_persists_and_reindexes(environment, monkeypatch, tmp_path):
+@pytest.mark.parametrize("style", [None, "minimal"])
+def test_merge_visual_into_note_persists_and_reindexes(environment, monkeypatch, tmp_path, style):
     video, _, _, _ = environment
     task_id = "merge-note-task-1"
     visual.analyze(video, task_id)
@@ -1013,6 +944,7 @@ def test_merge_visual_into_note_persists_and_reindexes(environment, monkeypatch,
                 "markdown": "> 原视频：https://www.bilibili.com/video/BV1test\n\n## 原笔记\n\n仅语音版内容。",
                 "transcript": {"segments": [{"start": 1.0, "end": 5.0, "text": "看屏幕上的欧姆定律公式"}]},
                 "audio_meta": {"title": "欧姆定律详解"},
+                "style": style,
             },
             ensure_ascii=False,
         ),
@@ -1047,6 +979,8 @@ def test_merge_visual_into_note_persists_and_reindexes(environment, monkeypatch,
         ).body
     )
     assert resp["code"] == 0
+    prompt = fake_gpt._chat_completion_create.call_args.args[0][0]["content"]
+    assert prompt.count(note_service.STYLE_PROMPTS["minimal"]) == (1 if style == "minimal" else 0)
     merged_md = resp["data"]["markdown"]
     assert not merged_md.startswith("```")
     assert "$R = U / I$" in merged_md
@@ -1074,14 +1008,14 @@ def test_retry_snapshot_preserves_visual_opt_in_and_section(monkeypatch, tmp_pat
         provider_id="deepseek",
         executor=Mock(run=Mock(return_value=None)),
         image_recognition=True,
-        visual_mode="agent-clips",
-        visual_public_upload_consent=True,
+        visual_mode="keyframes",
+        visual_public_upload_consent=False,
         section="01:00-05:30",
     )
     saved = json.loads((tmp_path / "snapshot-test.request.json").read_text(encoding="utf-8"))
     assert saved["image_recognition"] is True
-    assert saved["visual_mode"] == "agent-clips"
-    assert saved["visual_public_upload_consent"] is True
+    assert saved["visual_mode"] == "keyframes"
+    assert saved["visual_public_upload_consent"] is False
     assert saved["section"] == "01:00-05:30"
     assert "api_key" not in saved
 
@@ -1186,7 +1120,7 @@ def test_visual_config_api_roundtrip_and_no_secret_leak(monkeypatch, tmp_path):
     assert saved["code"] == 0
     assert saved["data"]["longcat_configured"] is True
     assert saved["data"]["longcat_source"] == "config"
-    assert saved["data"]["mode_ready"]["agent-clips"] is True
+    assert saved["data"]["mode_ready"] == {"keyframes": True, "agent-clips": False}
     assert "super-secret-lc-token" not in json.dumps(saved)
 
     fetched = json.loads(library_router.visual_config().body)

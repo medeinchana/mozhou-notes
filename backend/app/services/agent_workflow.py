@@ -32,7 +32,8 @@ from app.db import library_dao
 from app.enmus.note_enums import DownloadQuality
 from app.downloaders.local_downloader import AUDIO_SUFFIXES
 from app.enmus.task_status_enums import TaskStatus
-from app.gpt.prompt_builder import get_style_format, load_note_skill
+from app.gpt.prompt_builder import get_style_format
+from app.gpt.style_prompts import NON_COURSE_STYLES, resolve_style_name
 from app.models.audio_model import AudioDownloadResult
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
 from app.services import visual_analysis, visual_scout
@@ -50,11 +51,13 @@ from app.services.note import (
     rewrite_note_with_style,
 )
 from app.services.note_style_manager import NoteStyleConfigManager
+from app.services.note_versions import new_version_fields, version_info
+from app.utils.task_locks import task_submission_lock
 from app.services.task_status import update_status
 from app.utils.douyin_url import normalize_douyin_url
 from app.utils.link_router import parse_section, resolve_link
 from app.utils.logger import get_logger
-from app.utils.note_helper import prepend_source_link
+from app.utils.note_helper import extract_embedded_vision_images, prepend_source_link
 from app.utils.path_helper import get_data_dir
 from app.utils.url_parser import extract_video_id, normalize_video_url
 from app.validators.video_url_validator import is_supported_video_url
@@ -121,6 +124,14 @@ def _read_json_if_exists(path: Path) -> Optional[Dict[str, Any]]:
         return None
 
 
+def _attach_video_path(path: Path, video: Path) -> None:
+    with task_submission_lock:
+        current = _read_json_if_exists(path)
+        if current and isinstance(current.get("audio_meta"), dict):
+            current["audio_meta"]["video_path"] = str(video)
+            _atomic_write_json(path, current)
+
+
 def _format_segment_time(seconds: float) -> str:
     total = max(0, int(float(seconds or 0)))
     hours, rem = divmod(total, 3600)
@@ -161,21 +172,8 @@ def _resolve_style_and_prompt(
     if not candidate:
         resolved = str(styles_data.get("default_style") or "detailed")
     else:
-        resolved = candidate
-        cand_lower = candidate.lower()
-        for item in styles_data.get("all") or []:
-            value = str(item.get("value") or item.get("id") or "")
-            label = str(item.get("label") or item.get("name") or "")
-            if value.lower() == cand_lower or label.lower() == cand_lower:
-                resolved = value
-                break
-
-    style_prompt = get_style_format(resolved) or ""
-    if resolved == "skill":
-        skill = load_note_skill()
-        if skill:
-            style_prompt = (style_prompt + "\n\n" + skill).strip()
-    return resolved, style_prompt
+        resolved = resolve_style_name(candidate, styles_data.get("all") or [])
+    return resolved, get_style_format(resolved)
 
 
 def resolve_prepare_source(source: str, platform: str = "auto") -> Tuple[str, str]:
@@ -315,13 +313,17 @@ def _build_illustration_guide(
     is_image_post: bool = False,
 ) -> str:
     if is_image_post and sheet_count > 0:
+        target = (
+            "按 `style_prompt` 指定的文体和篇幅选用原文与图中证据"
+            if style in NON_COURSE_STYLES else "按 `style_prompt` 融合原文与图中信息撰写深度图文笔记"
+        )
         return (
             f"图文帖子/长文素材已就绪（task_id={task_id}，目标风格：{style}，"
             f"共 {frame_count} 张高清原图 / {sheet_count} 张 2×2 拼图）：\n"
             "1. 使用 `read_file` 阅读 `transcript_file` 中的原文标题、正文文案或长文 Markdown。\n"
             "2. 使用 `read_file` 逐张审看 `contact_sheets`（每格标有 `#序号 图XX`）以及文字密集的 `frames[].path` 高清原图，提取所有印在图片里的干货清单、思维导图、表格、公式与代码。\n"
-            "3. 按 `style_prompt` 融合原文与图中信息撰写深度图文笔记，并在对应章节用 `![图XX：内容说明](frames[].url)` 嵌入真实原图。\n"
-            f"4. 调用 `shizhi commit {task_id} --file <note.md>`（或宿主提交工具）写入笔记库，回读确认 SUCCESS 后返回链接。"
+            f"3. {target}，并在对应章节用 `![图XX：内容说明](frames[].url)` 嵌入真实原图。\n"
+            f"4. 调用 `mozhou commit {task_id} --file <note.md>`（或宿主提交工具）写入笔记库，回读确认 SUCCESS 后返回链接。"
         )
     if illustrated and sheet_count > 0:
         return (
@@ -331,29 +333,14 @@ def _build_illustration_guide(
             "2. 使用 `read_file` 逐张亲眼审看 `contact_sheets` 中的 2×2 高清时间戳拼图（每格左上角标有 `#序号 MM:SS`）。\n"
             "3. 结合 `frames[].detail_reason` 和前后画面自行定位重点时段，直接核对 `frames[].path` 的高清单帧。小字、公式、代码和参数要逐帧对照，按 `style_prompt` 保留未口述的内容、缩进和单位，模糊处标时间待核对。\n"
             "4. 按需在对应步骤插入原帧 `![画面说明（mm:ss）](帧地址)`，只使用 `frames[].url` 中核对过的图片，跳过重复页和无信息镜头。\n"
-            f"5. 调用 `shizhi commit {task_id} --file <note.md>`（或已接入的提交工具）写入笔记库，回读确认 SUCCESS 和正文后返回链接。"
+            f"5. 调用 `mozhou commit {task_id} --file <note.md>`（或已接入的提交工具）写入笔记库，回读确认 SUCCESS 和正文后返回链接。"
         )
     return (
         f"笔记素材已就绪（task_id={task_id}，目标风格：{style}，纯转写模式）：\n"
         "1. 使用 `read_file` 阅读 `transcript_file` 完整带时间戳转写文本。\n"
         "2. 按 `style_prompt` 指定的文体和结构写中文 Markdown 正文。仅有转写时，不推测画面内容。\n"
-        f"3. 调用 `shizhi commit {task_id} --file <note.md>`（或已接入的提交工具）写入笔记库，回读确认 SUCCESS 和正文后返回链接。"
+        f"3. 调用 `mozhou commit {task_id} --file <note.md>`（或已接入的提交工具）写入笔记库，回读确认 SUCCESS 和正文后返回链接。"
     )
-
-
-def extract_embedded_vision_images(task_id: str, markdown: str) -> List[Dict[str, str]]:
-    """提取 Markdown 中内联引用的本任务 `/media/vision/{task_id}/...` 图片（按出现顺序去重）。"""
-    pattern = re.compile(r"!\[([^\]]*)\]\((/media/vision/" + re.escape(task_id) + r"/[^)\s]+)\)")
-    seen: set[str] = set()
-    results: List[Dict[str, str]] = []
-    for match in pattern.finditer(markdown or ""):
-        alt = (match.group(1) or "").strip()
-        url = (match.group(2) or "").strip()
-        if not url or url in seen:
-            continue
-        seen.add(url)
-        results.append({"alt": alt, "url": url})
-    return results
 
 
 def _resolve_existing_video_path(
@@ -727,10 +714,7 @@ def prepare_note_materials(
                             audio_meta.video_path = str(video_path)
                             _atomic_write_json(audio_cache_file, asdict(audio_meta))
                             if existing_note_json:
-                                existing_am = existing_note_json.get("audio_meta")
-                                if isinstance(existing_am, dict):
-                                    existing_am["video_path"] = str(video_path)
-                                    _atomic_write_json(note_dir / f"{resolved_task_id}.json", existing_note_json)
+                                _attach_video_path(note_dir / f"{resolved_task_id}.json", video_path)
                     except ValueError as exc:
                         if "纯音频" in str(exc):
                             visual_warning = str(exc)
@@ -806,6 +790,8 @@ def prepare_note_materials(
 
         # 5. 保存/合并 .request.json 快照（兼容 RetryTaskForm 与风格重写复用）
         request_snapshot["image_recognition"] = bool(illustrated)
+        if was_already_success and existing_req.get("style"):
+            request_snapshot["style"] = existing_req["style"]
         _atomic_write_json(note_dir / f"{resolved_task_id}.request.json", request_snapshot)
 
         final_status = TaskStatus.SUCCESS.value if was_already_success else TaskStatus.PREPARED.value
@@ -1077,13 +1063,16 @@ def commit_note_content(
             final_title = heading
     audio_meta["title"] = final_title
 
+    current = version_info(note_json_path, existing_json) if existing_json.get("markdown") else None
     final_style = (
         str(style or "").strip()
+        or (current and current["style"])
         or str(existing_prepared.get("style") or "").strip()
         or str(existing_req.get("style") or "").strip()
         or str(existing_json.get("style") or "").strip()
         or "detailed"
     )
+    added = new_version_fields(note_json_path, existing_json, final_style) if current and current["style"] != final_style else {}
 
     source_url = (
         str(existing_prepared.get("source_url") or "").strip()
@@ -1181,6 +1170,7 @@ def commit_note_content(
     # 4. 原子写入主笔记 JSON 和 Markdown
     note_payload: Dict[str, Any] = {
         **existing_json,
+        **added,
         "markdown": final_markdown,
         "transcript": transcript_data,
         "audio_meta": audio_meta,
@@ -1188,8 +1178,13 @@ def commit_note_content(
         "author_agent": agent_label,
         "embedded_images": embedded_images,
     }
-    _atomic_write_json(note_json_path, note_payload)
-    _atomic_write_text(md_path, final_markdown)
+    with task_submission_lock:
+        if (_read_json_if_exists(note_json_path) or {}) != existing_json:
+            raise ValueError("笔记已更新或删除，请刷新后再写入。")
+        _atomic_write_json(note_json_path, note_payload)
+        _atomic_write_text(md_path, final_markdown)
+        if added:
+            library_dao.set_version_count(valid_id, len(added["versions"]) + 1)
 
     # 5. 更新 SQLite 笔记库
     upsert_data: Dict[str, Any] = {
@@ -1273,8 +1268,8 @@ def illustrate_existing_note(
 ) -> Dict[str, Any]:
     """一键将已有纯文字笔记升级为内联配图的图文笔记（必要时自动执行关键帧画面识别 + 融合重写）。"""
     valid_id = _validate_task_id(task_id)
-    if mode not in ("keyframes", "agent-clips"):
-        raise ValueError("不支持的画面识别模式")
+    if mode != "keyframes":
+        raise ValueError("自动选段已停用，请使用智能识别。")
 
     note_dir = _get_note_output_dir()
     note_json_path = note_dir / f"{valid_id}.json"
@@ -1282,6 +1277,7 @@ def illustrate_existing_note(
         raise ValueError("笔记文件不存在，无法升级为图文笔记。")
 
     note_data = _read_json_if_exists(note_json_path) or {}
+    original = version_info(note_json_path, note_data)
     audio_meta = note_data.get("audio_meta") if isinstance(note_data.get("audio_meta"), dict) else {}
     transcript = note_data.get("transcript") if isinstance(note_data.get("transcript"), dict) else {}
     existing_req = _read_json_if_exists(note_dir / f"{valid_id}.request.json") or {}
@@ -1311,8 +1307,6 @@ def illustrate_existing_note(
                 captions=raw_caps if isinstance(raw_caps, list) else None,
             )
         else:
-            if mode == "agent-clips" and not public_upload_consent:
-                raise ValueError("请先同意将转写发送至 LongCat 并将自动选出的片段上传至 Uguu 公网临时空间。")
             video_path = visual_analysis.find_video(audio_meta)
             if video_path is None:
                 raw_vpath = audio_meta.get("video_path")
@@ -1336,9 +1330,7 @@ def illustrate_existing_note(
                     dl_video = _call_with_section(downloader.download_video, resolved_url, section=section, high_detail=True)
                     if dl_video and Path(dl_video).is_file() and Path(dl_video).suffix.lower() in _VIDEO_SUFFIXES:
                         video_path = Path(dl_video).resolve()
-                        audio_meta["video_path"] = str(video_path)
-                        note_data["audio_meta"] = audio_meta
-                        _atomic_write_json(note_json_path, note_data)
+                        _attach_video_path(note_json_path, video_path)
                         audio_cache_path = note_dir / f"{valid_id}_audio.json"
                         if audio_cache_path.is_file():
                             cached_a = _read_json_if_exists(audio_cache_path) or {}
@@ -1355,7 +1347,6 @@ def illustrate_existing_note(
                 mode=mode,
                 transcript=transcript,
                 caption=title,
-                public_upload_consent=mode == "agent-clips" and public_upload_consent,
                 course_detail=resolved_style == "skill",
             )
 
@@ -1367,6 +1358,8 @@ def illustrate_existing_note(
         model_name=model_name,
         include_visual=True,
         visual_mode=mode,
+        replace_version_id=original["active_version_id"] if original["style"] == resolved_style else None,
+        revision=original["revision"],
     )
     embedded = extract_embedded_vision_images(valid_id, rewritten.get("markdown") or "")
     return {

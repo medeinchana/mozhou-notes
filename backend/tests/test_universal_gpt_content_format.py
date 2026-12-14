@@ -29,6 +29,7 @@ def _install_stubs():
         return "PROMPT_BODY"
 
     prompt_builder_mod.generate_base_prompt = _generate_base_prompt
+    prompt_builder_mod.get_style_format = lambda _style: ""
 
     prompt_mod = types.ModuleType("app.gpt.prompt")
     prompt_mod.BASE_PROMPT = ""

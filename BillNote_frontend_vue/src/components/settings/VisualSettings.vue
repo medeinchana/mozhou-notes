@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { CheckCircle2, AlertCircle, Eye, KeyRound, Trash2 } from 'lucide-vue-next'
-import { api, type ApiVisualConfig } from '@/services/api'
+import { CheckCircle2, AlertCircle, ScanText, Eye, Trash2 } from 'lucide-vue-next'
+import { api, type ApiVisualConfig, type ApiVisualConfigUpdate, type KeyframeStrategy } from '@/services/api'
 import {
   formatModelDisplayLabel,
   formatModelSelectionKey,
@@ -20,6 +20,7 @@ interface VisualOptionGroup {
 const config = ref<ApiVisualConfig | null>(null)
 const optionGroups = ref<VisualOptionGroup[]>([])
 const selectedKey = ref('')
+const strategy = ref<KeyframeStrategy>('full')
 const longcatKeyInput = ref('')
 const loading = ref(true)
 const saving = ref(false)
@@ -27,10 +28,7 @@ const clearingKey = ref(false)
 const message = ref('')
 const error = ref('')
 
-const keyframesReady = computed(() => Boolean(config.value?.mode_ready?.keyframes ?? config.value?.ready))
-const agentClipsReady = computed(() => Boolean(config.value?.mode_ready?.['agent-clips']))
-const keyframesMissing = computed(() => config.value?.mode_missing?.keyframes ?? config.value?.missing ?? [])
-const agentClipsMissing = computed(() => config.value?.mode_missing?.['agent-clips'] ?? [])
+const longcatReady = computed(() => config.value?.longcat_configured || Boolean(longcatKeyInput.value.trim()))
 
 const allOptions = computed(() => optionGroups.value.flatMap(group => group.models))
 const selectedOption = computed(() => allOptions.value.find(item => item.value === selectedKey.value) ?? null)
@@ -39,23 +37,17 @@ const longcatSourceText = computed(() => {
   const source = config.value?.longcat_source ?? 'none'
   if (source === 'config') return '已通过本页设置配置'
   if (source === 'env') return '已通过环境变量 LONGCAT_API_KEY 配置'
-  return '未配置（仅自动选段需要）'
+  return '未配置'
 })
 
 function formatVisualModelLabel(providerId: string, modelName: string): string {
-  const base = formatModelDisplayLabel(providerId, modelName)
-  return modelName.toLowerCase() === 'deepseek-v4.1-flash' ? `${base} · 推荐` : base
+  return formatModelDisplayLabel(providerId, modelName)
 }
 
 async function loadProviderModels(): Promise<VisualOptionGroup[]> {
   const groups = await loadUsableModelGroups()
   return groups.map(group => {
-    const models = [...group.models]
-      .sort((a, b) => {
-        const aPref = a.modelName.toLowerCase() === 'deepseek-v4.1-flash' ? 0 : 1
-        const bPref = b.modelName.toLowerCase() === 'deepseek-v4.1-flash' ? 0 : 1
-        return aPref - bPref
-      })
+    const models = group.models
       .map(item => ({
         ...item,
         label: formatVisualModelLabel(item.providerId, item.modelName),
@@ -74,11 +66,25 @@ async function load() {
   try {
     const [visualCfg, groups] = await Promise.all([api.getVisualConfig(), loadProviderModels()])
     config.value = visualCfg
+    strategy.value = visualCfg.keyframe_strategy ?? 'full'
     const nextGroups: VisualOptionGroup[] = groups.map(group => ({
       ...group,
       models: [...group.models],
     }))
 
+    if (visualCfg.longcat_model && !nextGroups.some(g => g.providerId === 'longcat')) {
+      nextGroups.push({
+        providerId: 'longcat',
+        providerName: 'LongCat',
+        models: [{
+          value: formatModelSelectionKey('longcat', visualCfg.longcat_model),
+          providerId: 'longcat',
+          providerName: 'LongCat',
+          modelName: visualCfg.longcat_model,
+          label: visualCfg.longcat_model,
+        }],
+      })
+    }
     if (visualCfg.provider_id && visualCfg.model_name) {
       const savedValue = formatModelSelectionKey(visualCfg.provider_id, visualCfg.model_name)
       const exists = nextGroups.some(group => group.models.some(item => item.value === savedValue))
@@ -106,9 +112,7 @@ async function load() {
     } else {
       optionGroups.value = nextGroups
       const flat = nextGroups.flatMap(group => group.models)
-      const preferred =
-        flat.find(item => item.modelName.toLowerCase() === 'deepseek-v4.1-flash') ?? flat[0]
-      selectedKey.value = preferred?.value ?? ''
+      selectedKey.value = flat[0]?.value ?? ''
     }
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
@@ -122,8 +126,9 @@ async function save() {
   message.value = ''
   error.value = ''
   try {
-    const payload: { provider_id?: string; model_name?: string; longcat_api_key?: string } = {}
-    if (selectedOption.value) {
+    const payload: ApiVisualConfigUpdate = { keyframe_strategy: strategy.value }
+    if (selectedOption.value && (selectedOption.value.providerId !== config.value?.provider_id ||
+        selectedOption.value.modelName !== config.value?.model_name)) {
       payload.provider_id = selectedOption.value.providerId
       payload.model_name = selectedOption.value.modelName
     }
@@ -165,68 +170,50 @@ onMounted(load)
     <div>
       <h2 id="visual-settings-heading" class="text-[16px] font-semibold">画面识别</h2>
       <p class="mt-1 text-[12px] leading-6 text-muted">
-        为智能识别选择能看图的模型。需要分析连续动作时，可另行配置 LongCat 自动选段。
+        电脑自动挑选关键画面。你可以只让模型看难图，也可以让它看全部关键画面。
       </p>
     </div>
 
     <p v-if="loading" class="text-sm text-muted" role="status">正在读取画面识别配置…</p>
 
     <template v-else-if="config">
-      <!-- 双模式就绪状态卡 -->
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
-        <div class="rounded-xl border border-line bg-surface p-4 space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <span class="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink">
-              <Eye :size="14" class="text-accent" /> 智能识别
+      <fieldset v-if="config.keyframe_strategy" class="grid grid-cols-1 gap-3 sm:grid-cols-2" :disabled="saving">
+        <legend class="sr-only">视频画面识别方式</legend>
+        <label
+          v-for="option in (['budget', 'full'] as const)" :key="option"
+          class="flex cursor-pointer items-start gap-3 rounded-xl border p-4 transition-colors focus-within:ring-2 focus-within:ring-accent/30"
+          :class="strategy === option ? 'border-accent bg-accent/5' : 'border-line bg-surface hover:border-accent/50'"
+        >
+          <component :is="option === 'budget' ? ScanText : Eye" :size="18" class="mt-0.5 shrink-0 text-accent" aria-hidden="true" />
+          <span class="min-w-0 flex-1">
+            <span class="block text-sm font-semibold text-ink">{{ option === 'budget' ? '本机优先' : '完整识别' }}</span>
+            <span v-if="option === 'budget'" class="mt-1.5 block text-xs leading-5 text-muted">
+              先在本机读中英文。看不清的公式、代码和图表交给 LongCat，每个视频最多 {{ config.review_request_limit }} 次，每次最多 2 张。
             </span>
-            <span
-              class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-              :class="keyframesReady ? 'border-success/25 bg-success/10 text-success' : 'border-warning/25 bg-warning/10 text-warning'"
-            >
-              <CheckCircle2 v-if="keyframesReady" :size="12" />
-              <AlertCircle v-else :size="12" />
-              {{ keyframesReady ? '已就绪' : '未就绪' }}
+            <span v-else class="mt-1.5 block text-xs leading-5 text-muted">
+              所有关键画面都由下方模型识别，必要时再核对高清原图。适合图表和演示较多的视频。
             </span>
-          </div>
-          <p class="text-[11.5px] leading-5 text-muted">
-            本机自动选取最多 {{ config.max_frames || 40 }} 张关键画面，按需用高清原帧核对细节。使用远程模型会发送图片，复核可能额外计费。
-          </p>
-          <p class="text-[11px] text-faint">
-            当前生效模型：<span class="font-mono text-ink-2">{{ config.model || config.model_name || '未配置' }}</span>
-          </p>
-          <p v-if="!keyframesReady && keyframesMissing.length" class="text-[11px] text-amber-700">
-            缺少配置：{{ keyframesMissing.join('、') }}
-          </p>
-        </div>
+          </span>
+          <input v-model="strategy" type="radio" name="video-recognition" :value="option" class="mt-1 accent-[var(--color-accent)]" />
+        </label>
+      </fieldset>
 
-        <div class="rounded-xl border border-line bg-surface p-4 space-y-2">
-          <div class="flex items-center justify-between gap-2">
-            <span class="inline-flex items-center gap-1.5 text-[13px] font-semibold text-ink">
-              <KeyRound :size="14" class="text-accent" /> 自动选段
-            </span>
-            <span
-              class="inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
-              :class="agentClipsReady ? 'border-success/25 bg-success/10 text-success' : 'border-line bg-surface-2 text-muted'"
-            >
-              <CheckCircle2 v-if="agentClipsReady" :size="12" />
-              <AlertCircle v-else :size="12" />
-              {{ agentClipsReady ? '已就绪' : '未就绪' }}
-            </span>
-          </div>
-          <p class="text-[11.5px] leading-5 text-muted">
-            LongCat 结合带时间戳的转写和画面变化，自动挑选最多 4 个重点片段。使用前需要同意将含音轨的片段上传至 Uguu 公网临时空间。
-          </p>
-          <p v-if="!agentClipsReady && agentClipsMissing.length" class="text-[11px] text-muted">
-            缺少配置：{{ agentClipsMissing.join('、') }}
-          </p>
-        </div>
+      <div v-if="strategy === 'budget'" class="rounded-xl border border-line bg-surface px-4 py-3 text-xs leading-5 text-muted" role="status">
+        <p class="flex items-center gap-2 font-medium text-ink">
+          <CheckCircle2 v-if="config.ocr_available" :size="15" class="text-success" />
+          <AlertCircle v-else :size="15" class="text-warning" />
+          {{ config.ocr_model }} · {{ config.ocr_available ? '本机已就绪' : '本机 OCR 未安装' }}
+        </p>
+        <p v-if="!config.ocr_available" class="mt-1">请先安装本机 OCR 组件，或手动选择完整识别。</p>
+        <p v-else-if="longcatReady" class="mt-1">只将选中的疑难图片直接发给 LongCat，可能产生费用。复核失败时保留本机结果，标记待核对。</p>
+        <p v-else class="mt-1">未配置 LongCat 时，视频只在本机读图。疑难内容会标记为待核对。</p>
       </div>
 
       <!-- 默认视觉模型选择 -->
       <div class="rounded-xl border border-line bg-surface p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label for="visual-model-select" class="text-[13px] font-medium text-ink">
-            智能识别使用的视觉模型
+            {{ strategy === 'budget' ? '图文帖使用的视觉模型' : '完整识别与图文帖使用的视觉模型' }}
           </label>
           <button type="button" class="text-[11.5px] text-accent hover:underline" @click="$emit('open-models')">
             管理模型服务 →
@@ -249,7 +236,7 @@ onMounted(load)
         </select>
 
         <p class="text-[11.5px] leading-5 text-muted">
-          从「模型服务」所有已启用供应商（含本机 CLI 与 API 服务）中汇总可选模型，优先推荐 <span class="font-mono text-ink-2">deepseek-v4.1-flash</span> 或支持多模态读图的视觉模型。
+          请选择支持图片输入的模型。远程服务会收到图片，图文帖单独识别。生成笔记仍使用工作台所选的写作模型。
         </p>
       </div>
 
@@ -257,7 +244,7 @@ onMounted(load)
       <div class="rounded-xl border border-line bg-surface p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <label for="longcat-key-input" class="text-[13px] font-medium text-ink">
-            LongCat API Key（可选 · 自动选段）
+            LongCat API Key（图片识别）
           </label>
           <span
             class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
@@ -285,7 +272,7 @@ onMounted(load)
                 ? '已保存密钥（出于安全不回显；输入新 Key 可覆盖，留空保持不变）'
                 : config.longcat_source === 'env'
                   ? '当前读取环境变量 LONGCAT_API_KEY（输入新 Key 可覆盖）'
-                  : '输入 LongCat API Key（不使用自动选段可留空）'
+                  : '输入 LongCat API Key'
             "
             class="h-10 min-w-0 flex-1 rounded-[9px] border border-line bg-paper px-3 font-mono text-[12px] text-ink outline-none focus:border-accent focus:bg-surface"
           />
@@ -302,7 +289,7 @@ onMounted(load)
         </div>
 
         <p class="text-[11px] text-faint">
-          密钥保存在本机，接口不回显明文。只用智能识别时可留空。
+          密钥保存在本机。疑难图复核和完整识别中的 LongCat 共用此密钥。
         </p>
       </div>
 
@@ -310,7 +297,7 @@ onMounted(load)
         <button
           type="button"
           class="rounded-lg bg-accent px-4 py-2.5 text-[12px] text-white disabled:opacity-50"
-          :disabled="saving || clearingKey || (!selectedOption && !longcatKeyInput.trim())"
+          :disabled="saving || clearingKey || (strategy === 'budget' ? !config.ocr_available : !selectedOption && !longcatKeyInput.trim())"
           @click="save"
         >
           {{ saving ? '保存中…' : '保存画面识别配置' }}

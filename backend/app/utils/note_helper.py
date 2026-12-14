@@ -27,6 +27,21 @@ def latest_markdown(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def extract_embedded_vision_images(task_id: str, markdown: str) -> list[dict[str, str]]:
+    """提取 Markdown 中内联引用的本任务 `/media/vision/{task_id}/...` 图片（按出现顺序去重）。"""
+    pattern = re.compile(r"!\[([^\]]*)\]\((/media/vision/" + re.escape(task_id) + r"/[^)\s]+)\)")
+    seen: set[str] = set()
+    results: list[dict[str, str]] = []
+    for match in pattern.finditer(markdown or ""):
+        alt = (match.group(1) or "").strip()
+        url = (match.group(2) or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        results.append({"alt": alt, "url": url})
+    return results
+
+
 def prose_lines(lines: list[str]) -> Iterator[tuple[int, int]]:
     """跳过围栏代码块，避免把示例代码里的注释和字符串改成章节或链接。"""
     fence = ""

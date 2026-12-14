@@ -30,7 +30,6 @@ import {
   type ApiObsidianStatus,
   type ApiVisualConfig,
   type VisualBatchItem,
-  type VisualMode,
 } from '@/services/api'
 import { openObsidianUri } from '@/utils/obsidian'
 import { currentTheme } from '@/design/themes'
@@ -70,13 +69,10 @@ const selected = ref<string[]>([])
 const batch = ref<VisualBatchItem[]>([])
 const batchError = ref('')
 const submittingBatch = ref(false)
-const batchMode = ref<VisualMode>('keyframes')
-const uploadConsent = ref(false)
 const visualConfig = ref<ApiVisualConfig | null>(null)
-const batchModeReady = computed(() => visualConfig.value?.mode_ready?.[batchMode.value]
-  ?? (batchMode.value === 'keyframes' && visualConfig.value?.ready))
+const batchModeReady = computed(() => visualConfig.value?.mode_ready?.keyframes
+  ?? visualConfig.value?.ready)
 
-const failedBatchMode = computed(() => batch.value.find(item => item.status === 'failed')?.mode ?? 'keyframes')
 const activeBatch = computed(() => batch.value.some(item => item.status === 'running' || item.status === 'queued'))
 const batchLabels = { queued: '排队中', running: '配图中', done: '已完成', failed: '失败', skipped: '已跳过' }
 let timer: number | undefined
@@ -104,14 +100,13 @@ async function refreshBatch() {
   }
 }
 
-async function submitBatch(ids: string[], mode = batchMode.value) {
-  if (!ids.length || submittingBatch.value || activeBatch.value || (mode === 'agent-clips' && !uploadConsent.value)) return
+async function submitBatch(ids: string[]) {
+  if (!ids.length || submittingBatch.value || activeBatch.value) return
   batchVersion++
   submittingBatch.value = true
   batchError.value = ''
   try {
-    batch.value = await api.startVisualBatch(ids, mode, mode === 'agent-clips' && uploadConsent.value)
-    uploadConsent.value = false
+    batch.value = await api.startVisualBatch(ids, 'keyframes', false)
     selected.value = []
     batchDialog.value?.close()
   } catch (error) {
@@ -217,17 +212,11 @@ async function syncGroupToObsidian(groupId: string, groupName: string) {
 
 function retryFailedBatch() {
   const ids = batch.value.filter(item => item.status === 'failed').map(item => item.id)
-  if (failedBatchMode.value === 'agent-clips') {
-    batchMode.value = 'agent-clips'
-    selected.value = ids
-    return openBatchModal()
-  }
-  return submitBatch(ids, 'keyframes')
+  return submitBatch(ids)
 }
 
 async function openBatchModal() {
   batchError.value = ''
-  uploadConsent.value = false
   visualConfig.value = null
   selected.value = selected.value.filter(id => completedCandidates.value.some(note => note.id === id))
   batchModalOpen.value = true
@@ -293,46 +282,56 @@ const completedCandidates = computed(() =>
   combinedOrderedNotes.value.filter(n => n.status === 'done'),
 )
 
+const visualBatchLimit = computed(() => library.taskLimits.visual_batch)
 const allModalCandidatesSelected = computed(
   () =>
     completedCandidates.value.length > 0 &&
-    completedCandidates.value.slice(0, 50).every(n => selected.value.includes(n.id)),
+    completedCandidates.value.slice(0, visualBatchLimit.value).every(n => selected.value.includes(n.id)),
 )
 
 function toggleSelectAllModal() {
   if (allModalCandidatesSelected.value) {
     selected.value = []
   } else {
-    selected.value = completedCandidates.value.slice(0, 50).map(n => n.id)
+    selected.value = completedCandidates.value.slice(0, visualBatchLimit.value).map(n => n.id)
   }
 }
 
-const totalPages = computed(() => Math.max(1, Math.ceil(combinedOrderedNotes.value.length / pageSize)))
-const pagedNotes = computed(() =>
-  combinedOrderedNotes.value.slice((page.value - 1) * pageSize, page.value * pageSize),
-)
-const pagedIdSet = computed(() => new Set(pagedNotes.value.map(n => n.id)))
+// 总览中，大专题不占用未分组笔记的分页名额。搜索和专题页按匹配的笔记分页。
+const overview = computed(() => !inTopic.value && !query.value.trim() && statusFilter.value === 'all')
+const showCovers = computed(() => overview.value && viewMode.value === 'grid')
+const pageTotal = computed(() => overview.value ? orderedStandalone.value.length : combinedOrderedNotes.value.length)
+const totalPages = computed(() => Math.max(1, Math.ceil(pageTotal.value / pageSize)))
+const pageStart = computed(() => (page.value - 1) * pageSize)
+const pageUngrouped = computed(() => orderedStandalone.value.slice(pageStart.value, pageStart.value + pageSize))
 
-const pageUngrouped = computed(() =>
-  orderedStandalone.value.filter(note => pagedIdSet.value.has(note.id)),
+const pageGroups = computed(() => {
+  let start = pageStart.value - orderedStandalone.value.length
+  return orderedGroupBuckets.value.map(group => {
+    const total = group.notes.length
+    const offset = overview.value ? 0 : Math.max(0, start)
+    const end = overview.value ? 4 : Math.max(0, start + pageSize)
+    start -= total
+    return { ...group, total, offset, notes: group.notes.slice(offset, end) }
+  }).filter(group => group.notes.length)
+})
+
+const visibleGroups = computed(() => showCovers.value
+  ? pageGroups.value.filter(group => isFolderOpen(group.id))
+  : pageGroups.value,
 )
 
-const pageGroups = computed(() =>
-  orderedGroupBuckets.value
-    .map(bucket => ({
-      ...bucket,
-      total: bucket.notes.length,
-      notes: bucket.notes.filter(note => pagedIdSet.value.has(note.id)),
-    }))
-    .filter(bucket => bucket.notes.length > 0),
-)
+function changePage(next: number) {
+  page.value = next
+  if (scrollRoot.value) scrollRoot.value.scrollTop = 0
+}
 
 const allFoldersExpanded = computed(
   () => pageGroups.value.length > 0 && pageGroups.value.every(g => isFolderOpen(g.id)),
 )
 
 function isFolderOpen(groupId: string): boolean {
-  if (query.value.trim()) return true
+  if (!overview.value) return true
   return Boolean(expandedFolders.value[groupId])
 }
 
@@ -417,20 +416,46 @@ function statusLabel(status: NoteSummary['status']): string {
 
 <template>
   <div ref="scrollRoot" class="h-full overflow-y-auto">
-    <div :class="currentTheme === 'shinchan' ? 'page-frame library-page' : 'atelier-home-canvas library-page'">
-      <header class="library-heading flex flex-col justify-center gap-1.5">
-        <h1 class="line-clamp-2 max-w-[62%] font-serif text-[26px] leading-tight font-bold wrap-anywhere text-ink sm:max-w-[70%] sm:text-[32px]" :title="currentGroup?.name">
-          {{ inTopic ? currentGroup?.name || '专题' : '笔记库' }}
-        </h1>
-        <p class="text-xs text-muted tabular-nums sm:text-sm">
-          <strong class="text-accent">{{ scopedNotes.length }}</strong> 篇笔记
-          <template v-if="!inTopic"> · {{ standaloneTotal }} 篇未分组 · {{ library.groups.length }} 个专题</template>
-        </p>
+    <div class="library-page collection-page" :class="currentTheme === 'shinchan' ? 'page-frame' : 'atelier-home-canvas'">
+      <header class="library-heading">
+        <div class="min-w-0">
+          <h1 class="line-clamp-2 font-serif text-[32px] leading-tight font-bold wrap-anywhere text-ink" :title="currentGroup?.name">
+            {{ inTopic ? currentGroup?.name || '专题' : '笔记库' }}
+          </h1>
+          <p class="mt-1.5 text-[13px] text-muted tabular-nums">
+            <strong class="text-accent">{{ scopedNotes.length }}</strong> 篇笔记
+            <template v-if="!inTopic"> · {{ library.groups.length }} 个专题 · {{ standaloneTotal }} 篇未分组</template>
+          </p>
+        </div>
+        <div class="collection-actions">
+          <button
+            type="button"
+            class="collection-action"
+            aria-label="批量配图"
+            title="批量配图"
+            aria-haspopup="dialog"
+            @click="openBatchModal"
+          >
+            <ImageIcon :size="14.5" />
+            <span>批量配图</span>
+          </button>
+
+          <button
+            type="button"
+            class="collection-action"
+            aria-label="导入 Obsidian"
+            aria-haspopup="dialog"
+            title="批量将笔记及关键帧配图同步到本机 Obsidian 仓库"
+            @click="openObsidianModal"
+          >
+            <BookOpen :size="14.5" class="text-accent" />
+            <span>导入 Obsidian</span>
+          </button>
+        </div>
       </header>
 
-      <!-- 全宽筛选 + 搜索 + 视图切换 + 批量配图控制栏 -->
-      <div class="mt-4 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2.5 md:flex md:gap-3">
-        <div class="atelier-seg-pills" role="group" aria-label="筛选笔记">
+      <div class="collection-toolbar">
+        <div class="collection-tabs" role="group" aria-label="筛选笔记">
           <RouterLink v-if="inTopic" :to="{ name: 'library' }" class="inline-flex h-9 items-center gap-1.5 px-1 text-[13px] font-medium whitespace-nowrap text-accent hover:underline">
             <ArrowLeft :size="15" /> 全部笔记
           </RouterLink>
@@ -441,7 +466,7 @@ function statusLabel(status: NoteSummary['status']): string {
             :aria-pressed="statusFilter === 'all'"
             @click="statusFilter = 'all'"
           >
-            全部
+            {{ inTopic ? '全部' : '全部笔记' }}
           </button>
           <button
             v-if="!inTopic"
@@ -450,7 +475,7 @@ function statusLabel(status: NoteSummary['status']): string {
             :aria-pressed="statusFilter === 'standalone'"
             @click="statusFilter = 'standalone'"
           >
-            单条视频
+            未分组
           </button>
           <button
             v-if="preparedCount > 0"
@@ -463,7 +488,7 @@ function statusLabel(status: NoteSummary['status']): string {
           </button>
         </div>
 
-        <div class="search-bar flex h-10 min-w-0 flex-1 items-center gap-2 rounded-[10px] border border-line bg-surface px-3 transition-colors max-md:order-first">
+        <div class="search-bar flex min-w-0 items-center gap-2 rounded-[10px] border border-line bg-surface px-3 focus-within:border-accent">
           <Search :size="15" class="shrink-0 text-muted" />
           <input
             v-model="query"
@@ -483,51 +508,26 @@ function statusLabel(status: NoteSummary['status']): string {
           </button>
         </div>
 
-        <div class="contents md:flex md:items-center md:gap-3">
-          <div class="atelier-view-toggle justify-self-end" role="group" aria-label="切换视图">
-            <button
-              type="button"
-              :class="{ 'is-active': viewMode === 'grid' }"
-              :aria-pressed="viewMode === 'grid'"
-              title="视觉画廊视图"
-              aria-label="视觉画廊视图"
-              @click="viewMode = 'grid'"
-            >
-              <LayoutGrid :size="15" />
-            </button>
-            <button
-              type="button"
-              :class="{ 'is-active': viewMode === 'list' }"
-              :aria-pressed="viewMode === 'list'"
-              title="紧凑目录视图"
-              aria-label="紧凑列表视图"
-              @click="viewMode = 'list'"
-            >
-              <List :size="15" />
-            </button>
-          </div>
-
-          <span class="h-4 w-px bg-line max-md:hidden" aria-hidden="true" />
-
+        <div class="atelier-view-toggle justify-self-end" role="group" aria-label="切换视图">
           <button
             type="button"
-            class="inline-flex h-10 items-center justify-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 text-[13px] font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent max-md:order-first md:px-3.5"
-            aria-haspopup="dialog"
-            @click="openBatchModal"
+            :class="{ 'is-active': viewMode === 'grid' }"
+            :aria-pressed="viewMode === 'grid'"
+            title="视觉画廊视图"
+            aria-label="视觉画廊视图"
+            @click="viewMode = 'grid'"
           >
-            <ImageIcon :size="14.5" />
-            <span>批量配图</span>
+            <LayoutGrid :size="15" />
           </button>
-
           <button
             type="button"
-            class="inline-flex h-10 items-center justify-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 text-[13px] font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent max-md:order-first md:px-3.5"
-            aria-haspopup="dialog"
-            title="批量将笔记及关键帧配图同步到本机 Obsidian 仓库"
-            @click="openObsidianModal"
+            :class="{ 'is-active': viewMode === 'list' }"
+            :aria-pressed="viewMode === 'list'"
+            title="紧凑目录视图"
+            aria-label="紧凑列表视图"
+            @click="viewMode = 'list'"
           >
-            <BookOpen :size="14.5" class="text-accent" />
-            <span>导入 Obsidian</span>
+            <List :size="15" />
           </button>
         </div>
       </div>
@@ -603,91 +603,11 @@ function statusLabel(status: NoteSummary['status']): string {
         <p v-else class="mt-3 text-sm text-ink">还没有笔记，去工作台粘贴视频链接或导入文件吧。</p>
       </div>
 
-      <!-- ① 置顶区：最新单条视频（永远排在专题文件夹之前） -->
-      <section v-if="pageUngrouped.length" class="mt-5 md:mt-7">
-        <div class="zj-shelf-head">
-          <h2><FileText :size="20" /> 单条笔记 <span class="atelier-section-pill font-sans">{{ orderedStandalone.length }}</span></h2>
-        </div>
-
-        <div v-if="viewMode === 'grid'" class="zj-note-list">
-          <NoteCard v-for="note in pageUngrouped" :key="note.id" :note="note" @open="openNote(note)" />
-        </div>
-
-        <!-- 紧凑目录表格模式（帧笺笔记库目录-22.png） -->
-        <div v-else class="overflow-hidden rounded-xl border border-line bg-surface">
-          <div class="library-row border-b border-line bg-paper/80 px-4 py-2.5 text-[12.5px] font-medium text-muted max-md:hidden">
-            <span>标题</span>
-            <span>平台</span>
-            <span>归入文件夹</span>
-            <span>状态</span>
-            <span>更新时间 ↓</span>
-          </div>
-          <ul class="divide-y divide-line-soft">
-            <li
-              v-for="note in pageUngrouped"
-              :key="note.id"
-              class="library-row flex cursor-pointer flex-wrap items-center gap-2 px-3 py-3 transition-colors hover:bg-surface-2/60 md:px-4"
-              @click="openNote(note)"
-            >
-              <button type="button" class="flex w-full min-w-0 items-center gap-3 text-left" @click.stop="openNote(note)">
-                <span class="relative h-[46px] w-[82px] shrink-0 overflow-hidden rounded-lg border border-line bg-[#182822] max-sm:hidden">
-                  <img
-                    v-if="note.coverUrl && !brokenThumbs[note.coverUrl]"
-                    :src="note.coverUrl"
-                    referrerpolicy="no-referrer"
-                    alt=""
-                    class="h-full w-full object-cover"
-                    @error="brokenThumbs[note.coverUrl!] = true"
-                  />
-                  <span
-                    v-if="note.duration && note.duration !== '--:--'"
-                    class="absolute bottom-1 right-1 rounded bg-black/70 px-1 py-px font-mono text-[9.5px] text-white"
-                  >
-                    {{ note.duration }}
-                  </span>
-                </span>
-                <span class="min-w-0 text-[14.5px] font-semibold wrap-anywhere text-ink max-md:line-clamp-2 md:truncate" :title="note.title">{{ note.title }}</span>
-                <span v-if="note.duration !== '--:--'" class="ml-auto text-xs tabular-nums text-muted sm:hidden">{{ note.duration }}</span>
-              </button>
-
-              <div class="min-w-0 text-xs text-ink-2 md:text-[13px]">
-                <PlatformBadge class="max-w-full" :platform="note.platform" :label="note.platformLabel || note.author" />
-              </div>
-
-              <div @click.stop>
-                <select
-                  class="h-8 max-w-[84px] rounded-md border border-line bg-paper px-1.5 text-xs text-ink-2 hover:border-accent md:max-w-[118px]"
-                  :value="note.groupId ?? ''"
-                  aria-label="移入文件夹"
-                  @change="moveToGroup(note.id, $event)"
-                >
-                  <option value="">单条置顶</option>
-                  <option v-for="g in library.sortedGroups" :key="g.id" :value="g.id">{{ g.name }}</option>
-                </select>
-              </div>
-
-              <div>
-                <span
-                  class="zj-status-pill"
-                  :class="note.status === 'done' ? 'is-done' : note.status === 'failed' ? 'is-fail' : 'is-warn'"
-                >
-                  <Check v-if="note.status === 'done'" :size="11" />
-                  <Clock3 v-else :size="11" />
-                  {{ statusLabel(note.status) }}
-                </span>
-              </div>
-
-              <span class="ml-auto text-xs text-muted tabular-nums md:ml-0">{{ note.relativeDate }}</span>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <section v-if="pageGroups.length" class="mt-6 md:mt-8">
+      <section v-if="pageGroups.length" class="collection-section">
         <div v-if="!inTopic" class="zj-shelf-head">
           <h2><LibraryBig :size="20" /> 专题书架 <span class="atelier-section-pill font-sans">{{ orderedGroupBuckets.length }}</span></h2>
           <button
-            v-if="!query.trim()"
+            v-if="overview"
             type="button"
             class="text-[12.5px] font-medium text-muted transition-colors hover:text-accent"
             @click="toggleAllFolders"
@@ -696,16 +616,42 @@ function statusLabel(status: NoteSummary['status']): string {
           </button>
         </div>
 
-        <div class="space-y-3">
+        <div v-if="showCovers" class="collection-grid topic-grid">
+          <div v-for="group in pageGroups" :key="group.id" class="relative">
+            <RouterLink
+              class="zj-topic-row"
+              :class="{ 'is-open': isFolderOpen(group.id) }"
+              :style="topicCoverStyle(group)"
+              :to="{ name: 'library', query: { group: group.id } }"
+              :title="group.name"
+            >
+              <span class="zj-volume">卷 {{ String(group.order).padStart(2, '0') }}</span>
+              <span class="zj-topic-name">{{ group.name }}</span>
+              <span class="zj-topic-meta">{{ group.total }} 篇笔记</span>
+            </RouterLink>
+            <button
+              type="button"
+              class="topic-preview"
+              :aria-expanded="isFolderOpen(group.id)"
+              :aria-label="`${isFolderOpen(group.id) ? '收起' : '展开'}专题 ${group.name}`"
+              :title="isFolderOpen(group.id) ? '收起预览' : '预览并管理专题'"
+              @click="toggleFolder(group.id)"
+            >
+              <ChevronDown :size="16" :class="{ 'rotate-180': isFolderOpen(group.id) }" />
+            </button>
+          </div>
+        </div>
+
+        <div class="space-y-3" :class="{ 'mt-5': showCovers && visibleGroups.length }">
           <div
-            v-for="group in pageGroups"
+            v-for="group in visibleGroups"
             :key="group.id"
             class="zj-folder-strip-card"
           >
             <div
-              class="flex items-center justify-between gap-2 px-3 py-3 select-none transition-colors sm:gap-4 sm:px-5 sm:py-3.5"
-              :class="{ 'border-b border-line-soft': isFolderOpen(group.id), 'cursor-pointer hover:bg-surface-2/45': !query.trim() }"
-              @click="!query.trim() && toggleFolder(group.id)"
+              class="topic-header flex items-center justify-between gap-2 px-3 py-3 select-none transition-colors sm:gap-4 sm:px-5"
+              :class="{ 'border-b border-line-soft': isFolderOpen(group.id), 'cursor-pointer hover:bg-surface-2/45': overview }"
+              @click="overview && toggleFolder(group.id)"
             >
               <div class="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-4">
                 <span class="topic-cover topic-swatch" :style="topicCoverStyle(group)" aria-hidden="true" />
@@ -731,13 +677,13 @@ function statusLabel(status: NoteSummary['status']): string {
                     <h3 class="line-clamp-2 text-sm font-semibold wrap-anywhere text-ink sm:text-base" :title="group.name">
                       {{ inTopic ? '专题笔记' : group.name }}
                     </h3>
-                    <p class="mt-0.5 text-[12.5px] text-muted">{{ group.total }} 篇笔记<span v-if="group.total > group.notes.length"> · 本页 {{ group.notes.length }} 篇</span></p>
+                    <p class="mt-0.5 text-[12.5px] text-muted">{{ group.total }} 篇笔记<span v-if="!overview && group.total > group.notes.length"> · 本页 {{ group.notes.length }} 篇</span></p>
                   </template>
                 </div>
               </div>
 
               <!-- 专题操作 -->
-              <div v-if="renamingGroupId !== group.id" class="flex shrink-0 items-center gap-0.5 sm:gap-2.5" @click.stop>
+              <div v-if="renamingGroupId !== group.id" class="topic-actions flex shrink-0 items-center gap-1 sm:gap-2" @click.stop>
                 <span v-if="group.latestLabel" class="w-[132px] text-right text-[12.5px] tabular-nums text-muted max-sm:hidden">
                   更新：{{ group.latestLabel }}
                 </span>
@@ -752,7 +698,7 @@ function statusLabel(status: NoteSummary['status']): string {
                   <Pencil :size="13.5" />
                 </button>
                 <button
-                  v-if="!query.trim()"
+                  v-if="overview"
                   type="button"
                   class="order-last flex size-9 items-center justify-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
                   :aria-expanded="isFolderOpen(group.id)"
@@ -799,8 +745,8 @@ function statusLabel(status: NoteSummary['status']): string {
             </div>
 
             <div v-if="isFolderOpen(group.id)">
-              <div v-if="viewMode === 'grid'" class="zj-note-list bg-paper/60 p-2 sm:p-4">
-                <NoteCard v-for="note in group.notes" :key="note.id" :note="note" @open="openNote(note)" />
+              <div v-if="viewMode === 'grid'" class="collection-grid p-3 sm:p-4">
+                <NoteCard v-for="note in group.notes" :key="note.id" :note="note" show-versions @open="openNote(note)" />
               </div>
 
               <ul v-else class="divide-y divide-line-soft">
@@ -811,7 +757,7 @@ function statusLabel(status: NoteSummary['status']): string {
                   @click="openNote(note)"
                 >
                   <span class="inline-flex w-fit items-center rounded-md bg-accent-soft/75 px-2 py-0.5 font-mono text-[11.5px] font-medium text-accent">
-                    分集 {{ String(epIdx + 1).padStart(2, '0') }}
+                    {{ String(group.offset + epIdx + 1).padStart(2, '0') }}
                   </span>
 
                   <button type="button" class="flex min-w-0 items-center gap-3 text-left max-md:basis-[calc(100%-72px)]" @click.stop="openNote(note)">
@@ -849,7 +795,10 @@ function statusLabel(status: NoteSummary['status']): string {
                     </span>
                   </div>
 
-                  <span class="text-xs text-muted tabular-nums">{{ note.relativeDate }}</span>
+                  <span class="flex flex-wrap items-center gap-1 text-xs text-muted tabular-nums">
+                    {{ note.relativeDate }}
+                    <small v-if="note.versionCount > 1" class="note-version-count">{{ note.versionCount }} 个版本</small>
+                  </span>
                   <select
                     class="h-8 min-w-0 rounded-md border border-line bg-paper px-1.5 text-xs text-ink-2 hover:border-accent max-md:ml-auto max-md:max-w-[84px]"
                     :value="note.groupId ?? ''"
@@ -862,16 +811,106 @@ function statusLabel(status: NoteSummary['status']): string {
                   </select>
                 </li>
               </ul>
+              <RouterLink
+                v-if="overview && group.total > group.notes.length"
+                class="flex items-center justify-center gap-1 border-t border-line-soft py-3 text-[13px] font-medium text-accent hover:underline"
+                :to="{ name: 'library', query: { group: group.id } }"
+              >
+                查看全部 {{ group.total }} 篇 <ChevronRight :size="14" />
+              </RouterLink>
             </div>
           </div>
         </div>
       </section>
 
+      <section v-if="pageUngrouped.length" class="collection-section">
+        <div class="zj-shelf-head">
+          <h2><FileText :size="20" /> 单条笔记 <span class="atelier-section-pill font-sans">{{ orderedStandalone.length }}</span></h2>
+        </div>
+
+        <div v-if="viewMode === 'grid'" class="collection-grid">
+          <NoteCard v-for="note in pageUngrouped" :key="note.id" :note="note" show-versions @open="openNote(note)" />
+        </div>
+
+        <!-- 紧凑目录表格模式（帧笺笔记库目录-22.png） -->
+        <div v-else class="overflow-hidden rounded-xl border border-line bg-surface">
+          <div class="library-row library-columns border-b border-line bg-paper/80 px-4 py-2.5 text-[12.5px] font-medium text-muted">
+            <span>标题</span>
+            <span>平台</span>
+            <span>所属专题</span>
+            <span>状态</span>
+            <span>更新时间 ↓</span>
+          </div>
+          <ul class="divide-y divide-line-soft">
+            <li
+              v-for="note in pageUngrouped"
+              :key="note.id"
+              class="library-row flex cursor-pointer flex-wrap items-center gap-2 px-3 py-3 transition-colors hover:bg-surface-2/60 md:px-4"
+              @click="openNote(note)"
+            >
+              <button type="button" class="flex w-full min-w-0 items-center gap-3 text-left" @click.stop="openNote(note)">
+                <span class="relative h-[46px] w-[82px] shrink-0 overflow-hidden rounded-lg border border-line bg-[#182822] max-sm:hidden">
+                  <img
+                    v-if="note.coverUrl && !brokenThumbs[note.coverUrl]"
+                    :src="note.coverUrl"
+                    referrerpolicy="no-referrer"
+                    alt=""
+                    class="h-full w-full object-cover"
+                    @error="brokenThumbs[note.coverUrl!] = true"
+                  />
+                  <span
+                    v-if="note.duration && note.duration !== '--:--'"
+                    class="absolute bottom-1 right-1 rounded bg-black/70 px-1 py-px font-mono text-[9.5px] text-white"
+                  >
+                    {{ note.duration }}
+                  </span>
+                </span>
+                <span class="min-w-0 text-[14.5px] font-semibold wrap-anywhere text-ink max-md:line-clamp-2 md:truncate" :title="note.title">{{ note.title }}</span>
+                <span v-if="note.duration !== '--:--'" class="ml-auto text-xs tabular-nums text-muted sm:hidden">{{ note.duration }}</span>
+              </button>
+
+              <div class="min-w-0 text-xs text-ink-2 md:text-[13px]">
+                <PlatformBadge class="max-w-full" :platform="note.platform" :label="note.platformLabel || note.author" />
+              </div>
+
+              <div @click.stop>
+                <select
+                  class="h-8 max-w-[84px] rounded-md border border-line bg-paper px-1.5 text-xs text-ink-2 hover:border-accent md:max-w-[118px]"
+                  :value="note.groupId ?? ''"
+                  aria-label="移入文件夹"
+                  @change="moveToGroup(note.id, $event)"
+                >
+                  <option value="">未分组</option>
+                  <option v-for="g in library.sortedGroups" :key="g.id" :value="g.id">{{ g.name }}</option>
+                </select>
+              </div>
+
+              <div>
+                <span
+                  class="zj-status-pill"
+                  :class="note.status === 'done' ? 'is-done' : note.status === 'failed' ? 'is-fail' : 'is-warn'"
+                >
+                  <Check v-if="note.status === 'done'" :size="11" />
+                  <Clock3 v-else :size="11" />
+                  {{ statusLabel(note.status) }}
+                </span>
+              </div>
+
+              <span class="ml-auto flex flex-wrap items-center gap-1 text-xs text-muted tabular-nums md:ml-0">
+                {{ note.relativeDate }}
+                <small v-if="note.versionCount > 1" class="note-version-count">{{ note.versionCount }} 个版本</small>
+              </span>
+            </li>
+          </ul>
+        </div>
+      </section>
+
       <PaginationBar
         v-if="totalPages > 1"
-        v-model:page="page"
+        :page="page"
+        @update:page="changePage"
         :total-pages="totalPages"
-        :total="combinedOrderedNotes.length"
+        :total="pageTotal"
         :page-size="pageSize"
       />
     </div>
@@ -891,7 +930,7 @@ function statusLabel(status: NoteSummary['status']): string {
           <div class="flex shrink-0 items-start justify-between px-4 pt-4 pb-3 sm:px-6 sm:pt-5">
             <div>
               <h2 class="font-serif text-[22px] font-bold text-ink">批量配图</h2>
-              <p class="mt-1 text-[13px] text-muted">选择已完成的笔记，每次最多 50 篇</p>
+              <p class="mt-1 text-[13px] text-muted">选择已完成的笔记，每次最多 {{ visualBatchLimit }} 篇</p>
             </div>
             <button
               type="button"
@@ -905,8 +944,6 @@ function statusLabel(status: NoteSummary['status']): string {
 
           <div class="min-h-0 overflow-y-auto px-4 pb-4 sm:px-6">
             <VisualModePicker
-              v-model="batchMode"
-              v-model:consent="uploadConsent"
               label="批量识别方式"
               :config="visualConfig"
               :model-name="visualConfig?.model || visualConfig?.model_name"
@@ -923,7 +960,7 @@ function statusLabel(status: NoteSummary['status']): string {
                 class="py-1 font-medium text-accent hover:underline"
                 @click="toggleSelectAllModal"
               >
-                {{ allModalCandidatesSelected ? '清空选择' : completedCandidates.length > 50 ? '全选前 50 篇' : '全选' }}
+                {{ allModalCandidatesSelected ? '清空选择' : completedCandidates.length > visualBatchLimit ? `全选前 ${visualBatchLimit} 篇` : '全选' }}
               </button>
             </div>
 
@@ -949,7 +986,7 @@ function statusLabel(status: NoteSummary['status']): string {
                     <input
                       v-model="selected"
                       :value="cand.id"
-                      :disabled="selected.length >= 50 && !selected.includes(cand.id)"
+                      :disabled="selected.length >= visualBatchLimit && !selected.includes(cand.id)"
                       type="checkbox"
                       class="h-4 w-4 accent-[var(--color-accent)] max-sm:row-span-2"
                     />
@@ -984,7 +1021,7 @@ function statusLabel(status: NoteSummary['status']): string {
               <button
                 type="button"
                 class="h-9 rounded-lg bg-accent px-3 text-[13px] font-semibold text-white disabled:opacity-50 sm:px-5"
-                :disabled="!selected.length || selected.length > 50 || !batchModeReady || activeBatch || submittingBatch || (batchMode === 'agent-clips' && !uploadConsent)"
+                :disabled="!selected.length || selected.length > visualBatchLimit || !batchModeReady || activeBatch || submittingBatch"
                 @click="submitBatch(selected)"
               >
                 {{ submittingBatch ? '提交中…' : '开始配图' }}
@@ -1111,7 +1148,42 @@ function statusLabel(status: NoteSummary['status']): string {
 <style scoped>
 .search-bar input::-webkit-search-cancel-button { display: none; }
 
-@media (min-width: 48rem) {
+.library-page :deep(.note-version-count) {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.collection-grid :deep(.zj-note-meta:has(.note-version-count)) {
+  flex-wrap: wrap;
+  row-gap: 3px;
+  min-height: 30px;
+  height: auto;
+}
+
+.topic-grid .zj-topic-row { padding-right: 12%; }
+.topic-grid .zj-topic-name { text-wrap: balance; }
+
+.topic-preview {
+  position: absolute;
+  bottom: 9px;
+  right: 10px;
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  color: var(--color-ink-2);
+  background: color-mix(in srgb, var(--color-surface) 85%, transparent);
+}
+.topic-preview:hover { color: var(--color-accent); background: var(--color-surface); }
+
+.library-columns { display: none; }
+@container collection (min-width: 740px) {
   .library-row, .episode-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) 84px 124px 84px 110px;
@@ -1120,7 +1192,7 @@ function statusLabel(status: NoteSummary['status']): string {
   }
 
   .episode-row {
-    grid-template-columns: 62px minmax(0, 1fr) 78px 80px 100px 108px;
+    grid-template-columns: 40px minmax(0, 1fr) 78px 80px 100px 108px;
   }
 }
 
@@ -1132,10 +1204,31 @@ function statusLabel(status: NoteSummary['status']): string {
   box-shadow: inset 0 0 0 1px #162e2410, 0 2px 3px #162e2412;
 }
 
-@media (max-width: 399px) {
+@container collection (max-width: 739px) {
+  .topic-header { flex-wrap: wrap; }
+  .topic-actions { gap: 1px; }
+  .topic-actions > span, .topic-actions button span { display: none; }
+  .topic-actions button { padding-inline: 0; background: transparent; border: 0; }
+  .episode-row > button { flex: 1 1 calc(100% - 60px); }
+  .episode-row select { margin-left: auto; max-width: 120px; }
+  .library-row > button span[title], .episode-row > button span[title] {
+    display: -webkit-box;
+    white-space: normal;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+  }
+}
+@container collection (max-width: 490px) {
+  .topic-header > :first-child { flex-basis: 100%; }
+  .topic-actions { width: 100%; justify-content: space-between; }
+  .collection-action span { display: none; }
+  .topic-grid .zj-topic-row { min-height: 112px; padding: 10px 10px 10px 19px; }
+  .zj-topic-name { font-size: 15px; }
+}
+@container collection (max-width: 399px) {
   .library-row, .episode-row { column-gap: 5px; }
   :is(.library-row, .episode-row) .zj-status-pill { padding-inline: 6px; }
-  :is(.library-row, .episode-row) :deep(.truncate) { display: none; }
+  :is(.library-row, .episode-row) :deep(.truncate:not([title])) { display: none; }
   :is(.library-row, .episode-row) select { max-width: 78px; }
 }
 </style>

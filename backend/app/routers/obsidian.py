@@ -33,15 +33,7 @@ class ObsidianExportRequest(BaseModel):
     group_id: Optional[str] = None
     mindmap_svg: Optional[str] = None
     plain_only: bool = False
-
-
-def _strip_vision_images(source: str) -> str:
-    import re
-
-    if not source:
-        return ""
-    cleaned = re.sub(r"^[ \t]*!\[[^\]]*\]\(\s*/media/vision/[^)]+\)[ \t]*$", "", source, flags=re.I | re.M)
-    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    revision: Optional[str] = None
 
 
 @router.get("/obsidian/status")
@@ -84,22 +76,15 @@ def update_obsidian_config(data: ObsidianConfigUpdateRequest, request: Request):
 
 @router.post("/obsidian/export")
 def export_to_obsidian(data: ObsidianExportRequest, request: Request):
-    from app.db import library_dao
-
     mgr = ObsidianManager()
-    markdown_override: Optional[str] = None
-    if data.plain_only and data.note_id:
-        single = library_dao.get_note(data.note_id.strip())
-        if single and single.get("markdown"):
-            markdown_override = _strip_vision_images(str(single["markdown"]))
-
     try:
         result = mgr.export_to_vault(
             note_id=data.note_id,
             note_ids=data.note_ids,
             group_id=data.group_id,
             mindmap_svg=data.mindmap_svg,
-            markdown_override=markdown_override,
+            revision=data.revision,
+            plain_only=data.plain_only,
         )
         client_host = request.client.host if request.client else None
         if not is_loopback_host(client_host):
@@ -124,22 +109,15 @@ def export_to_obsidian(data: ObsidianExportRequest, request: Request):
 @router.post("/obsidian/bundle")
 def download_obsidian_bundle(data: ObsidianExportRequest):
     """打包下载含 YAML 属性与关键帧附件的 Obsidian 便携包（.zip），便于跨设备导入。"""
-    from app.db import library_dao
-
     mgr = ObsidianManager()
-    markdown_override: Optional[str] = None
-    if data.plain_only and data.note_id:
-        single = library_dao.get_note(data.note_id.strip())
-        if single and single.get("markdown"):
-            markdown_override = _strip_vision_images(str(single["markdown"]))
-
     try:
         buf, filename = mgr.build_obsidian_bundle_zip(
             note_id=data.note_id,
             note_ids=data.note_ids,
             group_id=data.group_id,
             mindmap_svg=data.mindmap_svg,
-            markdown_override=markdown_override,
+            revision=data.revision,
+            plain_only=data.plain_only,
         )
         encoded = quote(filename)
         return StreamingResponse(

@@ -4,7 +4,7 @@ import { useLibraryStore, type NoteSummary } from '@/stores/library'
 import NoteCover from './NoteCover.vue'
 import PlatformBadge from './PlatformBadge.vue'
 
-const props = defineProps<{ note: NoteSummary; showTopic?: boolean }>()
+const props = defineProps<{ note: NoteSummary; showTopic?: boolean; showVersions?: boolean }>()
 const emit = defineEmits<{ open: [] }>()
 const library = useLibraryStore()
 const statusLabels = { done: '已完成', prepared: '待写入', running: '进行中', pending: '排队中', failed: '需处理' }
@@ -33,6 +33,7 @@ function moveNote(event: Event) {
         <PlatformBadge :platform="note.platform" :label="note.platformLabel || note.author" :show-label="false" />
         <span v-if="note.author" class="truncate">{{ note.author }}</span>
         <span class="shrink-0">{{ note.relativeDate }}</span>
+        <small v-if="showVersions && note.versionCount > 1" class="note-version-count">{{ note.versionCount }} 个版本</small>
         <span v-if="showTopic && note.groupId" class="zj-note-topic truncate">{{ library.groupName(note.groupId) }}</span>
       </div>
     </div>

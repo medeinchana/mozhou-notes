@@ -65,7 +65,7 @@ def _video_item(
         "title": title,
         "duration": int(duration or 0),
         "url": url,
-        "generated": bool(existing and (video_id in existing or bvid in existing)),
+        "generated": bool(existing and (video_id in existing or (page == 1 and bvid in existing))),
     }
 
 
@@ -110,27 +110,33 @@ def _from_season(data: dict, existing: set) -> List[Dict[str, Any]]:
 
 
 def _from_series(mid: str, series_id: str, existing: set) -> List[Dict[str, Any]]:
-    data = _get(
-        "https://api.bilibili.com/x/series/archives",
-        {"mid": mid, "series_id": series_id, "only_unum": 1, "pn": 1, "ps": 100},
-    )
-    if not data:
-        return []
-    items = []
-    for archive in data.get("archives") or []:
-        bvid = archive.get("bvid")
-        if not bvid:
-            continue
-        items.append(
-            _video_item(
-                bvid,
-                archive.get("title") or bvid,
-                archive.get("duration") or 0,
-                f"https://www.bilibili.com/video/{bvid}",
-                existing=existing,
-            )
+    items = {}
+    page = 1
+    total = None
+    while True:
+        data = _get(
+            "https://api.bilibili.com/x/series/archives",
+            {"mid": mid, "series_id": series_id, "only_unum": 1, "pn": page, "ps": 100},
         )
-    return items
+        if not data and page == 1:
+            return []
+        archives = (data or {}).get("archives") or []
+        if total is None:
+            total = int((data.get("page") or {}).get("total") or len(archives))
+        before = len(items)
+        for archive in archives:
+            bvid = archive.get("bvid")
+            if not bvid or bvid in items:
+                continue
+            items[bvid] = _video_item(
+                bvid, archive.get("title") or bvid, archive.get("duration") or 0,
+                f"https://www.bilibili.com/video/{bvid}", existing=existing,
+            )
+        if len(items) >= total:
+            return list(items.values())
+        if len(items) == before:
+            raise ValueError(f"系列列表不完整，已读取 {len(items)}/{total} 条，请稍后重试。")
+        page += 1
 
 
 @router.get("/bilibili/collection")

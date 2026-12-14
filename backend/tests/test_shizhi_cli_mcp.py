@@ -28,6 +28,25 @@ BACKEND_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = BACKEND_ROOT.parent
 
 
+@pytest.mark.parametrize("mode,port", [("desktop", 38484), ("harness", 38485)])
+def test_open_reuses_embedded_web_app_in_browser(monkeypatch, mode, port):
+    monkeypatch.delenv("SHIZHI_API_URL", raising=False)
+    monkeypatch.delenv("SHIZHI_OFFLINE", raising=False)
+    origin = f"http://127.0.0.1:{port}"
+    client = ShizhiClient()
+    monkeypatch.setattr(client, "_probe_health", lambda url, timeout=None: url == origin)
+    monkeypatch.setattr(client, "_spawn_detached", lambda *a, **kw: pytest.fail("duplicate service"))
+    opened = []
+    monkeypatch.setattr("app.cli.client.webbrowser.open", lambda url: opened.append(url) or True)
+
+    status = client.open_app()
+    assert status["mode"] == mode
+    assert status["frontend_url"] == origin
+    assert status["browser_opened"] and status["frontend_running"]
+    assert not client.open_app(no_browser=True)["browser_opened"]
+    assert opened == [origin]
+
+
 def test_cli_reuses_harness_backend_and_its_web_app(monkeypatch):
     monkeypatch.delenv("SHIZHI_API_URL", raising=False)
     monkeypatch.delenv("SHIZHI_OFFLINE", raising=False)

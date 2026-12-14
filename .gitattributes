@@ -1,0 +1,2 @@
+# Preserve CRLF for cmd.exe line continuations, including in source ZIPs.
+/创建墨舟工作台快捷方式.cmd -text whitespace=cr-at-eol

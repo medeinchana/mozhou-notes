@@ -525,23 +525,17 @@ class ShizhiClient:
         desktop_url = f"http://{DEFAULT_BACKEND_HOST}:{DESKTOP_BACKEND_PORT}"
         offline = os.getenv("SHIZHI_OFFLINE", "").strip().lower() in ("1", "true", "yes")
         if not offline and not self._explicit_base_url and not os.getenv("SHIZHI_API_URL") and self._probe_health(desktop_url):
-            return {
-                "mode": "desktop",
-                "backend_url": desktop_url,
-                "frontend_url": None,
-                "backend_running": True,
-                "frontend_running": False,
-                "started_backend": False,
-                "started_frontend": False,
-                "browser_opened": False,
-            }
-
-        backend_url, started_backend = self.ensure_live_backend(wait_seconds=wait_seconds)
-        harness = backend_url == f"http://{DEFAULT_BACKEND_HOST}:{HARNESS_BACKEND_PORT}"
+            backend_url, started_backend = desktop_url, False
+        else:
+            backend_url, started_backend = self.ensure_live_backend(wait_seconds=wait_seconds)
+        mode = {
+            desktop_url: "desktop",
+            f"http://{DEFAULT_BACKEND_HOST}:{HARNESS_BACKEND_PORT}": "harness",
+        }.get(backend_url, "web")
         frontend_port = int(os.getenv("VITE_FRONTEND_PORT", str(DEFAULT_FRONTEND_PORT)))
-        frontend_url = backend_url if harness else f"http://localhost:{frontend_port}"
+        frontend_url = f"http://localhost:{frontend_port}" if mode == "web" else backend_url
 
-        frontend_running = harness or self._probe_url(frontend_url, timeout=1.5)
+        frontend_running = mode != "web" or self._probe_url(frontend_url, timeout=1.5)
         started_frontend = False
         if not frontend_running and (self.frontend_dir / "package.json").is_file():
             npm_bin = shutil.which("npm.cmd") if os.name == "nt" else shutil.which("npm")
@@ -574,7 +568,7 @@ class ShizhiClient:
                 browser_opened = False
 
         return {
-            "mode": "harness" if harness else "web",
+            "mode": mode,
             "backend_url": backend_url,
             "frontend_url": frontend_url,
             "backend_running": True,

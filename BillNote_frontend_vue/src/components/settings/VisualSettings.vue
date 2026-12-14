@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { CheckCircle2, AlertCircle, ScanText, Eye, Trash2 } from 'lucide-vue-next'
+import ApiKeyLink from './ApiKeyLink.vue'
 import { api, type ApiVisualConfig, type ApiVisualConfigUpdate, type KeyframeStrategy } from '@/services/api'
 import {
   formatModelDisplayLabel,
@@ -272,7 +273,7 @@ onMounted(load)
                 ? '已保存密钥（出于安全不回显；输入新 Key 可覆盖，留空保持不变）'
                 : config.longcat_source === 'env'
                   ? '当前读取环境变量 LONGCAT_API_KEY（输入新 Key 可覆盖）'
-                  : '输入 LongCat API Key'
+                  : '粘贴在 LongCat 开放平台创建的 API Key'
             "
             class="h-10 min-w-0 flex-1 rounded-[9px] border border-line bg-paper px-3 font-mono text-[12px] text-ink outline-none focus:border-accent focus:bg-surface"
           />
@@ -288,9 +289,12 @@ onMounted(load)
           </button>
         </div>
 
-        <p class="text-[11px] text-faint">
-          密钥保存在本机。疑难图复核和完整识别中的 LongCat 共用此密钥。
-        </p>
+        <div class="space-y-1">
+          <ApiKeyLink provider="LongCat" />
+          <p class="text-[11px] text-faint">
+            密钥保存在本机。疑难图复核和完整识别中的 LongCat 共用此密钥。
+          </p>
+        </div>
       </div>
 
       <div class="flex flex-wrap items-center gap-3">

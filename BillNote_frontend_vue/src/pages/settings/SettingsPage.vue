@@ -42,6 +42,7 @@ import {
   type ThemeId,
 } from '@/design/themes'
 import TranscriberSettings from '@/components/settings/TranscriberSettings.vue'
+import ApiKeyLink from '@/components/settings/ApiKeyLink.vue'
 import VisualSettings from '@/components/settings/VisualSettings.vue'
 import NoteStyleSettings from '@/components/settings/NoteStyleSettings.vue'
 import AgentSettings from '@/components/settings/AgentSettings.vue'
@@ -157,6 +158,12 @@ onMounted(() => {
 
 function modelId(model: ApiModel): string {
   return String(model.model_name ?? model.id)
+}
+
+function showDeepSeekKeyLink(provider: typeof form, id?: string): boolean {
+  const baseUrl = provider.base_url.trim()
+  if (baseUrl) return /^https:\/\/api\.deepseek\.com(?:\/|$)/i.test(baseUrl)
+  return id === 'deepseek' || provider.name.trim().toLowerCase() === 'deepseek'
 }
 
 function providerConfigured(provider: ApiProvider): boolean {
@@ -412,6 +419,7 @@ async function removeModel(model: ApiModel) {
                   <input v-model="newProvider.name" class="h-8 w-full rounded-[7px] border border-line px-2 text-[12px] outline-none focus:border-accent" placeholder="名称，如 DeepSeek" />
                   <input v-model="newProvider.base_url" class="h-8 w-full rounded-[7px] border border-line px-2 text-[12px] outline-none focus:border-accent" placeholder="Base URL" />
                   <input v-model="newProvider.api_key" class="h-8 w-full rounded-[7px] border border-line px-2 font-mono text-[12px] outline-none focus:border-accent" placeholder="API Key" type="password" />
+                  <ApiKeyLink v-if="showDeepSeekKeyLink(newProvider)" provider="DeepSeek" />
                   <div class="flex gap-2">
                     <button type="button" class="h-8 flex-1 rounded-[7px] bg-accent text-[12px] font-medium text-white" @click="addProvider">创建</button>
                     <button type="button" class="h-8 rounded-[7px] border border-line px-2.5 text-[12px] text-muted" @click="addOpen = false">取消</button>
@@ -558,6 +566,7 @@ async function removeModel(model: ApiModel) {
                   API Key
                   <input v-model="form.api_key" class="mt-1 h-9 w-full rounded-[8px] border border-line bg-surface-2 px-3 font-mono text-[12px] outline-none focus:border-accent" type="password" placeholder="sk-..." />
                 </label>
+                <ApiKeyLink v-if="showDeepSeekKeyLink(form, selectedId)" provider="DeepSeek" class="mt-2" />
 
                 <div class="mt-4 flex gap-2">
                   <button type="button" class="h-9 rounded-[8px] bg-accent px-4 text-[12.5px] text-white disabled:opacity-50" :disabled="busy" @click="saveProvider">{{ busy ? '保存中…' : '保存' }}</button>

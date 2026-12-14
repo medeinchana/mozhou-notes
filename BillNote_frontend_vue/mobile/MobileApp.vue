@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue'
 import DOMPurify from 'dompurify'
 import {
   ArrowLeft,
@@ -21,7 +21,6 @@ import {
   ImagePlus,
   LayoutDashboard,
   LibraryBig,
-  Link2,
   ListChecks,
   LoaderCircle,
   MessageSquareText,
@@ -29,8 +28,11 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  ScanLine,
   Search,
   Send,
+  Square,
+  SquareCheck,
   Settings2,
   Smartphone,
   Sparkles,
@@ -42,23 +44,23 @@ import {
   X,
 } from 'lucide-vue-next'
 import { colorMode, toggleColorMode } from '@/design/themes'
+import PairScanner from './PairScanner.vue'
 import { createMarkdownRenderer, handleArticleCodeCopy, scrollToArticleAnchor } from '@/utils/markdown'
 import { FALLBACK_BUILTIN_NOTE_STYLES as styles } from '@/utils/noteStyles'
 import { topicCoverStyle } from '@/utils/topicCover'
-import NoteStylePicker from '@/pages/home/NoteStylePicker.vue'
 import {
   archive,
+  clearPictures,
   draft,
   duration,
   fileName,
   importDocument,
   list,
   markdown,
-  mediaEntry,
   read,
   save,
+  withPictures,
   type Entry,
-  type Media,
   type Summary,
 } from './notebook'
 import {
@@ -66,12 +68,14 @@ import {
   buildMobileObsidianPayload,
   extractRemoteMediaPaths,
   organizeTranscriptSegments,
+  pairingUri,
   parsePairingInput,
   rewriteRemoteMediaMarkdown,
   type CompanionPingInfo,
   type RemoteNoteDetail,
   type RemoteNoteSummary,
 } from './companion'
+import { deletable, deletionPlan, fetchLibrary, formatBytes, imageBudget, imageLimits, incomingNotes, pictureSize, syncAction } from './library'
 
 interface NativeApiEnvelope {
   id: string
@@ -80,8 +84,24 @@ interface NativeApiEnvelope {
   error?: string
 }
 
+interface MediaSelection {
+  id: string
+  name: string
+  bytes: number
+  uploaded?: string
+}
+
+interface DiskInfo {
+  used?: number
+  apk?: number
+  free?: number
+  model?: number
+  temporary?: number
+}
+
 interface IncomingIntentPayload {
-  kind: 'share' | 'pair'
+  file?: MediaSelection
+  kind: 'share' | 'pair' | 'media'
   text?: string
   uri?: string
 }
@@ -90,13 +110,15 @@ declare global {
   interface Window {
     Mozhou?: {
       pickMedia(): void
-      download(url: string): void
+      uploadMedia(id: string): void
+      inspectStorage?(): void
+      storageAction?(action: string): void
+
       save(filename: string, base64: string): void
-      refine(endpoint: string, model: string, key: string, style: string, body: string): void
       getCompanion?(): string
       setCompanion?(baseUrl: string, token: string): string
       apiCall?(reqId: string, method: string, path: string, body: string): void
-      cacheMedia?(reqId: string, mediaPath: string): void
+      cacheMedia?(reqId: string, mediaPath: string, available: number): void
       consumePendingIntent?(): string
       readClipboard?(): string
       openExternal?(uri: string): boolean
@@ -110,7 +132,7 @@ const native = typeof window !== 'undefined' ? window.Mozhou : undefined
 const sections = [
   { title: '工作台', icon: LayoutDashboard },
   { title: '笔记库', icon: BookOpen },
-  { title: '队列·影音', icon: ListChecks },
+  { title: '任务', icon: ListChecks },
   { title: '设置', icon: Settings2 },
 ]
 
@@ -123,8 +145,25 @@ const editing = ref<Entry>()
 // 电脑互联状态
 const pcUrl = ref(localStorage.getItem('mozhou-pc-url') || '')
 const pcToken = ref(localStorage.getItem('mozhou-pc-token') || '')
+const manualUrl = ref(pcUrl.value)
+const manualToken = ref(pcToken.value)
 const pairCodeInput = ref('')
+const pairTarget = computed(() => {
+  try {
+    const uri = new URL(pairCodeInput.value)
+    return new URL(uri.searchParams.get('r') || uri.searchParams.get('url') || '').host
+  } catch {
+    return ''
+  }
+})
 const pcConnected = ref(false)
+const pairing = ref(false)
+const secureLink = computed(() => pcToken.value.startsWith('linked:'))
+const activeRoute = ref('')
+const hasOtherRoute = ref(false)
+const routeLabel = computed(() => secureLink.value
+  ? (activeRoute.value === 'relay' ? '墨舟中继' : 'Tailscale') : '直接连接')
+let pendingDelivery: { form: string; id: string } | undefined
 const pcSyncing = ref(false)
 const pcInfo = ref<CompanionPingInfo | null>(null)
 const pcNotes = shallowRef<RemoteNoteSummary[]>([])
@@ -132,9 +171,31 @@ const remoteCurrent = shallowRef<RemoteNoteDetail>()
 const loadingRemoteNote = ref(false)
 const cachingOffline = ref(false)
 const cachingBatch = ref(false)
+const receiveNew = ref(localStorage.getItem('mozhou-receive') !== 'off')
+const autoPair = ref(localStorage.getItem('mozhou-sync-pair') || '')
+const workspace = computed(() => pcInfo.value?.workspace || '')
+const autoSync = computed(() => !!autoPair.value && (!pcConnected.value || autoPair.value === workspace.value))
+const syncingNotes = ref(false)
+const syncStatus = ref('')
+const conflictIds = ref(new Set<string>())
+const pictureBytes = computed(() => catalog.value.reduce((total, row) => total + (row.cachedBytes || 0), 0))
+const storageUsage = ref(0)
+const disk = shallowRef<DiskInfo>({})
+const storedLimit = Number(localStorage.getItem('mozhou-picture-limit') ?? 64)
+const imageLimit = ref(imageLimits.includes(storedLimit) ? storedLimit : 64)
+watch(imageLimit, value => localStorage.setItem('mozhou-picture-limit', String(value)))
+const remainingImages = computed(() => imageBudget(imageLimit.value, pictureBytes.value))
+const textBytes = computed(() => catalog.value.reduce((sum, row) => sum + (row.contentBytes || 0), 0))
+const frameBytes = computed(() => catalog.value.reduce((sum, row) => sum + (row.frameBytes || 0), 0))
+const includeImages = ref(false)
+const cacheBatch = ref(false)
+const syncCopy = ref(false)
 
-// 手机端投递视频链接到电脑状态
+// 向电脑投递链接或文件
 const shareUrl = ref('')
+const selectedFile = shallowRef<MediaSelection>()
+
+const incoming = shallowRef<IncomingIntentPayload>()
 const shareIllustrated = ref(true)
 const shareStyle = ref('detailed')
 const shareGroupId = ref('')
@@ -154,20 +215,24 @@ const chatHistory = ref<Array<{ role: 'user' | 'assistant'; content: string; sou
 
 const query = ref('')
 const topic = ref('')
-const url = ref('')
 const documentPicker = ref<HTMLInputElement>()
 const scroll = ref<HTMLElement>()
-const prompt = ref<'delete' | 'discard' | 'refine' | 'download' | 'pair' | ''>('')
+const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | ''>('')
+const selecting = ref(false)
+const selected = ref(new Set<string>())
+const deletion = shallowRef<{
+  rows: { id: string; title: string }[]
+  plan?: ReturnType<typeof deletionPlan>
+  folder?: string
+  connection: number
+}>()
+const removeFolders = ref(false)
+const deleting = ref(false)
+let connection = 0
 const progress = ref<[string, number]>()
 const notice = ref('')
+watch(prompt, value => { if (value) notice.value = '' })
 
-const endpoint = ref(localStorage.getItem('writer-url') || '')
-const model = ref(localStorage.getItem('writer-model') || '')
-const secret = ref('')
-const style = ref('detailed')
-const chosenStyle = computed(() => styles.find(item => item.value === style.value) || styles[0])
-const chosenShareStyle = computed(() => styles.find(item => item.value === shareStyle.value) || styles[0])
-const canPopover = typeof HTMLElement !== 'undefined' && 'showPopover' in HTMLElement.prototype
 const date = new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' })
 
 // 原生异步请求池
@@ -177,10 +242,11 @@ const pendingCalls = new Map<
   { resolve: (val: any) => void; reject: (err: Error) => void; timer: number }
 >()
 
-function pcApi<T = any>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, bodyObj?: unknown): Promise<T> {
+function pcApi<T = any>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PAIR', path: string, bodyObj?: unknown): Promise<T> {
   const cleanUrl = pcUrl.value.trim().replace(/\/+$/, '')
   const cleanToken = pcToken.value.trim()
-  if (!cleanUrl || !cleanToken) {
+  if (method === 'PAIR' && !native?.apiCall) return Promise.reject(new Error('请在墨舟安卓应用内完成远程配对'))
+  if (method !== 'PAIR' && (!cleanUrl || !cleanToken)) {
     return Promise.reject(new Error('请先配对电脑工作台'))
   }
   const bodyStr = bodyObj !== undefined ? JSON.stringify(bodyObj) : ''
@@ -208,13 +274,13 @@ function pcApi<T = any>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: strin
   }).then(async res => {
     const json = await res.json().catch(() => null)
     if (!res.ok || !json || json.code !== 0) {
-      throw new Error(json?.msg || `请求失败 (${res.status})`)
+      throw Object.assign(new Error(json?.msg || `请求失败 (${res.status})`), { code: json?.code })
     }
     return json.data as T
   })
 }
 
-function fetchMediaDataUrl(mediaPath: string): Promise<string> {
+function fetchMediaDataUrl(mediaPath: string, available: number): Promise<string> {
   const cleanUrl = pcUrl.value.trim().replace(/\/+$/, '')
   const cleanToken = pcToken.value.trim()
   if (native?.cacheMedia) {
@@ -225,13 +291,14 @@ function fetchMediaDataUrl(mediaPath: string): Promise<string> {
         reject(new Error('配图下载超时'))
       }, 30000)
       pendingCalls.set(id, { resolve, reject, timer })
-      native.cacheMedia!(id, mediaPath)
+      native.cacheMedia!(id, mediaPath, available)
     })
   }
   const sep = mediaPath.includes('?') ? '&' : '?'
   return fetch(`${cleanUrl}${mediaPath}${sep}token=${encodeURIComponent(cleanToken)}`)
     .then(r => {
       if (!r.ok) throw new Error(`HTTP ${r.status}`)
+      if (Number(r.headers.get('Content-Length')) > available) throw new Error('图片超出空间上限')
       return r.blob()
     })
     .then(
@@ -268,7 +335,11 @@ const activeMarkdown = computed(() => {
       Boolean(native?.apiCall),
     )
   }
-  return current.value?.body || ''
+  const note = current.value
+  if (!note) return ''
+  const live = !!(note.workspace && note.workspace === workspace.value && pcConnected.value)
+  const text = withPictures(note, !live)
+  return live ? rewriteRemoteMediaMarkdown(text, pcUrl.value, pcToken.value, Boolean(native?.apiCall)) : text
 })
 
 const activeTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
@@ -291,7 +362,8 @@ const activeOrganized = computed(() => {
 const cachedByRemoteId = computed(() => {
   const map = new Map<string, Summary>()
   for (const item of catalog.value) {
-    if (item.remoteId) map.set(item.remoteId, item)
+    if (!item.remoteId || (item.workspace && item.workspace !== workspace.value)) continue
+    if (!map.has(item.remoteId) || (item.revision && !map.get(item.remoteId)?.revision)) map.set(item.remoteId, item)
   }
   return map
 })
@@ -318,7 +390,7 @@ const orderedPcNotes = computed(() => {
 })
 
 const pcActiveTasks = computed(() =>
-  pcNotes.value.filter(n => !['SUCCESS', 'PREPARED'].includes((n.status || '').toUpperCase())),
+  pcNotes.value.filter(n => !deletable(n)),
 )
 
 const localTopics = computed(() => {
@@ -333,19 +405,7 @@ const localTopics = computed(() => {
   })
 })
 
-const pcTopics = computed(() => {
-  const counts = new Map<string, number>()
-  for (const n of pcNotes.value) {
-    const gname = pcGroupName(n.group_id)
-    if (gname) counts.set(gname, (counts.get(gname) || 0) + 1)
-  }
-  return Array.from(counts, ([name, count], idx) => ({
-    id: name,
-    name,
-    count,
-    order: idx + 1,
-  }))
-})
+const pcTopics = computed(() => pcInfo.value?.groups ?? [])
 
 const activeTopics = computed(() =>
   librarySource.value === 'pc' && pcConnected.value ? pcTopics.value : localTopics.value,
@@ -397,6 +457,8 @@ function top() {
 }
 
 function go(index: number, name = '') {
+  exitSelection()
+  if (index === 3) void refreshStorage()
   tab.value = index
   topic.value = name
   query.value = ''
@@ -411,13 +473,9 @@ function isReadingOrEditing() {
 }
 
 function back(): boolean {
+  if (deleting.value || pairing.value) return true
   if (lightboxSrc.value) {
     lightboxSrc.value = ''
-    return true
-  }
-  const picker = document.querySelector<HTMLElement>('#note-style-panel')
-  if (canPopover && picker?.matches(':popover-open')) {
-    picker.hidePopover()
     return true
   }
   if (progress.value) {
@@ -425,7 +483,12 @@ function back(): boolean {
     return true
   }
   if (prompt.value) {
+    if (prompt.value === 'pair') pairCodeInput.value = ''
     prompt.value = ''
+    return true
+  }
+  if (selecting.value) {
+    exitSelection()
     return true
   }
   if (editing.value) {
@@ -457,82 +520,131 @@ function back(): boolean {
 }
 window.mozhouBack = back
 
-function persistCompanionConfig(nextUrl: string, nextToken: string) {
+function readRoute() {
+  if (!native?.getCompanion) return
+  const config = JSON.parse(native.getCompanion())
+  activeRoute.value = config.route || ''
+  hasOtherRoute.value = Boolean(config.alternate)
+}
+
+function persistCompanionConfig(nextUrl: string, nextToken: string, paired = false) {
   const cleanU = nextUrl.trim().replace(/\/+$/, '')
   const cleanT = nextToken.trim()
+  if (cleanU && !cleanT) throw new Error('请填写配对令牌')
+  if (!paired && native?.setCompanion) {
+    const parsed = JSON.parse(native.setCompanion(cleanU, cleanT))
+    if (!parsed.ok) throw new Error(parsed.error || '地址格式无效')
+  }
+  if (cleanU !== pcUrl.value || cleanT !== pcToken.value) {
+    setAutoSync(false)
+    if (selectedFile.value?.uploaded) selectedFile.value = { ...selectedFile.value, uploaded: undefined }
+    shareGroupId.value = ''
+    pendingDelivery = undefined
+    conflictIds.value.clear()
+  }
+  connection++
+  exitSelection()
+  pcSyncing.value = false
+  pcConnected.value = false
+  pcNotes.value = []
+  pcInfo.value = null
+  syncStatus.value = ''
   pcUrl.value = cleanU
   pcToken.value = cleanT
-  if (cleanU && cleanT) {
+  manualUrl.value = paired ? '' : cleanU
+  manualToken.value = paired ? '' : cleanT
+  readRoute()
+  if (cleanU && cleanT && !native?.setCompanion) {
     localStorage.setItem('mozhou-pc-url', cleanU)
     localStorage.setItem('mozhou-pc-token', cleanT)
   } else {
     localStorage.removeItem('mozhou-pc-url')
     localStorage.removeItem('mozhou-pc-token')
   }
-  if (native?.setCompanion) {
-    const raw = native.setCompanion(cleanU, cleanT)
-    try {
-      const parsed = JSON.parse(raw)
-      if (!parsed.ok && cleanU) throw new Error(parsed.error || '地址格式无效')
-    } catch (e) {
-      if (e instanceof Error && cleanU) throw e
-    }
-  }
 }
 
-async function syncPcWorkspace(silent = false) {
+async function syncPcWorkspace(silent = false, reconcile = true, poll = false) {
   if (!pcUrl.value.trim() || !pcToken.value.trim()) {
     pcConnected.value = false
     return
   }
-  if (!silent) pcSyncing.value = true
+  const session = connection
+  if (pcSyncing.value) return
+  pcSyncing.value = true
   try {
-    const [ping, notesPage] = await Promise.all([
-      pcApi<CompanionPingInfo>('GET', '/api/companion/ping'),
-      pcApi<{ items: RemoteNoteSummary[]; total: number }>('GET', '/api/notes?page=1&page_size=200'),
-    ])
-    pcInfo.value = ping
-    pcNotes.value = notesPage.items || []
-    if (!pcConnected.value) {
-      librarySource.value = 'pc'
+    const known = poll && pcConnected.value && pcInfo.value?.catalog_version
+    const ping = await pcApi<CompanionPingInfo | { unchanged: true }>('GET',
+      '/api/companion/ping' + (known ? '?known=' + encodeURIComponent(known) : ''))
+    if (session !== connection) return
+    if (secureLink.value) readRoute()
+    if (!('unchanged' in ping)) {
+      const notes = await fetchLibrary(page => pcApi('GET', `/api/notes?page=${page}&page_size=200&mobile=true`))
+      if (session !== connection) return
+      pcInfo.value = ping
+      pcNotes.value = notes
+      if (ping.workspace) {
+        const key = 'mozhou-received-' + ping.workspace
+        if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify([...incomingNotes(notes, null).seen]))
+      }
+      if (!pcConnected.value && !current.value && !editing.value && !selecting.value && !prompt.value) {
+        librarySource.value = 'pc'
+      }
+      pcConnected.value = true
+      if (ping.default_style && !shareStyle.value) shareStyle.value = ping.default_style
     }
-    pcConnected.value = true
-    if (ping.default_style && !shareStyle.value) {
-      shareStyle.value = ping.default_style
-    }
+
   } catch (cause) {
+    if (session !== connection) return
     pcConnected.value = false
     if (!silent) error(cause)
   } finally {
-    if (!silent) pcSyncing.value = false
+    if (session === connection) pcSyncing.value = false
+  }
+  if (pcConnected.value && reconcile && session === connection && (!silent || receiveNew.value || autoSync.value)) {
+    await reconcileNotes(!silent)
   }
 }
 
+function offerPairing(uri: string) {
+  pairCodeInput.value = uri
+  prompt.value = 'pair'
+}
+
+function cancelScan(reason?: string) {
+  prompt.value = 'pair'
+  if (reason) notify(reason)
+}
+
 async function connectWithPairInput() {
-  const raw = pairCodeInput.value.trim()
-  if (raw) {
-    const parsed = parsePairingInput(raw)
-    if (parsed) {
-      pcUrl.value = parsed.url
-      pcToken.value = parsed.token
-      pairCodeInput.value = ''
-    } else if (/^https?:\/\//i.test(raw) && pcToken.value.trim()) {
-      pcUrl.value = raw.replace(/\/+$/, '')
-      pairCodeInput.value = ''
-    } else {
-      notify('未识别到有效配对码，请从电脑端「设置 → 多端互联」复制完整配对码')
-      return
-    }
-  }
+  if (syncingNotes.value || deleting.value || submittingShare.value || progress.value) return notify('请等待当前操作完成后再更换电脑')
+  if (pairing.value) return
+  pairing.value = true
+  const raw = pairingUri(pairCodeInput.value) || pairCodeInput.value.trim()
   try {
-    persistCompanionConfig(pcUrl.value, pcToken.value)
+    if (/^mozhou:\/\/pair\?r=/i.test(raw)) {
+      const config = await pcApi<{ url: string; token: string }>('PAIR', '/api/companion/link', { invite: raw })
+      persistCompanionConfig(config.url, config.token, true)
+    } else if (raw) {
+      const parsed = parsePairingInput(raw)
+      if (!parsed) throw new Error('未识别到有效配对码，请从电脑端「设置 → 多端互联」复制完整配对码')
+      persistCompanionConfig(parsed.url, parsed.token)
+    } else {
+      if (!manualUrl.value || !manualToken.value) throw new Error('请填写电脑地址和配对令牌')
+      persistCompanionConfig(manualUrl.value, manualToken.value)
+    }
+    pairCodeInput.value = ''
   } catch (cause) {
     error(cause)
     return
+  } finally {
+    pairing.value = false
   }
+
   await syncPcWorkspace(false)
   if (pcConnected.value) {
     prompt.value = ''
+    librarySource.value = 'pc'
+    if (receiveNew.value || autoSync.value) void reconcileNotes()
     notify(`已连接电脑工作台（共 ${pcInfo.value?.note_count ?? pcNotes.value.length} 篇笔记）`)
   }
 }
@@ -563,6 +675,8 @@ async function pasteAndPair() {
 }
 
 function disconnectPc() {
+  if (pairing.value || deleting.value || submittingShare.value || syncingNotes.value || progress.value) return notify('请等待当前操作完成')
+  setAutoSync(false)
   persistCompanionConfig('', '')
   pcConnected.value = false
   pcInfo.value = null
@@ -577,36 +691,48 @@ async function pasteShareClipboard() {
     notify('剪贴板暂无内容，请手动长按粘贴链接')
     return
   }
+  const uri = pairingUri(clip)
+  if (uri) return offerPairing(uri)
   const maybePair = parsePairingInput(clip)
   if (maybePair) {
     pairCodeInput.value = clip
     await connectWithPairInput()
     return
   }
+  selectedFile.value = undefined
   shareUrl.value = clip
 }
 
 async function submitShareToPc() {
-  const raw = shareUrl.value.trim()
-  if (!raw) {
-    notify('请先粘贴抖音 / B 站 / 小红书分享文案或视频链接')
-    return
-  }
+  if (submittingShare.value) return
   if (!pcConnected.value) {
     prompt.value = 'pair'
-    notify('请先配对电脑工作台后再投递链接')
     return
+  }
+  const file = selectedFile.value
+  if (file && secureLink.value) return notify('发送文件请使用局域网。通过远程连接可以直接投递链接。')
+  if (file && !file.uploaded) {
+    if (!native?.uploadMedia) return notify('请更新安卓应用后再发送音视频')
+    progress.value = ['正在发送到电脑', 0]
+    native.uploadMedia(file.id)
+    return
+  }
+  const raw = file?.uploaded || shareUrl.value.trim()
+  if (!raw) return notify('先粘贴链接或选择音视频文件')
+  if (pairingUri(raw)) {
+    shareUrl.value = ''
+    return offerPairing(pairingUri(raw))
   }
   submittingShare.value = true
   try {
-    await pcApi('POST', '/api/companion/submit', {
-      video_url: raw,
-      style: shareStyle.value,
-      group_id: shareGroupId.value || null,
-      illustrated: shareIllustrated.value,
-    })
-    shareUrl.value = ''
-    notify('已投递到电脑工作台开始生成图文笔记！')
+    const payload = { video_url: raw, style: shareStyle.value, group_id: shareGroupId.value || null, illustrated: shareIllustrated.value }
+    const form = JSON.stringify(payload)
+    if (pendingDelivery?.form !== form) pendingDelivery = { form, id: crypto.randomUUID() }
+    await pcApi('POST', '/api/companion/submit', { ...payload, request_id: pendingDelivery.id })
+    pendingDelivery = undefined
+    if (file) selectedFile.value = undefined
+    else if (shareUrl.value.trim() === raw) shareUrl.value = ''
+    notify('已交给电脑处理，可在「任务」里查看进度')
     await syncPcWorkspace(true)
   } catch (cause) {
     error(cause)
@@ -614,6 +740,7 @@ async function submitShareToPc() {
     submittingShare.value = false
   }
 }
+
 
 async function openRemoteNote(summary: RemoteNoteSummary) {
   const upStatus = (summary.status || '').toUpperCase()
@@ -624,7 +751,7 @@ async function openRemoteNote(summary: RemoteNoteSummary) {
   }
   loadingRemoteNote.value = true
   try {
-    const detail = await pcApi<RemoteNoteDetail>('GET', `/api/notes/${encodeURIComponent(summary.id)}`)
+    const detail = await getRemoteNote(summary.id, summary.status === 'SUCCESS')
     current.value = undefined
     remoteCurrent.value = detail
     readerTab.value = 'body'
@@ -636,7 +763,7 @@ async function openRemoteNote(summary: RemoteNoteSummary) {
     const cached = cachedByRemoteId.value.get(summary.id)
     if (cached) {
       await show(cached.id)
-      notify('电脑暂不可达，已自动打开手机离线缓存版')
+      notify('电脑暂不可达，已自动打开本机离线缓存版')
     } else {
       error(cause)
     }
@@ -645,76 +772,261 @@ async function openRemoteNote(summary: RemoteNoteSummary) {
   }
 }
 
-async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, showFeedback = true): Promise<Entry> {
-  let offlineBody = detail.markdown || ''
-  const mediaPaths = extractRemoteMediaPaths(offlineBody)
-  for (let i = 0; i < mediaPaths.length; i += 1) {
-    const mp = mediaPaths[i]
-    if (showFeedback) {
-      progress.value = [`正在离线保存配图 (${i + 1}/${mediaPaths.length})`, Math.round(((i + 1) / mediaPaths.length) * 100)]
-    }
-    try {
-      const dataUrl = await fetchMediaDataUrl(mp)
-      offlineBody = offlineBody.split(mp).join(dataUrl)
-    } catch {
-      // 单张配图失败不阻断正文离线缓存
+async function getRemoteNote(id: string, complete = true) {
+  const route = workspace.value && complete ? '/api/companion/notes/' : '/api/notes/'
+  return pcApi<RemoteNoteDetail>('GET', route + encodeURIComponent(id))
+}
+
+async function refreshStorage() {
+  native?.inspectStorage?.()
+
+  const info = await navigator.storage?.estimate?.().catch(() => undefined)
+  storageUsage.value = info?.usage || 0
+}
+
+async function clearOfflinePictures() {
+  if (syncingNotes.value || cachingBatch.value || cachingOffline.value) return
+  prompt.value = ''
+  try {
+    await clearPictures(catalog.value.filter(n => n.cachedBytes).map(n => n.id))
+    catalog.value = await list()
+    await refreshStorage()
+    notify('已清理电脑笔记的离线配图，正文和本机文件已保留')
+  } catch (cause) { error(cause) }
+}
+
+async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, budget?: { remaining: number }) {
+  if (!detail.markdown?.trim() || detail.status !== 'SUCCESS') throw new Error('这篇笔记还没有可保存的正文')
+  const session = connection
+  const old = cachedByRemoteId.value.get(detail.id)
+  if (old?.pending) throw new Error('本机有待同步的改动，请先同步，避免覆盖')
+  // 旧缓存无基线，首次关联时保留原版，不用电脑内容覆盖。
+  const existing = old?.revision ? old : undefined
+  const local = existing ? await read(existing.id) : undefined
+  const pictures: Record<string, string> = {}
+  const paths = extractRemoteMediaPaths(detail.markdown)
+  let bytes = existing?.cachedBytes || 0
+  for (const path of paths) {
+    if (session !== connection) throw new Error('连接已更改，请重新保存')
+    const cached = local?.pictures?.[path]
+    if (cached) pictures[path] = cached
+    else if (budget && budget.remaining > 0 && bytes < 8 * 1048576) {
+      try {
+        const src = await fetchMediaDataUrl(path, Math.min(budget.remaining, 8 * 1048576 - bytes))
+        const added = pictureSize(src)
+        if (bytes + added <= 8 * 1048576 && added <= budget.remaining) {
+          pictures[path] = src
+          bytes += added
+          budget.remaining -= added
+        }
+      } catch { /* 单张配图失败仍可离线阅读正文 */ }
     }
   }
-  const existingCached = cachedByRemoteId.value.get(detail.id)
-  const gname = pcGroupName(detail.group_id)
+  if (session !== connection) throw new Error('连接已更改，请重新保存')
+
   const entry: Entry = {
-    id: existingCached?.id || crypto.randomUUID(),
+    id: existing?.id || crypto.randomUUID(),
     remoteId: detail.id,
+    workspace: workspace.value || undefined,
+    revision: detail.revision,
+    stamp: detail.stamp,
     title: detail.title || '未命名笔记',
-    topic: gname,
+    topic: detail.topic ?? pcGroupName(detail.group_id),
     updated: Date.now(),
-    source: platformName(detail.platform),
-    body: offlineBody,
+    source: local?.source || platformName(detail.platform),
+    media: local?.media,
+    body: detail.markdown,
+    pictures,
     segments: detail.transcript?.segments ?? [],
   }
-  await save([entry])
-  catalog.value = await list()
-  return entry
+  await save([entry], [], existing)
+  if (current.value?.id === entry.id && !editing.value) current.value = entry
+  return budget ? paths.length - Object.keys(pictures).length : 0
 }
 
-async function cacheCurrentRemoteOffline() {
-  if (!remoteCurrent.value || cachingOffline.value) return
-  cachingOffline.value = true
-  try {
-    await cacheNoteDetailToPhone(remoteCurrent.value, true)
-    notify('已离线缓存到手机（含内联关键帧配图与转写），断网也可随时阅读')
-  } catch (cause) {
-    error(cause)
-  } finally {
-    cachingOffline.value = false
-    progress.value = undefined
-  }
+function chooseCache(batch: boolean) {
+  cacheBatch.value = batch
+  includeImages.value = false
+  prompt.value = 'cache'
 }
 
-async function batchCacheVisiblePcNotes() {
-  if (cachingBatch.value || !pcConnected.value) return
-  const candidates = filteredPcNotes.value
-    .filter(n => (n.status || '').toUpperCase() === 'SUCCESS' && !cachedByRemoteId.value.has(n.id))
-    .slice(0, 8)
-  if (!candidates.length) {
-    notify('当前列表中的已完成笔记均已离线缓存到手机')
-    return
-  }
-  cachingBatch.value = true
+async function cacheOffline() {
+  if (cachingBatch.value || cachingOffline.value || syncingNotes.value || !pcConnected.value) return
+  const batch = cacheBatch.value
+  const items = batch ? filteredPcNotes.value.filter(n => {
+    const cached = cachedByRemoteId.value.get(n.id)
+    return n.status === 'SUCCESS' && (!cached || (includeImages.value && !cached.cachedBytes && !cached.pending))
+  }) : remoteCurrent.value ? [remoteCurrent.value] : []
+  prompt.value = ''
+  if (!items.length) return notify('当前没有需要保存的笔记')
+  cachingBatch.value = batch
+  cachingOffline.value = !batch
+  const budget = includeImages.value ? { remaining: remainingImages.value } : undefined
+  let missed = 0
+  let failed = 0
+  const session = connection
   try {
-    for (let i = 0; i < candidates.length; i += 1) {
-      progress.value = [`正在离线缓存 (${i + 1}/${candidates.length})`, Math.round(((i + 1) / candidates.length) * 100)]
-      const detail = await pcApi<RemoteNoteDetail>('GET', `/api/notes/${encodeURIComponent(candidates[i].id)}`)
-      await cacheNoteDetailToPhone(detail, false)
+    for (let i = 0; i < items.length; i++) {
+      if (session !== connection) throw new Error('连接已更改，离线保存已停止')
+      progress.value = [`正在保存第 ${i + 1} / ${items.length} 篇`, Math.round(i * 100 / items.length)]
+      try {
+        const detail = await getRemoteNote(items[i].id)
+        if (session !== connection) throw new Error('电脑连接已变化')
+        missed += await cacheNoteDetailToPhone(detail, budget)
+      } catch (cause) {
+        if (!batch) throw cause
+        failed++
+      }
     }
-    notify(`已离线缓存 ${candidates.length} 篇图文笔记到手机本机`)
-  } catch (cause) {
-    error(cause)
-  } finally {
-    cachingBatch.value = false
+    notify(`已保存 ${items.length - failed} 篇` + (failed ? `，${failed} 篇未保存` : '') + (missed ? `，${missed} 张配图未缓存` : ''))
+  } catch (cause) { error(cause) }
+  finally {
+    cachingBatch.value = cachingOffline.value = false
     progress.value = undefined
+    catalog.value = await list()
   }
 }
+
+function setReceive(enabled: boolean) {
+  receiveNew.value = enabled
+  localStorage.setItem('mozhou-receive', enabled ? 'on' : 'off')
+  if (enabled) void syncPcWorkspace(true)
+}
+
+function setAutoSync(enabled: boolean) {
+  autoPair.value = enabled ? workspace.value : ''
+  if (autoPair.value) localStorage.setItem('mozhou-sync-pair', autoPair.value)
+  else localStorage.removeItem('mozhou-sync-pair')
+  syncStatus.value = ''
+  if (enabled) void syncPcWorkspace(true)
+}
+
+async function pushToPc(row: Summary, copy = false) {
+  const session = connection
+  const pair = workspace.value
+  const note = await read(row.id)
+  if (!pair || session !== connection || (note.workspace && note.workspace !== pair && !copy)) {
+    throw new Error('配对已变化，请重新确认')
+  }
+  const retryKey = `mozhou-copy-${pair}-${note.id}`
+  const localId = copy ? localStorage.getItem(retryKey) || crypto.randomUUID() : note.id
+  if (copy) localStorage.setItem(retryKey, localId)
+  const data = await pcApi<{ id: string; revision: string; stamp: string }>('POST', '/api/companion/sync', {
+    workspace: pair,
+    local_id: localId,
+    task_id: copy ? undefined : note.remoteId,
+    revision: copy ? undefined : note.revision,
+    title: note.title, topic: note.topic, markdown: note.body,
+  })
+  if (session !== connection) throw new Error('配对已变化，请核对电脑记录')
+  const updated = { ...note, remoteId: data.id, revision: data.revision, stamp: data.stamp, workspace: pair, pending: false }
+  await save([updated], [], row)
+  if (copy) localStorage.removeItem(retryKey)
+  conflictIds.value.delete(row.id)
+  if (current.value?.id === row.id && !editing.value) current.value = updated
+}
+
+async function syncCurrent() {
+  const row = catalog.value.find(n => n.id === current.value?.id)
+  if (!row || syncingNotes.value || !pcConnected.value) return
+  syncingNotes.value = true
+  prompt.value = ''
+  try {
+    await pushToPc(row, syncCopy.value)
+    catalog.value = await list()
+    await syncPcWorkspace(true, false)
+    notify('已将文字同步到电脑笔记库')
+  } catch (cause) {
+    if ([404, 409].includes((cause as { code: number }).code)) conflictIds.value.add(row.id)
+    error(cause)
+  } finally { syncingNotes.value = false }
+}
+
+function chooseSync() {
+  const note = current.value
+  if (!note) return
+  syncCopy.value = !!note.remoteId && (!note.revision || note.workspace !== workspace.value ||
+    conflictIds.value.has(note.id) || !pcNotes.value.some(n => n.id === note.remoteId))
+  prompt.value = 'sync'
+}
+
+async function reconcileNotes(manual = false) {
+  if (syncingNotes.value || progress.value || editing.value || selecting.value || prompt.value || deleting.value) return
+  const session = connection
+  const pair = workspace.value
+  if (!pair || !pcConnected.value) return
+  const key = 'mozhou-received-' + pair
+  const saved = localStorage.getItem(key)
+  const { seen, fresh } = incomingNotes(pcNotes.value, saved)
+  const remote = new Map(pcNotes.value.map(n => [n.id, n]))
+  const downloading = () => manual || receiveNew.value
+  const interrupted = () => session !== connection || document.hidden || editing.value || deleting.value || selecting.value || progress.value
+  syncingNotes.value = true
+  let pushed = 0, pulled = 0, failed = 0
+  async function receive(id: string) {
+    const detail = await getRemoteNote(id)
+    if (interrupted() || !downloading()) return false
+    // 队列状态可能早于正文落盘，只延后当前笔记。
+    if (!detail.markdown?.trim() || detail.status !== 'SUCCESS') {
+      failed++
+      return false
+    }
+    await cacheNoteDetailToPhone(detail)
+    pulled++
+    return true
+  }
+  try {
+    for (const row of catalog.value) {
+      if (interrupted()) break
+      const pc = remote.get(row.remoteId || '')
+      const action = syncAction(row, pc, pcGroupName(pc?.group_id), pair)
+      if (row.pending && row.workspace === pair && row.remoteId && !pc) conflictIds.value.add(row.id)
+      if (action === 'skip' || conflictIds.value.has(row.id)) continue
+      try {
+        if (action === 'push' && autoPair.value === pair) {
+          await pushToPc(row)
+          pushed++
+        } else if (action === 'pull' && pc && downloading()) {
+          await receive(pc.id)
+        }
+      } catch (cause) {
+        const code = (cause as {code?: number}).code
+        if (action === 'push' && (code === 409 || code === 404)) conflictIds.value.add(row.id)
+        else {
+          failed++
+          if (!code) break
+        }
+      }
+    }
+    if (pushed) catalog.value = await list()
+    for (const pc of fresh.reverse()) {
+      if (interrupted() || !downloading()) break
+      if (cachedByRemoteId.value.has(pc.id)) {
+        seen.add(pc.id)
+        continue
+      }
+      try {
+        if (await receive(pc.id)) seen.add(pc.id)
+      } catch (cause) {
+        failed++
+        if (!(cause as {code?: number}).code) break
+      }
+    }
+    if (pulled) catalog.value = await list()
+    if (session !== connection) return
+    const snapshot = JSON.stringify([...seen])
+    if (snapshot !== saved) localStorage.setItem(key, snapshot)
+    if (pushed) await syncPcWorkspace(true, false)
+    syncStatus.value = conflictIds.value.size ? `${conflictIds.value.size} 篇有冲突，请在本机笔记库核对` :
+      failed ? '部分内容未同步，下次连接时重试' : `上次检查 ${new Date().toLocaleTimeString('zh-CN')}`
+    if (pulled) notify(`已同步 ${pulled} 篇笔记，可离线阅读`)
+    else if (manual) notify(syncStatus.value)
+  } catch (cause) {
+    syncStatus.value = '同步中断，已保存的笔记仍可阅读'
+    if (manual) error(cause)
+  } finally { syncingNotes.value = false }
+}
+
 
 async function askRemoteQuestion() {
   const q = chatQuestion.value.trim()
@@ -787,6 +1099,7 @@ function platformName(raw?: string | null): string {
   if (p === 'youtube') return 'YouTube'
   if (p === 'kuaishou') return '快手'
   if (p === 'local') return '本地媒体'
+  if (p === 'mobile') return '本机笔记'
   return raw || '云端笔记'
 }
 
@@ -815,7 +1128,8 @@ async function show(id: string) {
 }
 
 function edit() {
-  editing.value = current.value ? structuredClone(current.value) : draft(topic.value === '__standalone__' ? '' : topic.value)
+  const old = current.value
+  editing.value = old ? { ...old, media: old.media && { ...old.media } } : draft(topic.value === '__standalone__' ? '' : topic.value)
   remoteCurrent.value = undefined
   top()
 }
@@ -824,7 +1138,10 @@ async function write(entries: Entry[]) {
   await save(entries)
   catalog.value = await list()
   editing.value = undefined
+  remoteCurrent.value = undefined
   current.value = entries.length === 1 ? entries[0] : undefined
+  readerTab.value = 'body'
+  collapsedBranches.value = {}
   if (entries.length > 1) {
     librarySource.value = 'local'
     go(1, entries[0].topic)
@@ -835,34 +1152,132 @@ async function write(entries: Entry[]) {
 
 async function commit() {
   if (!editing.value) return
-  const { title, body, topic: name, media } = editing.value
+  const { title, body, topic: name } = editing.value
   if (!body.trim()) return notify('请先写下笔记内容')
   const entry: Entry = {
-    ...editing.value,
+    ...toRaw(editing.value),
     title: title.trim() || body.replace(/^#+\s*/, '').slice(0, 30),
     topic: name.trim(),
     body: body.trim(),
     updated: Date.now(),
-    media: media ? JSON.parse(JSON.stringify(media)) : undefined,
   }
+  if (!current.value && autoSync.value) entry.workspace = autoPair.value
+  if (entry.workspace) entry.pending = true
   try {
     await write([entry])
-    notify('已保存到手机本机')
+    notify(entry.pending && autoSync.value ? '已保存，连接电脑后同步' : '已保存到本机')
+    if (entry.pending && pcConnected.value && autoSync.value) void reconcileNotes()
   } catch (e) {
     error(e)
   }
 }
 
-async function remove() {
-  if (!current.value) return
+const onPc = computed(() => librarySource.value === 'pc' && pcConnected.value)
+const libraryPage = ref(1)
+const pageSize = 40
+const tablet = window.matchMedia('(min-width: 940px)')
+const wide = ref(tablet.matches)
+function resizeReader() { wide.value = tablet.matches }
+
+const nearby = computed(() => {
+  const remote = remoteCurrent.value
+  const local = current.value
+  const rows = remote ? filteredPcNotes.value : visibleLocal.value
+  const index = rows.findIndex(item => item.id === (remote?.id ?? local?.id))
+  const start = Math.min(Math.max(0, index - 10), Math.max(0, rows.length - pageSize))
+  return rows.slice(start, start + pageSize).filter(item => !('status' in item) || item.status === 'SUCCESS')
+})
+const pageCount = computed(() => Math.max(1, Math.ceil((onPc.value ? filteredPcNotes.value : visibleLocal.value).length / pageSize)))
+watch([query, topic, onPc, tab], () => { libraryPage.value = 1 })
+watch(pageCount, count => { libraryPage.value = Math.min(libraryPage.value, count) })
+
+function pageOf<T>(rows: T[]) {
+  const start = (libraryPage.value - 1) * pageSize
+  return rows.slice(start, start + pageSize)
+}
+
+function turnPage(delta: number) {
+  libraryPage.value += delta
+  top()
+}
+const visibleIds = computed(() => (onPc.value ? filteredPcNotes.value.filter(deletable) : visibleLocal.value).map(n => n.id))
+const allSelected = computed(() => visibleIds.value.length > 0 && visibleIds.value.every(id => selected.value.has(id)))
+const activeFolder = computed(() => activeTopics.value.find(group => group.name === topic.value))
+
+function exitSelection() {
+  selecting.value = false
+  selected.value.clear()
+}
+
+watch(onPc, () => {
+  exitSelection()
+  topic.value = ''
+  if (prompt.value === 'delete' && !deleting.value) prompt.value = ''
+}, { flush: 'sync' })
+
+function toggleIds(ids: string[], checked: boolean) {
+  for (const id of ids) {
+    if (checked) selected.value.add(id)
+    else selected.value.delete(id)
+  }
+}
+
+function previewDelete(ids: Set<string>, folder = '', remote = onPc.value) {
   try {
-    await save([], current.value.id)
-    catalog.value = await list()
-    current.value = undefined
-    prompt.value = ''
-    notify('已删除本机笔记')
+    const plan = remote ? deletionPlan(pcNotes.value, pcTopics.value, ids, folder) : undefined
+    const rows = plan?.rows ?? catalog.value.filter(n => ids.has(n.id))
+    if ((!plan && !rows.length) || rows.length !== ids.size) throw new Error('笔记已变化，请刷新后重试')
+    deletion.value = { rows, plan, folder, connection }
+    removeFolders.value = !!folder
+    prompt.value = 'delete'
   } catch (e) {
     error(e)
+  }
+}
+
+function deleteTopic() {
+  const group = activeFolder.value
+  if (!group || query.value.trim()) return
+  const rows = onPc.value ? pcNotes.value.filter(n => n.group_id === group.id) : visibleLocal.value
+  previewDelete(new Set(rows.map(n => n.id)), group.name)
+}
+
+async function remove() {
+  const preview = deletion.value
+  if (!preview || deleting.value) return
+  deleting.value = true
+  try {
+    if (preview.plan) {
+      if (!pcConnected.value || connection !== preview.connection) throw new Error('电脑连接已变化，请重新确认')
+      await pcApi('POST', '/api/notes/batch-delete', preview.plan.payload(removeFolders.value))
+      remoteCurrent.value = undefined
+      await syncPcWorkspace()
+    } else {
+      // 手动保存后立刻删除，也不能被下一次自动接收重新下载。
+      const removed = new Set(preview.rows.map(n => n.id))
+      const byPair = new Map<string, Set<string>>()
+      for (const row of catalog.value) {
+        if (!removed.has(row.id) || !row.workspace || !row.remoteId) continue
+        const key = 'mozhou-received-' + row.workspace
+        if (!byPair.has(key)) byPair.set(key, incomingNotes([], localStorage.getItem(key)).seen)
+        byPair.get(key)!.add(row.remoteId)
+      }
+      for (const [key, seen] of byPair) localStorage.setItem(key, JSON.stringify([...seen]))
+      await save([], [...removed])
+      for (const row of preview.rows) conflictIds.value.delete(row.id)
+      catalog.value = await list()
+      current.value = undefined
+    }
+    if (preview.folder || removeFolders.value || !activeFolder.value) topic.value = ''
+    exitSelection()
+    notify(!preview.rows.length ? '已删除空专题' : `已删除 ${preview.rows.length} ${preview.plan ? '条电脑任务和对应笔记' : '篇本机笔记'}`)
+  } catch (e) {
+    error(e)
+    if (preview.plan) await syncPcWorkspace(true)
+  } finally {
+    deleting.value = false
+    prompt.value = ''
+    deletion.value = undefined
   }
 }
 
@@ -943,8 +1358,8 @@ function sendNoteToMobileObsidian() {
     if (opened) {
       notify(
         payload.strippedImages
-          ? '已唤起手机 Obsidian（如需完整原图附件可点「同步电脑 Obsidian」）'
-          : '已唤起手机 Obsidian 导入笔记',
+          ? '已唤起本机 Obsidian（如需完整原图附件可点「同步电脑 Obsidian」）'
+          : '已唤起本机 Obsidian 导入笔记',
       )
       return
     }
@@ -961,7 +1376,7 @@ function sendNoteToMobileObsidian() {
 
   const encoder = new TextEncoder()
   void sendFile(`${payload.safeName}-Obsidian.md`, encoder.encode(payload.fullMarkdown))
-  notify('未检测到手机版 Obsidian，已导出含 YAML 属性的 Obsidian Markdown 文件')
+  notify('未检测到本机版 Obsidian，已导出含 YAML 属性的 Obsidian Markdown 文件')
 }
 
 function exportActiveMarkdown() {
@@ -985,48 +1400,38 @@ async function backup() {
   }
 }
 
-function direct() {
-  if (!native) return notify('本机离线音视频处理需要在安卓应用中运行')
-  if (!/^https:\/\/\S+$/i.test(url.value.trim())) return notify('请输入 HTTPS 音视频直链')
-  native.download(url.value.trim())
-  prompt.value = ''
-}
-
-function refine() {
-  if (!native || !current.value) return
-  if (!/^https:\/\/\S+$/i.test(endpoint.value) || !model.value || !secret.value) {
-    return notify('请填写 HTTPS 接口地址、模型与密钥')
-  }
-  localStorage.setItem('writer-url', endpoint.value)
-  localStorage.setItem('writer-model', model.value)
-  prompt.value = ''
-  progress.value = ['正在生成精读笔记', 0]
-  const input = current.value.media?.text || current.value.body.replace(/!\[[^\]]*\]\(data:image\/[^)]+\)/gi, '')
-  native.refine(endpoint.value, model.value, secret.value, chosenStyle.value.prompt, input)
-}
-
 async function handleIncomingIntent(payload: IncomingIntentPayload) {
-  if (payload.kind === 'pair' && payload.uri) {
-    pairCodeInput.value = payload.uri
-    await connectWithPairInput()
+  if (editing.value || progress.value || prompt.value || deleting.value || loadingRemoteNote.value || submittingShare.value) {
+    incoming.value = payload
+    notify('已收到分享，当前操作完成后再打开')
     return
   }
-  if (payload.kind === 'share' && payload.text) {
-    current.value = undefined
-    remoteCurrent.value = undefined
-    editing.value = undefined
-    tab.value = 0
-    shareUrl.value = payload.text
-    if (!pcConnected.value) {
-      prompt.value = 'pair'
-      notify('已接收分享链接，请先配对电脑工作台即可一键投递')
-    } else {
-      notify('已填入分享链接，点击「投递电脑生成图文笔记」即可开始')
-    }
+  const uri = pairingUri(payload.uri || payload.text || '')
+  if (uri) return offerPairing(uri)
+  go(0)
+  if (payload.kind === 'media' && payload.file) {
+    selectedFile.value = payload.file
+    notify('已选好文件，确认发送后才会上传')
+  } else if (payload.kind === 'share' && payload.text) {
+    selectedFile.value = undefined
+    shareUrl.value = payload.text.slice(0, 8192)
+    notify('已填入链接，请确认笔记风格')
   }
 }
 
+watch([editing, progress, prompt, deleting, loadingRemoteNote, submittingShare], () => {
+  if (!incoming.value || editing.value || progress.value || prompt.value || deleting.value || loadingRemoteNote.value || submittingShare.value) return
+  const payload = incoming.value
+  incoming.value = undefined
+  void handleIncomingIntent(payload)
+})
+
+
 window.mozhouEvent = async (type, data) => {
+  if (type === 'resume') {
+    checkSync()
+    return
+  }
   if (type === 'api') {
     const env = data as NativeApiEnvelope
     const slot = pendingCalls.get(env.id)
@@ -1041,7 +1446,7 @@ window.mozhouEvent = async (type, data) => {
       const parsed = JSON.parse(env.raw || 'null')
       if (parsed && typeof parsed === 'object' && 'code' in parsed) {
         if (parsed.code !== 0) {
-          slot.reject(new Error(parsed.msg || '操作未成功'))
+          slot.reject(Object.assign(new Error(parsed.msg || '操作未成功'), { code: parsed.code }))
         } else {
           slot.resolve(parsed.data)
         }
@@ -1056,6 +1461,7 @@ window.mozhouEvent = async (type, data) => {
 
   if (type === 'intent') {
     if (data && typeof data === 'object') {
+      native?.consumePendingIntent?.()
       await handleIncomingIntent(data as IncomingIntentPayload)
     }
     return
@@ -1066,34 +1472,25 @@ window.mozhouEvent = async (type, data) => {
     return
   }
 
-  try {
-    if (type === 'note') {
-      const media = data as Media
-      librarySource.value = 'local'
-      await write([mediaEntry(media, topic.value === '__standalone__' ? '' : topic.value)])
-      url.value = ''
-      notify(media.warning || '本机离线音视频笔记已保存')
-    } else if (type === 'written' && current.value) {
-      const original = current.value
-      await write([
-        {
-          ...original,
-          title: original.title + ' · ' + chosenStyle.value.label.split('（')[0],
-          id: crypto.randomUUID(),
-          body: String(data),
-          updated: Date.now(),
-        },
-      ])
-      notify('已另存精读版，原笔记保留')
-    } else {
-      notify(String(data))
-    }
-  } catch (e) {
-    error(e)
-  } finally {
-    progress.value = undefined
+  if (type === 'disk') {
+    disk.value = data as DiskInfo
+    return
+  }
+  progress.value = undefined
+  if (type === 'uploaded') {
+    const result = data as { id: string; url: string }
+    const file = selectedFile.value
+    if (!file || file.id !== result.id || !result.url?.startsWith('/uploads/')) return notify('请重新选择文件')
+    selectedFile.value = { ...file, uploaded: result.url }
+    await submitShareToPc()
+  } else if (type === 'storage') {
+    await refreshStorage()
+    notify('已清理旧版文件，笔记已保留')
+  } else {
+    notify(String(data))
   }
 }
+
 
 onMounted(async () => {
   try {
@@ -1108,6 +1505,11 @@ onMounted(async () => {
       if (saved.url && saved.token) {
         pcUrl.value = saved.url
         pcToken.value = saved.token
+        if (secureLink.value) readRoute()
+        else {
+          manualUrl.value = saved.url
+          manualToken.value = saved.token
+        }
       }
     } catch {
       // ignore
@@ -1115,7 +1517,7 @@ onMounted(async () => {
   }
 
   if (pcUrl.value && pcToken.value) {
-    await syncPcWorkspace(true)
+    void syncPcWorkspace(true)
   }
 
   if (native?.consumePendingIntent) {
@@ -1129,21 +1531,36 @@ onMounted(async () => {
     }
   }
 
+  tablet.addEventListener('change', resizeReader)
+  document.addEventListener('visibilitychange', checkSync)
+  window.addEventListener('online', checkSync)
+  let ticks = 0
   pollTimer = window.setInterval(() => {
-    if (pcConnected.value && (pcActiveTasks.value.length > 0 || tab.value === 2)) {
-      void syncPcWorkspace(true)
+    if (document.hidden || deleting.value || selecting.value || prompt.value || progress.value || syncingNotes.value) return
+    if (!pcUrl.value || pairing.value) return
+    ticks++
+    if ((pcConnected.value && pcActiveTasks.value.length > 0) || ticks % 3 === 0) {
+      // 由电脑生成任务时每 4 秒检查进度，空闲每 12 秒。定期核对外部编辑的正文。
+      void syncPcWorkspace(true, true, ticks % 15 !== 0)
     }
   }, 4000)
 })
 
+function checkSync() {
+  if (!document.hidden && !pairing.value && !deleting.value && !progress.value && !syncingNotes.value) void syncPcWorkspace(true)
+}
+
 onBeforeUnmount(() => {
+  tablet.removeEventListener('change', resizeReader)
+  document.removeEventListener('visibilitychange', checkSync)
+  window.removeEventListener('online', checkSync)
   window.clearInterval(pollTimer)
   window.clearTimeout(toastTimer)
 })
 </script>
 
 <template>
-  <div class="phone-app">
+  <div class="phone-app" :class="{ browsing: !isReadingOrEditing(), 'split-reader': wide && !editing && (current || remoteCurrent) && nearby.length > 1 }">
     <!-- 顶栏：墨舟品牌 + 实时电脑连接胶囊 + 搜索与明暗切换 -->
     <header class="phone-bar">
       <template v-if="isReadingOrEditing()">
@@ -1155,9 +1572,9 @@ onBeforeUnmount(() => {
         <template v-else-if="remoteCurrent">
           <button
             class="conn-pill is-gold"
-            :disabled="cachingOffline"
-            aria-label="离线缓存到手机"
-            @click="cacheCurrentRemoteOffline"
+            :disabled="cachingOffline || syncingNotes || remoteCurrent.status !== 'SUCCESS'"
+            aria-label="离线缓存到本机"
+            @click="chooseCache(false)"
           >
             <LoaderCircle v-if="cachingOffline" class="spin" />
             <Check v-else-if="cachedByRemoteId.has(remoteCurrent.id)" />
@@ -1165,11 +1582,12 @@ onBeforeUnmount(() => {
             <span>{{ cachedByRemoteId.has(remoteCurrent.id) ? '已缓存' : '离线缓存' }}</span>
           </button>
           <button aria-label="导出 Markdown" @click="exportActiveMarkdown"><Download /></button>
+          <button v-if="!secureLink" aria-label="删除电脑任务和笔记" :disabled="!pcConnected" @click="previewDelete(new Set([remoteCurrent.id]), '', true)"><Trash2 /></button>
         </template>
         <template v-else-if="current">
           <button aria-label="导出 Markdown" @click="exportActiveMarkdown"><Download /></button>
           <button aria-label="编辑" @click="edit"><Pencil /></button>
-          <button aria-label="删除" @click="prompt = 'delete'"><Trash2 /></button>
+          <button aria-label="删除" @click="previewDelete(new Set([current.id]), '', false)"><Trash2 /></button>
         </template>
       </template>
 
@@ -1199,8 +1617,17 @@ onBeforeUnmount(() => {
       </template>
     </header>
 
+    <aside v-if="wide && !editing && (current || remoteCurrent) && nearby.length > 1" class="reader-shelf" aria-label="切换笔记">
+      <h2><LibraryBig />{{ topic && topic !== '__standalone__' ? topic : remoteCurrent ? '电脑笔记' : '本机笔记' }}</h2>
+      <button v-for="note in nearby" :key="note.id" :aria-current="(remoteCurrent || current)?.id === note.id"
+        :disabled="loadingRemoteNote" @click="'status' in note ? openRemoteNote(note) : show(note.id)">
+        <span>{{ note.title }}</span>
+        <small>{{ 'status' in note ? pcGroupName(note.group_id) || platformName(note.platform) : note.topic || note.source }}</small>
+      </button>
+    </aside>
+
     <main ref="scroll" class="phone-main">
-      <div class="page">
+      <div class="page" :class="{ 'reader-page': isReadingOrEditing(), 'library-page': tab === 1 && !isReadingOrEditing() }">
         <!-- 1. 笔记编辑页 -->
         <section v-if="editing" class="writing">
           <input v-model="editing.title" aria-label="标题" class="title" placeholder="笔记标题" maxlength="120" />
@@ -1215,7 +1642,7 @@ onBeforeUnmount(() => {
           </template>
         </section>
 
-        <!-- 2. 全功能阅读页（兼容电脑图文笔记 & 手机离线缓存笔记：正文 / 导图 / 整理 / AI问答） -->
+        <!-- 2. 全功能阅读页（兼容电脑图文笔记 & 本机离线缓存笔记：正文 / 导图 / 整理 / AI问答） -->
         <section v-else-if="remoteCurrent || current" class="reading">
           <div class="paint">
             <small>
@@ -1266,7 +1693,7 @@ onBeforeUnmount(() => {
           <template v-if="readerTab === 'body'">
             <div class="flex flex-wrap gap-2 mb-3">
               <button
-                v-if="pcConnected && (remoteCurrent?.id || current?.remoteId)"
+                v-if="pcConnected && !secureLink && (remoteCurrent?.id || current?.remoteId)"
                 type="button"
                 class="conn-pill is-online"
                 :disabled="obsidianSyncingMobile"
@@ -1282,21 +1709,17 @@ onBeforeUnmount(() => {
                 @click="sendNoteToMobileObsidian"
               >
                 <BookOpen />
-                <span>唤起手机 Obsidian</span>
+                <span>唤起本机 Obsidian</span>
               </button>
             </div>
-            <button
-              v-if="current && native && (!current.media || current.media.text)"
-              class="refine"
-              @click="prompt = 'refine'"
-            >
-              <Sparkles />AI 精读重写<ChevronRight />
+            <button v-if="current && pcConnected && workspace" class="sub-btn sync-one" :disabled="syncingNotes" @click="chooseSync">
+              <RefreshCw />{{ conflictIds.has(current.id) ? '两端内容有变化 · 另存到电脑' : '同步文字到电脑' }}
             </button>
             <article class="article-body" v-html="html" @click="onReaderArticleClick"></article>
             <template v-if="current?.media?.frames?.length">
               <h2>视频画面</h2>
               <figure v-for="frame in current.media.frames" :key="frame.seconds">
-                <img :src="frame.src" alt="视频画面" @click="lightboxSrc = frame.src; lightboxCap = duration(frame.seconds)" />
+                <img :src="frame.src" alt="视频画面" loading="lazy" decoding="async" @click="lightboxSrc = frame.src; lightboxCap = duration(frame.seconds)" />
                 <figcaption>{{ duration(frame.seconds) }}</figcaption>
               </figure>
             </template>
@@ -1389,48 +1812,55 @@ onBeforeUnmount(() => {
         </section>
 
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
-        <section v-else-if="tab === 3">
+        <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.1 双模版</small>
+            <small>墨舟笔记 · 1.3</small>
             <h1>多端互联与设置</h1>
           </div>
 
           <div class="paper settings space-y-3">
-            <div class="flex items-center justify-between">
+            <div class="flex flex-wrap items-center justify-between gap-2">
               <h2 class="!m-0"><Smartphone />电脑工作台互联</h2>
               <span class="status-tag" :class="pcConnected ? 'is-ok' : ''">
-                {{ pcConnected ? '已连接' : '未连接' }}
+                {{ pcConnected ? routeLabel + ' · 已连接' : '未连接' }}
               </span>
             </div>
             <p v-if="pcConnected && pcInfo">
-              已连上电脑「{{ pcInfo.app }}」· 共 <strong>{{ pcInfo.note_count }}</strong> 篇笔记 · 默认模型
-              <code>{{ pcInfo.default_model_name || '已就绪' }}</code>
+              已连接「{{ pcInfo.app }}」，共 <strong>{{ pcInfo.note_count }}</strong> 条记录。音视频转写和笔记生成由电脑处理。
             </p>
             <p v-else>
-              在电脑端打开「设置 → 多端互联」开启互联开关，用系统相机扫码或复制一键配对码粘贴到下方，即可在手机投递抖音 / B 站链接并同步全量图文笔记。
+              在电脑「设置 → 多端互联」生成配对码，扫码或粘贴到这里。新笔记可自动接收，历史笔记按需保存。
             </p>
+            <p v-if="secureLink">当前已配对远程连接。{{ hasOtherRoute ? '网络变化时会自动尝试另一条通道。' : '' }}发送本机音视频和删除电脑笔记请用局域网。</p>
+            <p v-else>外出时可用墨舟中继，无需安装其他应用。使用 Tailscale 时，两端需加入同一个网络。</p>
 
             <div class="pair-fields">
               <input
                 v-model.trim="pairCodeInput"
-                placeholder="粘贴电脑端配对码 mozhou://pair?..."
+                type="password" autocomplete="off"
+                placeholder="粘贴电脑端配对码"
                 aria-label="一键配对码"
               />
               <div class="pair-btn-row">
-                <button type="button" class="primary !w-auto flex-1" @click="pasteAndPair">
-                  <ClipboardPaste />读取剪贴板一键配对
+                <button v-if="native && !pairCodeInput" type="button" class="primary !w-auto flex-1" :disabled="pairing" @click="prompt = 'scan'">
+                  <ScanLine />扫码连接
                 </button>
-                <button v-if="pairCodeInput" type="button" class="sub-btn" @click="connectWithPairInput">
-                  连接
+                <button type="button" class="sub-btn flex-1" :disabled="pairing" @click="pairCodeInput ? connectWithPairInput() : pasteAndPair()">
+                  <ClipboardPaste />{{ pairing ? '正在配对…' : pairCodeInput ? '确认连接' : '粘贴配对码' }}
                 </button>
               </div>
+              <p v-if="pairTarget" class="break-all">即将连接 {{ pairTarget }}</p>
             </div>
 
-            <details class="manual-pair">
+            <div v-if="secureLink" class="pair-btn-row">
+              <button class="sub-btn" :disabled="pcSyncing || pairing" @click="syncPcWorkspace(false)">重新连接</button>
+              <button class="sub-btn is-danger" :disabled="pairing" @click="disconnectPc"><Unlink />断开</button>
+            </div>
+            <details v-else class="manual-pair">
               <summary>手动填写电脑局域网 IP 与令牌</summary>
               <div class="mt-2.5 space-y-2">
-                <input v-model.trim="pcUrl" type="url" placeholder="http://192.168.1.5:38484" />
-                <input v-model.trim="pcToken" type="password" autocomplete="off" placeholder="32 位配对令牌" />
+                <input v-model.trim="manualUrl" type="url" placeholder="http://192.168.1.5:38484" />
+                <input v-model.trim="manualToken" type="password" autocomplete="off" placeholder="32 位配对令牌" />
                 <div class="pair-btn-row">
                   <button type="button" class="sub-btn flex-1" @click="connectWithPairInput">保存并测试连接</button>
                   <button v-if="pcUrl || pcConnected" type="button" class="sub-btn is-danger" @click="disconnectPc">
@@ -1442,47 +1872,90 @@ onBeforeUnmount(() => {
           </div>
 
           <div class="paper settings">
-            <h2>本机离线笔记与备份</h2>
-            <p>手机本机现存 {{ catalog.length }} 篇（含离线缓存的电脑图文笔记）。卸载或换机前可导出 ZIP 备份。</p>
+            <h2><RefreshCw />笔记同步</h2>
+            <p v-if="!pcConnected">{{ pcUrl ? '暂时离线，重新连上电脑时会继续。' : '配对后即可接收电脑生成的笔记。' }}</p>
+            <p v-else-if="!workspace">请更新并重启电脑工作台，以启用自动同步。</p>
+            <label class="check-line">
+              <input type="checkbox" :checked="receiveNew" @change="setReceive(!receiveNew)" />
+              自动接收电脑新笔记
+            </label>
+            <p>打开应用或恢复连接时，补齐配对后新完成的正文和转写，更新已关联的笔记。历史笔记可在笔记库按专题保存。</p>
+            <label v-if="workspace || autoSync" class="check-line">
+              <input type="checkbox" :checked="autoSync" :disabled="!autoSync && !pcConnected" @change="setAutoSync(!autoSync)" />
+              自动上传本机修改
+            </label>
+            <p>开启上传后，新写的手记及已关联笔记的文字修改会发回这台电脑。删除只影响你选择的一端。</p>
+            <p v-if="syncStatus">{{ syncStatus }}</p>
+            <button v-if="pcUrl" :disabled="syncingNotes || pcSyncing" @click="syncPcWorkspace()">
+              <RefreshCw :class="{ spin: syncingNotes || pcSyncing }" />{{ syncingNotes || pcSyncing ? '正在同步' : '立即同步' }}<ChevronRight />
+            </button>
+          </div>
+
+          <div class="paper settings storage-card">
+            <h2><Smartphone />本机存储</h2>
+            <p v-if="disk.used">墨舟共占 {{ formatBytes(disk.used) }}，设备可用 {{ formatBytes(disk.free || 0) }}。</p>
+            <p v-else-if="storageUsage">本机网页数据约 {{ formatBytes(storageUsage) }}，不含安装包。</p>
+            <dl class="storage-list">
+              <template v-if="disk.apk"><dt>安装包</dt><dd>{{ formatBytes(disk.apk) }}</dd></template>
+              <dt>文字与转写 · {{ catalog.length }} 篇</dt><dd>{{ formatBytes(textBytes) }}</dd>
+              <template v-if="frameBytes"><dt>旧版视频画面</dt><dd>{{ formatBytes(frameBytes) }}</dd></template>
+              <dt>离线配图</dt><dd>{{ formatBytes(pictureBytes) }}</dd>
+              <dt>配图上限</dt>
+              <dd>
+                <select v-model.number="imageLimit" aria-label="配图上限">
+                  <option v-for="mb in imageLimits" :key="mb" :value="mb">{{ mb ? mb + ' MB' : '不再保存' }}</option>
+                </select>
+              </dd>
+            </dl>
+            <p>配图只在手动选择时下载。调低上限会暂停新增，不会删除已有图片。原视频留在电脑上。</p>
+            <p v-if="catalog.some(n => n.contentBytes == null)">旧版笔记未计入分类大小，重新保存后更新统计。</p>
+            <button v-if="pictureBytes" :disabled="syncingNotes" @click="prompt = 'pictures'"><Trash2 />清理离线配图<ChevronRight /></button>
+            <button v-if="disk.model" @click="prompt = 'model'"><Trash2 />释放旧版转写模型 · {{ formatBytes(disk.model) }}<ChevronRight /></button>
+            <button v-if="disk.temporary" @click="prompt = 'temporary'"><Trash2 />清理旧版临时文件 · {{ formatBytes(disk.temporary) }}<ChevronRight /></button>
+          </div>
+          <div class="paper settings">
+            <h2><FileDown />导入与备份</h2>
+            <p>本机已保存 {{ catalog.length }} 篇笔记。卸载或换机前可导出 ZIP 备份。</p>
+
             <button @click="documentPicker?.click()"><FolderInput />导入笔记或桌面版专题 ZIP<ChevronRight /></button>
             <button :disabled="!catalog.length" @click="backup"><FileDown />全部本机笔记导出为 ZIP<ChevronRight /></button>
             <button @click="toggleColorMode"><Moon />{{ colorMode === 'dark' ? '切换浅色纸感' : '切换深色护眼' }}<ChevronRight /></button>
           </div>
 
-          <div class="paper settings">
-            <h2>离线中文转写引擎</h2>
-            <p>内置离线 Vosk 普通话模型（首次转写自动展开约 65 MB），断网也能对手机本地视频抽帧与转写。</p>
-          </div>
         </section>
 
-        <!-- 4. 工作台 / 笔记库 / 队列·影音 -->
         <template v-else>
-          <!-- Tab 0：双模工作台 -->
           <template v-if="tab === 0">
+
             <div class="paint hero">
               <small>
                 {{ date }} ·
-                <template v-if="pcConnected">电脑 {{ pcNotes.length }} 篇 · 手机离线 {{ catalog.length }} 篇</template>
-                <template v-else>手机本机 {{ catalog.length }} 篇</template>
+                <template v-if="pcConnected">电脑 {{ pcNotes.length }} 篇 · 本机离线 {{ catalog.length }} 篇</template>
+                <template v-else>本机 {{ catalog.length }} 篇</template>
               </small>
               <h1>今天，记点什么？<span class="zj-seal">墨舟</span></h1>
             </div>
 
-            <!-- 卡片 A：抖音 / B 站 / 小红书分享链接一键投递电脑生成图文笔记 -->
+            <div class="home-columns">
+              <div class="home-tools">
             <section class="paper launch remote-launch">
               <div class="remote-head">
-                <strong><Sparkles />粘贴或从抖音 / B站分享链接转图文笔记</strong>
-                <button type="button" class="mini-paste" @click="pasteShareClipboard">
+                <strong><Sparkles />{{ selectedFile ? '音视频转笔记' : '链接转笔记' }}</strong>
+                <button v-if="!selectedFile" type="button" class="mini-paste" :disabled="submittingShare" @click="pasteShareClipboard">
                   <ClipboardPaste />粘贴
                 </button>
               </div>
-              <textarea
-                v-model="shareUrl"
-                rows="2"
-                class="share-textarea"
-                placeholder="粘贴抖音、B站、小红书、YouTube 分享文案或链接（也可直接从视频 App 点「分享 → 投递到墨舟笔记」）…"
-              />
+              <div v-if="selectedFile" class="chosen-file">
+                <Film />
+                <div><strong>{{ selectedFile.name }}</strong>
+                  <small>{{ selectedFile.bytes > 0 ? formatBytes(selectedFile.bytes) + ' · ' : '' }}{{ selectedFile.uploaded ? '已发到电脑，重试无需再传' : '确认后将原文件发送到已配对电脑' }}</small>
+                </div>
+                <button aria-label="移除文件" :disabled="submittingShare" @click="selectedFile = undefined"><X /></button>
+              </div>
+              <textarea v-else v-model="shareUrl" rows="2" class="share-textarea" maxlength="8192"
+                :disabled="submittingShare" placeholder="粘贴课程视频、图文链接或分享文案" />
               <div class="share-controls">
+
                 <button
                   type="button"
                   class="illus-chip"
@@ -1495,7 +1968,7 @@ onBeforeUnmount(() => {
                   <option v-for="s in styles" :key="s.value" :value="s.value">{{ s.label.split('（')[0] }}</option>
                 </select>
                 <select v-if="pcInfo?.groups?.length" v-model="shareGroupId" aria-label="保存专题">
-                  <option value="">置顶单条</option>
+                  <option value="">未分组</option>
                   <option v-for="g in pcInfo.groups" :key="g.id" :value="g.id">{{ g.name }}</option>
                 </select>
               </div>
@@ -1507,36 +1980,27 @@ onBeforeUnmount(() => {
               >
                 <LoaderCircle v-if="submittingShare" class="spin" />
                 <Send v-else />
-                <span>
-                  {{
-                    submittingShare
-                      ? '正在投递到电脑…'
-                      : pcConnected
-                        ? '投递到电脑生成图文笔记'
-                        : '连接电脑工作台并投递链接'
-                  }}
-                </span>
+                <span>{{ submittingShare ? '正在投递…' : !pcConnected ? '连接电脑工作台' : selectedFile && !selectedFile.uploaded ? '发送文件到电脑并生成笔记' : '交给电脑生成笔记' }}</span>
               </button>
+              <p class="route-help">{{ pcConnected && workspace && receiveNew ? '电脑完成后，笔记文字将自动保存到本机。' : '转写和生成由电脑完成，本机可离线阅读已保存的笔记。' }}</p>
+
 
               <!-- 电脑进行中队列实时提醒 -->
               <div v-if="pcActiveTasks.length" class="active-queue-banner" @click="go(2)">
                 <LoaderCircle class="spin" />
-                <span>电脑正在处理 {{ pcActiveTasks.length }} 个视频任务（{{ remoteStatusLabel(pcActiveTasks[0].status) }}）</span>
+                <span>电脑正在处理 {{ pcActiveTasks.length }} 个任务（{{ remoteStatusLabel(pcActiveTasks[0].status) }}）</span>
                 <ChevronRight />
               </div>
             </section>
 
-            <!-- 卡片 B：手机本机离线采集与手记 -->
             <section class="paper offline-box mt-3.5">
               <div class="quick !mt-0">
-                <button @click="native ? native.pickMedia() : notify('本机音视频转写请在安卓应用中运行')">
-                  <Film />本机离线转写
-                </button>
+                <button v-if="native && !secureLink" :disabled="submittingShare" @click="native.pickMedia()"><Film />选音视频</button>
                 <button @click="edit"><Feather />写手记</button>
-                <button @click="documentPicker?.click()"><FolderInput />导入</button>
-                <button @click="prompt = 'download'"><Link2 />直链</button>
+                <button @click="documentPicker?.click()"><FolderInput />导入笔记</button>
               </div>
             </section>
+
 
             <!-- 专题书架 -->
             <template v-if="activeTopics.length">
@@ -1556,7 +2020,8 @@ onBeforeUnmount(() => {
               </div>
             </template>
 
-            <!-- 最新笔记：已连电脑时优先展示电脑最新单条视频 -->
+              </div>
+              <div class="home-recent">
             <h2>
               <Clock3 />{{ pcConnected ? '最新图文笔记' : '最近本机笔记' }}
               <button @click="go(1)">全部 <ChevronRight /></button>
@@ -1575,7 +2040,7 @@ onBeforeUnmount(() => {
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '最新单条' }} ·
                     <em class="not-italic text-accent">{{ remoteStatusLabel(rn.status) }}</em>
-                    <template v-if="cachedByRemoteId.has(rn.id)"> · ✓ 已缓存手机</template>
+                    <template v-if="cachedByRemoteId.has(rn.id)"> · ✓ 已存本机</template>
                   </small>
                 </span>
                 <ChevronRight />
@@ -1585,7 +2050,7 @@ onBeforeUnmount(() => {
             <template v-else>
               <div v-if="!visibleLocal.length" class="paper empty">
                 <h3>从第一篇笔记开始</h3>
-                <p>既可连接电脑同步全部图文笔记，也可离线导入手机视频或直接写手记。</p>
+                <p>连接电脑获取新笔记，离线时也能导入文档、写手记。</p>
                 <div class="flex flex-wrap gap-2">
                   <button @click="prompt = 'pair'"><Wifi />连接电脑工作台</button>
                   <button @click="edit"><Plus />新建离线手记</button>
@@ -1600,13 +2065,15 @@ onBeforeUnmount(() => {
                 <ChevronRight />
               </button>
             </template>
+              </div>
+            </div>
           </template>
 
-          <!-- Tab 1：双源笔记库（电脑工作台 / 手机离线本机） -->
+          <!-- Tab 1：双源笔记库（电脑工作台 / 本机离线） -->
           <template v-else-if="tab === 1">
             <div class="paint">
               <small>
-                {{ librarySource === 'pc' && pcConnected ? `电脑实时同步 · ${filteredPcNotes.length} 篇` : `手机离线存储 · ${visibleLocal.length} 篇` }}
+                {{ librarySource === 'pc' && pcConnected ? `电脑实时同步 · ${filteredPcNotes.length} 篇` : `本机离线存储 · ${visibleLocal.length} 篇` }}
               </small>
               <h1>笔记库</h1>
             </div>
@@ -1615,17 +2082,17 @@ onBeforeUnmount(() => {
             <div class="source-switch paper">
               <button
                 type="button"
-                :class="{ active: librarySource === 'pc' }"
+                :class="{ active: onPc }"
                 @click="pcConnected ? (librarySource = 'pc') : (prompt = 'pair')"
               >
                 <Wifi />电脑工作台 ({{ pcNotes.length }})
               </button>
               <button
                 type="button"
-                :class="{ active: librarySource === 'local' }"
+                :class="{ active: !onPc }"
                 @click="librarySource = 'local'"
               >
-                <Smartphone />手机离线 ({{ catalog.length }})
+                <Smartphone />本机离线 ({{ catalog.length }})
               </button>
               <button
                 v-if="librarySource === 'pc' && pcConnected"
@@ -1662,6 +2129,24 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
+            <div v-if="selecting" class="batch-bar paper">
+              <button :disabled="!visibleIds.length" @click="toggleIds(visibleIds, !allSelected)">
+                <SquareCheck v-if="allSelected" /><Square v-else />
+                {{ allSelected ? '取消全选' : '全选当前' }}
+              </button>
+              <button class="erase" :disabled="!selected.size" @click="previewDelete(selected)">
+                <Trash2 />删除 ({{ selected.size }})
+              </button>
+              <button @click="exitSelection">退出</button>
+            </div>
+            <div v-else-if="(!onPc || !secureLink) && (visibleIds.length || activeFolder)" class="batch-bar">
+              <button :disabled="!visibleIds.length" @click="selecting = true"><ListChecks />批量删除</button>
+              <button v-if="activeFolder && !query.trim()" class="erase" @click="deleteTopic">
+                <Trash2 />删除整个专题
+              </button>
+            </div>
+            <small v-if="selecting">全选包含当前筛选的 {{ visibleIds.length }} 项{{ pageCount > 1 ? '，包含其他页' : '' }}。{{ onPc ? '处理中任务不可选。' : '' }}</small>
+
             <!-- 电脑工作台列表 -->
             <template v-if="librarySource === 'pc' && pcConnected">
               <div v-if="!filteredPcNotes.length" class="paper empty">
@@ -1669,13 +2154,17 @@ onBeforeUnmount(() => {
                 <p>试试其他关键词，或在工作台投递一条新视频链接。</p>
                 <button v-if="query || topic" @click="query = ''; topic = ''">清除筛选</button>
               </div>
+              <div class="library-entries">
               <button
-                v-for="rn in filteredPcNotes"
+                v-for="rn in pageOf(filteredPcNotes)"
                 :key="rn.id"
                 class="entry"
-                @click="openRemoteNote(rn)"
+                :aria-pressed="selecting ? selected.has(rn.id) : undefined"
+                :disabled="selecting && !deletable(rn)"
+                @click="selecting ? toggleIds([rn.id], !selected.has(rn.id)) : openRemoteNote(rn)"
               >
-                <span class="entry-mark"><Film /></span>
+                <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(rn.id)" /><Square v-else /></span>
+                <span v-else class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
                   <strong>{{ rn.title }}</strong>
                   <small>
@@ -1687,46 +2176,60 @@ onBeforeUnmount(() => {
                 </span>
                 <ChevronRight />
               </button>
-              <div v-if="filteredPcNotes.length" class="quick mt-3">
-                <button :disabled="cachingBatch" @click="batchCacheVisiblePcNotes">
-                  <CloudDownload />一键离线缓存当前列表（含配图）
+              </div>
+              <div v-if="!selecting && filteredPcNotes.length" class="quick mt-3">
+                <button :disabled="cachingBatch || syncingNotes" @click="chooseCache(true)">
+                  <CloudDownload />离线保存当前列表
                 </button>
               </div>
             </template>
 
-            <!-- 手机离线本机列表 -->
+            <!-- 本机离线列表 -->
             <template v-else>
               <div v-if="!visibleLocal.length" class="paper empty">
-                <h3>{{ query || topic ? '没有匹配的本机笔记' : '手机离线库暂无笔记' }}</h3>
-                <p>在「电脑工作台」阅读任意笔记点右上角「离线缓存」，即可连同高清配图保存到此处断网阅读。</p>
+                <h3>{{ query || topic ? '没有匹配的本机笔记' : '本机离线库暂无笔记' }}</h3>
+                <p>打开电脑笔记，点「离线缓存」保存文字，也可以勾选配图。</p>
                 <button v-if="query || topic" @click="query = ''; topic = ''">清除筛选</button>
                 <button v-else @click="edit"><Plus />新建手记</button>
               </div>
-              <button v-for="n in visibleLocal" :key="n.id" class="entry" @click="show(n.id)">
-                <span class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
+              <div class="library-entries">
+              <button v-for="n in pageOf(visibleLocal)" :key="n.id" class="entry"
+                :aria-pressed="selecting ? selected.has(n.id) : undefined"
+                @click="selecting ? toggleIds([n.id], !selected.has(n.id)) : show(n.id)">
+                <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(n.id)" /><Square v-else /></span>
+                <span v-else class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
                 <span>
                   <strong>{{ n.title }}</strong>
                   <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}</small>
+                  <small v-if="conflictIds.has(n.id)">两端内容有变化 · 已保留本机版本</small>
+                  <small v-else-if="n.pending">本机有未同步的修改</small>
                 </span>
                 <ChevronRight />
               </button>
-              <div v-if="visibleLocal.length" class="quick mt-3">
+              </div>
+              <div v-if="!selecting && visibleLocal.length" class="quick mt-3">
                 <button @click="edit"><Plus />写笔记</button>
                 <button @click="backup"><FileDown />导出当前 {{ visibleLocal.length }} 篇 ZIP</button>
               </div>
             </template>
+            <div v-if="pageCount > 1" class="batch-bar">
+              <button :disabled="libraryPage === 1" @click="turnPage(-1)">上一页</button>
+              <span>{{ libraryPage }} / {{ pageCount }}</span>
+              <button :disabled="libraryPage === pageCount" @click="turnPage(1)">下一页</button>
+            </div>
           </template>
 
-          <!-- Tab 2：电脑生成队列 & 手机本机影音笔记 -->
           <template v-else-if="tab === 2">
             <div class="paint">
-              <small>{{ pcConnected ? `电脑任务队列 · 本机影音 ${visibleLocal.length} 篇` : `本机影音笔记 · ${visibleLocal.length} 篇` }}</small>
-              <h1>队列与影音</h1>
+              <small>{{ pcConnected ? `正在处理 ${pcActiveTasks.length} 项` : '暂时离线' }}</small>
+              <h1>电脑任务</h1>
             </div>
+
 
             <template v-if="pcConnected">
               <h2>
                 <ListChecks />电脑生成任务
+                <button v-if="pcNotes.length && !secureLink" @click="librarySource = 'pc'; go(1); selecting = true">批量删除</button>
                 <button @click="syncPcWorkspace(false)"><RefreshCw :class="{ spin: pcSyncing }" />刷新</button>
               </h2>
               <div v-if="!pcNotes.length" class="paper p-4 text-[13.5px] text-muted">电脑工作台暂无任务记录。</div>
@@ -1745,12 +2248,13 @@ onBeforeUnmount(() => {
               </button>
             </template>
 
-            <h2><Film />手机本机离线影音</h2>
-            <div v-if="!visibleLocal.length" class="paper empty">
-              <h3>还没有本机离线转写记录</h3>
-              <p>无网环境下也可直接导入手机里的普通话视频，离线抽帧与语音识别。</p>
-              <button @click="go(0)">去工作台导入</button>
+            <div v-if="!pcConnected" class="paper empty">
+              <h3>连接电脑后查看进度</h3>
+              <p>电脑可以继续生成笔记，重新连接后即可查看结果。</p>
+              <button @click="prompt = 'pair'"><Wifi />连接电脑</button>
             </div>
+            <h2 v-if="visibleLocal.length"><Film />旧版影音笔记</h2>
+
             <button v-for="n in visibleLocal" :key="n.id" class="entry" @click="show(n.id)">
               <span class="entry-mark"><Film /></span>
               <span>
@@ -1779,7 +2283,7 @@ onBeforeUnmount(() => {
       <p v-if="lightboxCap">{{ lightboxCap }}</p>
     </div>
 
-    <!-- 底部弹窗面板（进度 / 配对电脑 / AI精读 / 直链 / 删除确认） -->
+    <!-- 操作确认与进度 -->
     <div v-if="progress || prompt || loadingRemoteNote" class="shade" @click.self="back">
       <section class="sheet" role="dialog" aria-modal="true">
         <template v-if="loadingRemoteNote">
@@ -1797,57 +2301,73 @@ onBeforeUnmount(() => {
         <template v-else>
           <button class="close" aria-label="关闭" @click="back"><X /></button>
 
-          <template v-if="prompt === 'pair'">
+          <template v-if="prompt === 'scan'">
+            <h2><ScanLine />扫码连接</h2>
+            <PairScanner @scan="offerPairing" @cancel="cancelScan" />
+          </template>
+          <template v-else-if="prompt === 'pair'">
             <h2><Wifi />连接电脑工作台</h2>
             <p>
-              在电脑端墨舟笔记打开「设置 → 多端互联」开启允许连接，复制一键配对码发送到手机后点击下方按钮即可秒连（支持同一 Wi-Fi、手机热点或 Tailscale 异地组网）。
+              在电脑「设置 → 多端互联」选择墨舟中继、Tailscale 或局域网。手机和平板各用一张远程配对码。{{ receiveNew ? '连接后自动接收新笔记文字，已有笔记按需保存。' : '自动接收已关闭，可在设置手动同步。' }}
             </p>
-            <input v-model.trim="pairCodeInput" placeholder="粘贴配对码 mozhou://pair?..." />
-            <button class="primary" @click="pairCodeInput ? connectWithPairInput() : pasteAndPair()">
-              <ClipboardPaste />{{ pairCodeInput ? '立即连接电脑' : '读取剪贴板一键配对' }}
+            <p v-if="pairTarget" class="break-all">请确认这是你的电脑或中继地址<br /><strong>{{ pairTarget }}</strong></p>
+            <button v-if="native && !pairCodeInput" type="button" class="primary" :disabled="pairing" @click="prompt = 'scan'"><ScanLine />扫码连接</button>
+            <input v-model.trim="pairCodeInput" type="password" autocomplete="off" placeholder="粘贴电脑端配对码" />
+            <button class="primary" :disabled="pairing" @click="pairCodeInput ? connectWithPairInput() : pasteAndPair()">
+              <ClipboardPaste />{{ pairing ? '正在配对…' : pairCodeInput ? '立即连接电脑' : '读取剪贴板一键配对' }}
             </button>
             <button v-if="pcConnected" class="danger" @click="disconnectPc(); prompt = ''">断开当前电脑连接</button>
           </template>
 
-          <template v-else-if="prompt === 'refine'">
-            <h2>AI 精读重写</h2>
-            <NoteStylePicker
-              v-if="canPopover"
-              v-model="style"
-              :label="chosenStyle.label"
-              :tooltip="chosenStyle.description"
-              :builtin="styles"
-              :custom="[]"
-              :disabled="false"
-            />
-            <select v-else v-model="style">
-              <option v-for="s in styles" :key="s.value" :value="s.value">{{ s.label }}</option>
-            </select>
-            <p>{{ chosenStyle.description }}</p>
-            <input v-model.trim="endpoint" type="url" placeholder="接口地址，如 https://api.openai.com/v1" />
-            <input v-model.trim="model" placeholder="模型名称" />
-            <input v-model.trim="secret" type="password" autocomplete="off" placeholder="API 密钥，仅本次打开期间使用" />
-            <p>仅向所填服务发送当前转写或笔记文字，结果另存为新笔记。</p>
-            <button class="primary" @click="refine">发送文字并生成</button>
+          <template v-else-if="prompt === 'model' || prompt === 'temporary'">
+            <h2>清理{{ prompt === 'model' ? '旧版转写模型' : '旧版临时文件' }}？</h2>
+            <p>新版由电脑处理音视频。这项操作会保留全部笔记、配图、原始文件与配对信息。</p>
+            <button class="primary" @click="back">取消</button>
+            <button class="danger" @click="native?.storageAction?.(prompt); prompt = ''">确认清理</button>
           </template>
 
-          <template v-else-if="prompt === 'download'">
-            <h2>HTTPS 音视频直链</h2>
-            <p>支持可直接下载的 HTTPS 媒体文件（最大 1 GB）。抖音 / B 站分享链接请直接在工作台投递给电脑处理。</p>
-            <input v-model="url" type="url" placeholder="https://…/video.mp4" />
-            <button class="primary" @click="direct">本机下载并离线转写</button>
+          <template v-else-if="prompt === 'cache'">
+            <h2>保存到本机</h2>
+            <p>{{ cacheBatch ? '逐篇保存当前列表中已完成的笔记，跳过已有的副本。' : '保存这篇笔记的正文和转写。' }}不下载原始视频。</p>
+            <label class="check-line"><input type="checkbox" v-model="includeImages" :disabled="!remainingImages" />同时保存配图，方便离线查看</label>
+            <p v-if="!remainingImages">配图额度已用完或关闭，可在设置中调整。仍可保存文字。</p>
+            <p v-else-if="includeImages">每篇最多 8 MB，全部笔记还可保存 {{ formatBytes(remainingImages) }} 配图。</p>
+            <button class="primary" @click="cacheOffline">{{ includeImages ? '保存文字和配图' : '只保存文字' }}</button>
           </template>
-
+          <template v-else-if="prompt === 'pictures'">
+            <h2>清理 {{ formatBytes(pictureBytes) }} 离线配图？</h2>
+            <p>只移除从电脑缓存的配图。正文、转写和本机导入的影音画面会保留。需要时可以重新下载。</p>
+            <button class="primary" @click="back">取消</button>
+            <button class="danger" @click="clearOfflinePictures">清理配图</button>
+          </template>
+          <template v-else-if="prompt === 'sync' && current">
+            <h2>{{ syncCopy ? '在电脑上另存一份？' : '同步文字到电脑？' }}</h2>
+            <p>发送「{{ current.title }}」的标题、专题和正文，保留本机原件。不上传音视频、配图或独立转写。</p>
+            <p v-if="syncCopy">电脑上的旧笔记不会被覆盖，本机将关联到新副本。</p>
+            <button class="primary" :disabled="syncingNotes" @click="syncCurrent">{{ syncCopy ? '另存到电脑' : '确认同步' }}</button>
+          </template>
+          <template v-else-if="prompt === 'delete' && deletion">
+            <h2>{{ !deletion.rows.length ? '删除空专题？' : deletion.plan ? '删除电脑任务和笔记？' : '删除本机笔记？' }}</h2>
+            <p v-if="deletion.folder">整个专题「{{ deletion.folder }}」</p>
+            <ol class="delete-list">
+              <li v-for="row in deletion.rows" :key="row.id">{{ row.title }}</li>
+            </ol>
+            <label v-if="!deletion.folder && deletion.plan?.folders.length" class="check-line">
+              <input v-model="removeFolders" type="checkbox" :disabled="deleting" />
+              同时删除已全选的专题「{{ deletion.plan.folders.map(g => g.name).join('、') }}」
+            </label>
+            <p v-if="!deletion.rows.length">电脑上的此专题当前为空。</p>
+            <p v-else-if="deletion.plan">将永久删除电脑上的 {{ deletion.rows.length }} 条任务、对应笔记、转写及任务缓存。保留原始音视频和本机离线副本。</p>
+            <p v-else>将永久删除本机上的 {{ deletion.rows.length }} 篇笔记及其离线配图。电脑笔记不受影响。</p>
+            <strong>此操作无法撤销。</strong>
+            <button class="primary" :disabled="deleting" @click="back">取消</button>
+            <button class="danger" :disabled="deleting" @click="remove">{{ deleting ? '正在删除…' : '确认删除' }}</button>
+          </template>
           <template v-else>
-            <h2>{{ prompt === 'delete' ? '删除这篇本机笔记？' : '放弃未保存的修改？' }}</h2>
+            <h2>放弃未保存的修改？</h2>
             <p>此操作无法撤销。</p>
             <button class="primary" @click="back">取消</button>
-            <button
-              class="danger"
-              @click="prompt === 'delete' ? remove() : ((editing = undefined), (prompt = ''))"
-            >
-              {{ prompt === 'delete' ? '确认删除' : '放弃修改' }}
-            </button>
+            <button class="danger" @click="editing = undefined; prompt = ''">放弃修改</button>
           </template>
         </template>
       </section>

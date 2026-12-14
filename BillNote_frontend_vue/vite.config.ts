@@ -17,7 +17,8 @@ export default defineConfig({
     proxy: {
       '/api': {
         target: process.env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8484',
-        changeOrigin: true,
+        // 保留浏览器访问的本机地址，供多端互联核对配对请求的来源。
+        changeOrigin: false,
       },
       '/media': {
         target: process.env.VITE_BACKEND_ORIGIN || 'http://127.0.0.1:8484',

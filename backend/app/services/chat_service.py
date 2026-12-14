@@ -8,7 +8,7 @@ from app.gpt.gpt_factory import GPTFactory
 from app.models.model_config import ModelConfig
 from app.services.provider import ProviderService
 from app.services.vector_store import VectorStoreManager
-from app.services.chat_tools import TOOLS, note_tool_runner, _load_note_data
+from app.services.chat_tools import NOTE_PAGE, TOOLS, note_preview, note_tool_runner, _load_note_data
 from app.utils.logger import get_logger
 from app.utils.note_helper import latest_markdown
 
@@ -20,7 +20,7 @@ SYSTEM_PROMPT = """你是一个视频笔记问答助手。你拥有以下能力�
 2. 你可以调用工具主动查询更多信息：
    - lookup_transcript: 查询视频原始转录文本（支持按时间、关键词、位置筛选）
    - get_video_info: 获取视频元信息（标题、作者、简介、标签等）
-   - get_note_content: 获取完整笔记内容
+   - get_note_content: 读取笔记，支持按章节关键词定位或按字符位置翻页
 
 --- 初始检索内容 ---
 {context}
@@ -30,6 +30,7 @@ SYSTEM_PROMPT = """你是一个视频笔记问答助手。你拥有以下能力�
 - 先用 1~3 句话给出结论，再给依据和必要的推导；不要一上来铺陈背景。
 - 回答关于视频具体原话、细节时，用 lookup_transcript 查询原文。
 - 回答关于作者、标题等基本信息时，用 get_video_info 查询。
+- 检索片段和长文节选仅限本次展示范围，不代表原文缺失。需要中间内容时，用 get_note_content 的 keyword 或 offset 继续读取。不要把片段边界说成原笔记被截断。
 - 区分老师口述、屏幕内容和笔记总结。引用时标注 [来源: 转写 mm:ss]、[来源: 画面 mm:ss] 或 [来源: 笔记 · 章节名]。
 - 如果检索内容和工具结果都不足以回答，明确说“笔记中没有相关内容”，不要猜。
 - 请用中文回答，保持简洁准确；公式用 `$...$` 或 `$$...$$`。"""
@@ -43,13 +44,14 @@ CLI_AGENT_SYSTEM_PROMPT = """你是一个视频笔记问答助手。系统已为
 回答要求：
 - 先用 1~3 句话给出结论，再给依据和必要的推导；不要一上来铺陈背景。
 - 严格基于上方参考内容作答，不要调用任何外部工具或读取本地文件系统。
+- 节选和检索片段的边界不是原文的结尾。缺少依据时说明当前参考内容的范围，不推断原文缺失。
 - 区分老师口述、屏幕内容和笔记总结。引用时标注 [来源: 转写 mm:ss]、[来源: 画面 mm:ss] 或 [来源: 笔记 · 章节名]。
 - 如果参考内容不足以回答，明确说“笔记中没有相关内容”，不要猜。
 - 请用中文回答，保持简洁准确；公式用 `$...$` 或 `$$...$$`。"""
 
 
 def _supplement_sparse_context(task_id: str, context: str, chunks: list[dict]) -> str:
-    """本地 CLI Agent 不走 OpenAI function calling，始终附带完整笔记正文（截断上限 24k 字）与视频元信息，避免向量检索漏段。"""
+    """CLI 无法翻页，长文同时保留首尾和相关检索片段。"""
     try:
         data = _load_note_data(task_id)
     except Exception:
@@ -66,13 +68,14 @@ def _supplement_sparse_context(task_id: str, context: str, chunks: list[dict]) -
 
     md_text = latest_markdown(data.get("markdown")).strip()
     if md_text:
-        extras.append(f"[完整笔记正文]\n{md_text[:24000]}")
+        label = "完整笔记正文" if len(md_text) <= NOTE_PAGE else "笔记首尾节选"
+        extras.append(f"[{label}]\n{note_preview(md_text)}")
     else:
         transcript = data.get("transcript") or {}
         if isinstance(transcript, dict):
             full_text = str(transcript.get("full_text") or "").strip()
             if full_text:
-                extras.append(f"[转写正文]\n{full_text[:12000]}")
+                extras.append(f"[转写参考]\n{note_preview(full_text, 12000)}")
 
     if not extras:
         return context

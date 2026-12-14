@@ -22,9 +22,19 @@ export interface Entry {
   body: string
   media?: Media
   remoteId?: string
+  workspace?: string
+  revision?: string
+  stamp?: string
+  pending?: boolean
+  pictures?: Record<string, string>
+  cachedBytes?: number
   segments?: TranscriptSegmentItem[]
 }
-export type Summary = Omit<Entry, 'body' | 'media' | 'segments'> & { excerpt: string }
+export type Summary = Omit<Entry, 'body' | 'media' | 'segments' | 'pictures'> & {
+  excerpt: string
+  contentBytes?: number
+  frameBytes?: number
+}
 
 export function draft(topic = ''): Entry {
   return { id: crypto.randomUUID(), title: '', topic, updated: Date.now(), source: '手记', body: '' }
@@ -52,39 +62,113 @@ export async function list(): Promise<Summary[]> {
   })
 }
 
+function imageBlob(src: string) {
+  const marker = src.indexOf(';base64,')
+  if (!src.startsWith('data:image/') || marker < 0) return src
+  const binary = atob(src.slice(marker + 8))
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < bytes.length; i++) bytes[i] = binary.charCodeAt(i)
+  return new Blob([bytes], { type: src.slice(5, marker) })
+}
+
+function imageUrl(value: string | Blob): Promise<string> {
+  if (typeof value === 'string') return Promise.resolve(value)
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result))
+    reader.onerror = () => reject(new Error('无法读取本机图片'))
+    reader.readAsDataURL(value)
+  })
+}
+
+// 目录只含摘要。图片在 IndexedDB 内用二进制保存，仅打开单篇时还原。
+export function storedEntry(entry: Entry) {
+  const { body, media, segments, pictures, ...index } = entry
+  const blobs = Object.fromEntries(Object.entries(pictures || {}).map(([path, src]) => [path, imageBlob(src)]))
+  index.cachedBytes = Object.values(blobs).reduce((sum, b) => sum + (b instanceof Blob ? b.size : 0), 0)
+  const frames = media?.frames.map(f => ({ ...f, src: imageBlob(f.src) }))
+  const excerpt = body.slice(0, 360).replace(/!\[[^\]]*\]\(data:image\/[^)]*(?:\)|$)/gi, '')
+    .replace(/[#*>\n]+/g, ' ').trim().slice(0, 78)
+  const contentBytes = strToU8(body).length + strToU8(media?.text || '').length + strToU8(JSON.stringify(segments || [])).length
+  const frameBytes = frames?.reduce((sum, f) => sum + (f.src instanceof Blob ? f.src.size : f.src.length), 0) || 0
+  return {
+    note: { ...index, body, segments, pictures: blobs, media: media && { ...media, frames } },
+    summary: { ...index, excerpt, contentBytes, frameBytes },
+  }
+}
+
 export async function read(id: string): Promise<Entry> {
   const db = await database()
-  return new Promise((resolve, reject) => {
+  const note = await new Promise<Entry>((resolve, reject) => {
     const req = db.transaction('notes').objectStore('notes').get(id)
     req.onsuccess = () => req.result ? resolve(req.result) : reject(new Error('没有找到这篇笔记'))
     req.onerror = () => reject(req.error)
   })
+  for (const frame of note.media?.frames || []) frame.src = await imageUrl(frame.src)
+  if (note.pictures) {
+    for (const key of Object.keys(note.pictures)) note.pictures[key] = await imageUrl(note.pictures[key])
+  }
+  return note
 }
 
-export async function save(entries: Entry[], removeId?: string) {
+export async function save(entries: Entry[], removeIds: string[] = [], expected?: Summary) {
   const db = await database()
+  const records = entries.map(storedEntry)
   return new Promise<void>((resolve, reject) => {
     const tx = db.transaction(['notes', 'catalog'], 'readwrite')
     tx.oncomplete = () => resolve()
     tx.onabort = () => reject(tx.error || new Error('写入失败，请检查手机存储空间'))
     const notes = tx.objectStore('notes')
     const catalog = tx.objectStore('catalog')
-    if (removeId) {
+    for (const removeId of removeIds) {
       notes.delete(removeId)
       catalog.delete(removeId)
     }
-    for (const entry of entries) {
-      const { body, media, segments, ...index } = entry
-      notes.put(entry)
-      const excerpt = body
-        .replace(/!\[[^\]]*\]\(data:image\/[^)]+\)/gi, '')
-        .slice(0, 220)
-        .replace(/[#*>\n]+/g, ' ')
-        .trim()
-        .slice(0, 78)
-      catalog.put({ ...index, excerpt })
+    function put() {
+      for (const { note, summary } of records) {
+        notes.put(note)
+        catalog.put(summary)
+      }
+    }
+    if (!expected) return put()
+    const req = catalog.get(expected.id)
+    req.onsuccess = () => {
+      const row = req.result as Summary | undefined
+      if (!row || row.updated !== expected.updated || row.revision !== expected.revision || row.pending !== expected.pending) {
+        reject(new Error('本机笔记已变化，将在下次同步时重试'))
+        tx.abort()
+      } else put()
     }
   })
+}
+
+export async function clearPictures(ids: string[]) {
+  const db = await database()
+  return new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(['notes', 'catalog'], 'readwrite')
+    tx.oncomplete = () => resolve()
+    tx.onabort = () => reject(tx.error || new Error('清理失败，原笔记已保留'))
+    const notes = tx.objectStore('notes')
+    const catalog = tx.objectStore('catalog')
+    for (const id of ids) {
+      const req = catalog.get(id)
+      req.onsuccess = () => {
+        const row = req.result as Summary | undefined
+        if (!row?.remoteId || !row.cachedBytes) return
+        const item = notes.get(id)
+        item.onsuccess = () => {
+          if (!item.result) return
+          notes.put({ ...item.result, pictures: {}, cachedBytes: 0 })
+          catalog.put({ ...row, cachedBytes: 0 })
+        }
+      }
+    }
+  })
+}
+
+export function withPictures(entry: Entry, offline = false) {
+  return entry.body.replace(/(!\[[^\]]*\]\(\s*)(\/(?:media|static|uploads)\/[^)\s?]+)(?:\?[^)]*)?(\s*\))/gi,
+    (full, prefix, path, end) => entry.pictures?.[path] ? prefix + entry.pictures[path] + end : offline ? '*配图未离线保存*' : full)
 }
 
 export function duration(sec: number) {
@@ -149,7 +233,7 @@ export async function importDocument(file: File, topic: string): Promise<Entry[]
 }
 
 export function markdown(entry: Entry) {
-  let md = entry.body
+  let md = withPictures(entry)
   const media = entry.media
   if (media?.frames.length) {
     md += '\n\n## 视频画面\n\n' + media.frames.map(f => '![' + duration(f.seconds) + '](' + f.src + ')').join('\n\n')

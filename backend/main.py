@@ -21,6 +21,8 @@ from app.utils.path_helper import get_data_dir
 from app import create_app
 from app.routers import agent as agent_router
 from app.routers import companion as companion_router
+from app.routers import remote as remote_router
+from app.services.remote_link import RemoteLink, is_ts_address
 from app.routers import obsidian as obsidian_router
 from app.services.companion_manager import CompanionManager, is_loopback_host
 from app.services.transcriber_config_manager import TranscriberConfigManager
@@ -87,11 +89,17 @@ async def lifespan(app: FastAPI):
     with worker_guard(NOTE_OUTPUT_DIR), background_indexing():
         async with httpx.AsyncClient(timeout=10.0) as image_client:
             app.state.image_client = image_client
-            yield
+            app.state.remote_link = RemoteLink(remote_router.dispatch)
+            app.state.remote_link.start()
+            try:
+                yield
+            finally:
+                await app.state.remote_link.stop()
 
 app = create_app(lifespan=lifespan)
 app.include_router(agent_router.router, prefix="/api")
 app.include_router(companion_router.router, prefix="/api")
+app.include_router(remote_router.router, prefix="/api")
 app.include_router(obsidian_router.router, prefix="/api")
 
 # 允许的源：本地 web 端 + Tauri 桌面端 + 安卓 WebView 资源域 + 浏览器扩展（chrome/edge/firefox）
@@ -129,6 +137,9 @@ async def companion_lan_guard(request: Request, call_next):
         return await call_next(request)
     client_host = request.client.host if request.client else None
     if is_loopback_host(client_host):
+        return await call_next(request)
+    if request.method == "POST" and request.url.path == "/api/companion/link" and is_ts_address(client_host):
+        # Tailscale 仅可访问这一个加密入口，设备校验由 direct 完成。
         return await call_next(request)
     ok, reason = CompanionManager().verify_request(
         client_host=client_host,

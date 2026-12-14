@@ -399,6 +399,25 @@ export interface ApiIllustrateNoteResponse {
   style: string
 }
 
+export type RemoteRoute = 'relay' | 'tailscale'
+
+export interface ApiRemoteStatus {
+  relay: boolean
+  tailscale: boolean
+  configured: boolean
+  state: 'connecting' | 'online' | 'offline' | 'off' | 'denied' | 'invalid'
+  network: { state: 'missing' | 'login' | 'offline' | 'ready'; ip?: string }
+  devices: { id: string; name: string; paired: number; last_seen: number | null }[]
+  invite_id: string | null
+}
+
+export interface ApiRemoteInvite {
+  id: string
+  uri: string
+  qr_svg: string
+  expires_in: number
+}
+
 export interface ApiCompanionEndpoint {
   label: string
   ip: string
@@ -769,6 +788,13 @@ export const api = {
     request<ApiAgentAuditEntry[]>(`/agent/audit?limit=${encodeURIComponent(String(limit))}`),
   syncAgentSkills: () => request<ApiAgentStatus>('/agent/sync-skills', { method: 'POST' }),
   getCompanionConfig: () => request<ApiCompanionConfig>('/companion/config'),
+  getRemoteStatus: (quick = false) => request<ApiRemoteStatus>(`/companion/remote?quick=${quick}`),
+  updateRemote: (route: RemoteRoute, enabled: boolean) =>
+    request<ApiRemoteStatus>('/companion/remote', { method: 'POST', body: JSON.stringify({ [route]: enabled }) }),
+  createRemoteInvite: (route: RemoteRoute) =>
+    request<ApiRemoteInvite>(`/companion/remote/invite/${route}`, { method: 'POST' }),
+  cancelRemoteInvite: (id: string) => request<void>(`/companion/remote/invite/${id}`, { method: 'DELETE' }),
+  revokeRemoteDevice: (id: string) => request<void>(`/companion/remote/devices/${id}`, { method: 'DELETE' }),
   updateCompanionConfig: (payload: { lan_enabled?: boolean; rotate_token?: boolean }) =>
     request<ApiCompanionConfig>('/companion/config', { method: 'POST', body: JSON.stringify(payload) }),
 

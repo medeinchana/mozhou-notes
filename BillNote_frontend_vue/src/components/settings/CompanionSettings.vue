@@ -15,6 +15,7 @@ import {
 } from 'lucide-vue-next'
 import { api, type ApiCompanionConfig } from '@/services/api'
 import { copyTextToClipboard } from '@/utils/markdown'
+import RemoteSettings from './RemoteSettings.vue'
 
 interface DesktopBridgeInfo {
   dataDir: string
@@ -44,6 +45,7 @@ declare global {
 
 const desktopBridge = typeof window !== 'undefined' ? window.MozhouDesktop : undefined
 
+const remote = ref<InstanceType<typeof RemoteSettings>>()
 const loading = ref(true)
 const saving = ref(false)
 const switchingDir = ref(false)
@@ -55,8 +57,9 @@ const copiedField = ref<'' | 'pair' | 'url' | 'token'>('')
 const desktopInfo = ref<DesktopBridgeInfo | null>(null)
 let copyTimer: number | undefined
 
+const lanEndpoints = computed(() => config.value?.endpoints.filter(ep => !ep.label.includes('Tailscale')) ?? [])
 const activeEndpoint = computed(() => {
-  const list = config.value?.endpoints ?? []
+  const list = lanEndpoints.value
   return list[selectedIdx.value] ?? list[0] ?? null
 })
 
@@ -73,6 +76,7 @@ const canSwitchToWorkspace = computed(() => {
 })
 
 async function loadAll() {
+  void remote.value?.refresh()
   loading.value = true
   error.value = ''
   try {
@@ -96,7 +100,7 @@ async function toggleLan() {
   try {
     const next = !config.value.lan_enabled
     config.value = await api.updateCompanionConfig({ lan_enabled: next })
-    message.value = next ? '已开启手机局域网互联，手机端现在可扫码或粘贴配对码直连。' : '已关闭手机局域网互联。'
+    message.value = next ? '已开启局域网连接，请在同一网络内配对。' : '已关闭局域网连接，远程连接不受影响。'
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -111,7 +115,7 @@ async function rotateToken() {
   message.value = ''
   try {
     config.value = await api.updateCompanionConfig({ rotate_token: true })
-    message.value = '已生成全新配对令牌，旧手机配对已失效，请重新扫码或粘贴配对码。'
+    message.value = '局域网配对码已更新，使用旧码的设备需要重新连接。'
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   } finally {
@@ -186,7 +190,7 @@ onMounted(() => {
       <div>
         <h2 class="font-serif !text-[24px] font-bold text-ink">多端互联与桌面资料库</h2>
         <p class="mt-1 text-[13.5px] text-muted">
-          手机端「墨舟笔记」可直连当前电脑工作台：在手机上直接分享抖音 / B 站链接投递转写、同步阅读图文笔记与思维导图，并一键离线缓存到手机。
+          保持电脑上的墨舟运行，就能从手机或平板发链接、收笔记。保存到设备的内容可离线阅读。
         </p>
       </div>
       <button
@@ -196,7 +200,7 @@ onMounted(() => {
         @click="loadAll"
       >
         <RefreshCw :size="13.5" :class="{ 'animate-spin': loading }" />
-        刷新网卡状态
+        刷新连接状态
       </button>
     </div>
 
@@ -213,7 +217,7 @@ onMounted(() => {
     </div>
 
     <template v-else-if="config">
-      <!-- 卡片 1：手机局域网 / Tailscale 互联开关与扫码配对 -->
+      <RemoteSettings ref="remote" />
       <section class="rounded-2xl border border-line bg-paper/75 p-5 space-y-5">
         <div class="flex flex-wrap items-center justify-between gap-4">
           <div class="flex items-start gap-3">
@@ -222,7 +226,7 @@ onMounted(() => {
             </span>
             <div>
               <div class="flex items-center gap-2.5">
-                <h3 class="font-serif text-[17px] font-bold text-ink">安卓手机局域网 / 异地组网互联</h3>
+                <h3 class="font-serif text-[17px] font-bold text-ink">局域网直连</h3>
                 <span
                   class="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
                   :class="config.lan_enabled ? 'bg-accent-soft text-accent' : 'bg-surface-2 text-muted'"
@@ -231,7 +235,7 @@ onMounted(() => {
                 </span>
               </div>
               <p class="mt-1 text-[12.5px] text-muted">
-                当前资料库共 <strong class="text-ink">{{ config.note_count }}</strong> 篇笔记 · 仅允许持有配对令牌的手机访问，API 密钥与平台 Cookie 严禁跨设备读取。
+                同一 Wi-Fi 下还可发送音视频文件。当前资料库共 <strong class="text-ink">{{ config.note_count }}</strong> 篇笔记。
               </p>
             </div>
           </div>
@@ -244,40 +248,39 @@ onMounted(() => {
             class="inline-flex h-9 items-center gap-2.5 rounded-xl border border-line bg-surface px-3.5 text-[13px] font-semibold text-ink transition-colors hover:border-accent/45 disabled:opacity-50"
             @click="toggleLan"
           >
-            <span>{{ config.lan_enabled ? '允许手机连接' : '点击开启互联' }}</span>
+            <span>{{ config.lan_enabled ? '局域网已开启' : '开启局域网' }}</span>
             <span class="zj-switch-track" :class="{ 'is-on': config.lan_enabled }" aria-hidden="true">
               <span class="zj-switch-thumb" />
             </span>
           </button>
         </div>
 
-        <div v-if="!config.endpoints.length" class="rounded-xl border border-line bg-surface p-4 text-[12.5px] text-muted">
-          暂未检测到局域网 Wi-Fi 或 Tailscale 网卡 IP。请确认电脑与手机已接入同一路由器 Wi-Fi（或开启手机热点 / Tailscale），然后点击右上角「刷新网卡状态」。
+        <div v-if="config.lan_enabled && !lanEndpoints.length" class="rounded-xl border border-line bg-surface p-4 text-[12.5px] text-muted">
+          暂未检测到局域网地址。请连接 Wi-Fi 或热点，再点击「刷新连接状态」。
         </div>
 
-        <div v-else class="grid grid-cols-1 gap-5 lg:grid-cols-[200px_minmax(0,1fr)]">
+        <div v-else-if="config.lan_enabled" class="grid grid-cols-1 gap-5 lg:grid-cols-[200px_minmax(0,1fr)]">
           <!-- 左侧：原生零依赖 SVG 配对二维码 -->
           <div class="flex flex-col items-center justify-center rounded-xl border border-line bg-surface p-4">
             <div
               v-if="safeQrSvg"
               class="w-[156px] h-[156px] overflow-hidden rounded-lg border border-line-soft p-1.5 bg-[#FCFBF8]"
-              :class="{ 'opacity-40 grayscale': !config.lan_enabled }"
               v-html="safeQrSvg"
             />
             <div v-else class="grid h-[156px] w-[156px] place-items-center text-muted">
               <QrCode :size="36" />
             </div>
             <p class="mt-2.5 text-center text-[11.5px] text-muted">
-              {{ config.lan_enabled ? '手机相机扫码或复制配对码' : '先开启上方开关以激活配对' }}
+              用手机扫码，或复制配对码
             </p>
           </div>
 
           <!-- 右侧：网卡切换 + 一键复制配对码 -->
           <div class="space-y-3.5 min-w-0">
-            <div v-if="config.endpoints.length > 1" class="flex flex-wrap items-center gap-2">
+            <div v-if="lanEndpoints.length > 1" class="flex flex-wrap items-center gap-2">
               <span class="text-[12px] text-muted">网络通道：</span>
               <button
-                v-for="(ep, idx) in config.endpoints"
+                v-for="(ep, idx) in lanEndpoints"
                 :key="ep.url"
                 type="button"
                 class="inline-flex h-7 items-center gap-1.5 rounded-full border px-3 text-[12px] font-medium transition-colors"
@@ -311,7 +314,7 @@ onMounted(() => {
               </div>
 
               <div class="border-t border-line-soft pt-2.5">
-                <span class="text-[11.5px] text-faint">手机一键配对码（发到手机后在墨舟 Android 端点击「粘贴配对码」即可秒连）</span>
+                <span class="text-[11.5px] text-faint">配对码可在手机和平板的墨舟「设置」中分别粘贴。</span>
                 <div class="mt-1.5 flex flex-wrap items-center gap-2">
                   <code class="min-w-0 flex-1 truncate rounded-lg border border-line bg-paper px-3 py-1.5 font-mono text-[12px] text-ink-2">
                     {{ activeEndpoint.pair_uri }}
@@ -332,7 +335,7 @@ onMounted(() => {
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1 text-[12px] text-muted">
               <span class="inline-flex items-center gap-1.5">
                 <ShieldCheck :size="14" class="text-accent" />
-                安全隔离：手机端通过 128 位令牌鉴权，重置后旧设备立即断开。
+                重置后，使用局域网配对码的设备需要重新连接。请勿公开分享配对码。
               </span>
               <button
                 type="button"

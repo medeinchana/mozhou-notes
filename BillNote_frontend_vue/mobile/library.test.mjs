@@ -1,0 +1,114 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { fetchLibrary, deletable, deletionPlan, syncAction, imageBudget, incomingNotes, pictureSize } from './library.ts'
+import { storedEntry, withPictures } from './notebook.ts'
+import { pairingUri, parsePairingInput } from './companion.ts'
+
+test('扫码、分享与粘贴均能识别远程配对码，不能作为普通链接或局域网令牌转发', () => {
+  const code = 'mozhou://pair?r=https://demo.example&d=test.test&k=sample&a=http://100.80.1.1:38485'
+  assert.equal(pairingUri('配对 ' + code + '\n其他内容'), code)
+  assert.equal(pairingUri('https://x.com/user/status/123'), '')
+  assert.equal(parsePairingInput(code), null)
+  const lan = 'mozhou://pair?url=http%3A%2F%2F192.168.0.2%3A38485&token=sample'
+  assert.equal(pairingUri(lan), lan)
+  assert.equal(parsePairingInput(lan).url, 'http://192.168.0.2:38485')
+})
+
+test('目录不含大图及转写，笔记用二进制保存图片，展示恢复链接', () => {
+  const src = 'data:image/jpeg;base64,/9j/'
+  const note = { body: '![图](/media/lesson.jpg)', pictures: { '/media/lesson.jpg': src },
+    media: { frames: [{ src, seconds: 1 }], text: '口述内容' }, segments: [{text:'字幕'}] }
+  const row = storedEntry(note)
+  assert.equal(row.summary.cachedBytes, 3)
+  assert.equal(row.summary.frameBytes, 3)
+  assert.ok(row.summary.contentBytes > 0)
+  for (const key of ['pictures','body','media','segments']) assert.equal(key in row.summary, false)
+  assert.ok(row.note.pictures['/media/lesson.jpg'] instanceof Blob)
+  assert.equal(row.note.media.frames[0].src.size, 3)
+  assert.equal(withPictures(note), '![图](' + src + ')')
+  assert.equal(note.body, '![图](/media/lesson.jpg)')
+  assert.equal(withPictures({body:note.body}, true), '*配图未离线保存*')
+  assert.equal(withPictures({body:note.body}), note.body)
+})
+
+test('配图预算只限制新增图片，不删除已有内容，不接受任意异常设置', () => {
+  assert.equal(pictureSize('data:image/png;base64,AA=='), 1)
+  assert.equal(pictureSize('data:image/jpeg;base64,AAAAAAA='), 5)
+  assert.equal(imageBudget(64, 1048576), 63 * 1048576)
+  assert.equal(imageBudget(32, 64 * 1048576), 0)
+  assert.equal(imageBudget(0, 0), 0)
+  assert.equal(imageBudget(NaN, 0), 64 * 1048576)
+})
+
+test('只同步当前配对的关联笔记，电脑删除后不重建，未上传的手机修改优先保留', () => {
+  const pc = { status:'SUCCESS', title:'旧', stamp:'1' }
+  const local = { title:'旧', topic:'高数', stamp:'1', workspace:'A', remoteId:'x', revision:'rev' }
+  const run = (extra = {}, remote = pc) => syncAction({...local, ...extra}, remote, '高数', 'A')
+  assert.equal(run(), 'skip')
+  assert.equal(run({pending:true, workspace:'B'}), 'skip')
+  assert.equal(run({pending:true}, null), 'skip')
+  assert.equal(run({pending:true}, {...pc, status:'PENDING'}), 'skip')
+  assert.equal(run({}, {...pc, stamp:'2'}), 'pull')
+  assert.equal(run({pending:true}, {...pc, stamp:'2'}), 'push')
+  assert.equal(run({remoteId:undefined, pending:true}), 'push')
+  assert.equal(run({remoteId:undefined}), 'skip')
+  assert.equal(run({revision:undefined}), 'skip')
+})
+
+const notes = [
+  { id: 'a', title: '甲', group_id: 'g', status: 'FAILED' },
+  { id: 'b', title: '乙', group_id: 'g', status: 'SUCCESS' },
+  { id: 'c', title: '丙', group_id: 'h', status: 'PREPARED' },
+  { id: 'd', title: '丁', group_id: null, status: 'SUCCESS' },
+]
+const groups = [{ id: 'g', name: '高数', count: 2 }, { id: 'h', name: '英语', count: 1 }]
+
+test('新配对只记历史目录，离线期间新完成的任务与新链接自动补齐，失败重试，本机删除不反复下载', () => {
+  const first = incomingNotes(notes, null)
+  assert.deepEqual([...first.seen], ['b','d'])
+  assert.deepEqual(first.fresh, [])
+  const copy = JSON.stringify([...first.seen])
+  const remote = [...notes.map(n => n.id === 'a' ? {...n,status:'SUCCESS'} : n),
+    {id:'e', status:'SUCCESS'}, {id:'f', status:'PENDING'}]
+  const next = incomingNotes(remote, copy)
+  assert.deepEqual(next.fresh.map(n => n.id), ['a','e'])
+  next.seen.add('e')
+  const retry = incomingNotes(remote, JSON.stringify([...next.seen]))
+  assert.deepEqual(retry.fresh.map(n => n.id), ['a'])
+  assert.deepEqual(incomingNotes(remote, 'invalid').fresh, [])
+})
+
+test('加载 200 条以后的笔记，拒绝分页漂移和残缺列表', async () => {
+  const items = Array.from({ length: 421 }, (_, i) => ({ id: String(i) }))
+  const all = await fetchLibrary(async page => ({ items: items.slice((page - 1) * 200, page * 200), total: 421 }))
+  assert.deepEqual(all, items)
+  await assert.rejects(fetchLibrary(async () => ({ items: [notes[0]], total: 2 })), /变化/)
+  await assert.rejects(fetchLibrary(async () => ({ items: [], total: 2 })), /变化/)
+})
+
+test('默认只删任务。跨专题选中全部成员才可连同专题删除', () => {
+  const plan = deletionPlan(notes, groups, new Set(['a', 'b', 'c', 'd']))
+  assert.deepEqual(plan.folders.map(g => g.name), ['高数', '英语'])
+  assert.deepEqual(plan.payload(false), { task_ids: ['a','b','c','d'], delete_groups: {} })
+  assert.deepEqual(plan.payload(true), { task_ids: ['d'], delete_groups: { g: ['a','b'], h: ['c'] } })
+  const part = deletionPlan(notes, groups, new Set(['a']))
+  assert.deepEqual(part.payload(true), { task_ids: ['a'], delete_groups: {} })
+  assert.equal(deletionPlan(notes.slice(0, 1), groups, new Set(['a'])).folders.length, 0)
+})
+
+test('队列中、处理中、未知状态、消失的任务不能组成可确认的删除请求', () => {
+  for (const status of ['PENDING','TRANSCRIBING','VISUAL_ANALYZING','', 'new']) {
+    assert.equal(deletable({ status }), false)
+    assert.throws(() => deletionPlan([{...notes[0],status}], groups, new Set(['a'])))
+  }
+  assert.throws(() => deletionPlan(notes, groups, new Set(['gone'])))
+  assert.throws(() => deletionPlan(notes, groups, new Set()))
+})
+
+test('仅允许明确选择的空专题被删除，服务器仍须校验该组为空', () => {
+  const group = [{id:'g',name:'高数',count:0}]
+  const empty = deletionPlan([], group, new Set(), '高数')
+  assert.deepEqual(empty.payload(true), {task_ids:[], delete_groups:{g:[]}})
+  assert.throws(() => deletionPlan(notes, group, new Set(), '高数'))
+  assert.throws(() => deletionPlan([], group, new Set(), '英语'))
+})

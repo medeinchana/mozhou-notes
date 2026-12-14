@@ -12,9 +12,10 @@ const details: Record<string, { icon: typeof Cpu; hint: string }> = {
   funasr: { icon: Cpu, hint: '在电脑上识别，支持自定义热词' },
 }
 const backups = [
-  { value: '', label: '不启用' },
+  { value: 'funasr', label: '本地 FunASR' },
   { value: 'aliyun', label: '阿里云百炼' },
   { value: 'groq', label: 'Groq' },
+  { value: '', label: '不启用' },
 ]
 
 const config = ref<ApiTranscriberConfig | null>(null)
@@ -34,7 +35,8 @@ let timer: number | undefined
 let disposed = false
 
 const isFunASR = computed(() => engine.value === 'funasr')
-const paidEngine = computed(() => engine.value === 'bcut' ? fallback.value : isFunASR.value ? '' : engine.value)
+const usesFunASR = computed(() => isFunASR.value || (engine.value === 'bcut' && fallback.value === 'funasr'))
+const paidEngine = computed(() => usesFunASR.value ? '' : engine.value === 'bcut' ? fallback.value : engine.value)
 const credentialError = computed(() => config.value?.credential_errors?.[paidEngine.value] || '')
 const funasrReady = computed(() => Boolean(funasrStatus.value?.downloaded ?? config.value?.funasr_ready))
 const isDownloading = computed(() => Boolean(downloading.value || funasrStatus.value?.downloading))
@@ -50,14 +52,14 @@ const hardwareBadge = computed(() => {
   return 'CPU 模式'
 })
 const hasChanges = computed(
-  () => engine.value !== savedEngine.value || fallback.value !== savedFallback.value ||
+  () => engine.value !== savedEngine.value || (engine.value === 'bcut' && fallback.value !== savedFallback.value) ||
     hotwords.value.trim() !== savedHotwords.value.trim(),
 )
 
 async function refreshStatus() {
   window.clearTimeout(timer)
   const result = await api.getTranscriberModelsStatus()
-  if (disposed || !isFunASR.value) return
+  if (disposed || !usesFunASR.value) return
   if (result?.funasr) {
     funasrStatus.value = result.funasr
     if (config.value) {
@@ -68,13 +70,17 @@ async function refreshStatus() {
 }
 
 async function retry() {
-  if (!config.value || !isFunASR.value) return load()
+  if (!config.value || !usesFunASR.value) return load()
   error.value = ''
   try {
     await refreshStatus()
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
   }
+}
+
+function resetFallback(value?: string) {
+  fallback.value = savedFallback.value = savedEngine.value === 'bcut' ? value ?? 'funasr' : 'funasr'
 }
 
 async function load() {
@@ -84,7 +90,7 @@ async function load() {
     const result = await api.getTranscriberConfig()
     config.value = result
     engine.value = savedEngine.value = result.transcriber_type || 'bcut'
-    fallback.value = savedFallback.value = result.fallback_type || ''
+    resetFallback(result.fallback_type)
     hotwords.value = savedHotwords.value = result.hotwords ?? ''
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause)
@@ -101,11 +107,11 @@ async function save() {
     const normalizedHotwords = hotwords.value.trim()
     const saved = await api.saveTranscriberConfig({
       transcriber_type: engine.value,
-      fallback_type: fallback.value,
+      fallback_type: engine.value === 'bcut' ? fallback.value : '',
       hotwords: normalizedHotwords,
     })
     savedEngine.value = saved.transcriber_type || engine.value
-    fallback.value = savedFallback.value = saved.fallback_type || ''
+    resetFallback(saved.fallback_type)
     savedHotwords.value = saved.hotwords ?? normalizedHotwords
     hotwords.value = savedHotwords.value
     message.value = '转写配置已保存，下次生成笔记时立即生效。'
@@ -135,10 +141,9 @@ async function downloadFunASR() {
   }
 }
 
-watch(engine, () => {
+watch(usesFunASR, (enabled) => {
   window.clearTimeout(timer)
-  if (engine.value !== 'bcut') fallback.value = ''
-  if (isFunASR.value) void retry()
+  if (enabled) void retry()
 })
 watch([engine, fallback, hotwords], () => {
   if (!saving.value) message.value = ''
@@ -190,13 +195,45 @@ onUnmounted(() => {
         </label>
       </fieldset>
 
-      <!-- FunASR 本地模型与热词卡 -->
-      <div v-if="isFunASR" class="space-y-4 rounded-xl border border-line bg-surface p-4">
+      <div v-if="!isFunASR" class="space-y-2.5 rounded-xl border border-line bg-surface p-4 text-[12px] leading-6 text-muted">
+        <fieldset v-if="engine === 'bcut'" :disabled="saving || downloading" class="flex flex-wrap gap-2">
+          <legend class="mb-2 text-[13px] font-semibold text-ink">必剪失败后的备用服务</legend>
+          <label v-for="item in backups" :key="item.value"
+            class="cursor-pointer rounded-full border px-3 py-1 focus-within:ring-2 focus-within:ring-accent/40"
+            :class="fallback === item.value ? 'border-accent bg-accent font-semibold text-surface' : 'border-line hover:border-accent/40'">
+            <input v-model="fallback" type="radio" name="transcriber-backup" :value="item.value" class="sr-only" />
+            {{ item.label }}
+          </label>
+        </fieldset>
+        <p v-if="usesFunASR">先把音轨发给必剪。转写失败时，由这台电脑接手，不再发给其他平台。</p>
+        <p v-else-if="!paidEngine">只使用必剪，失败后可手动重试。</p>
+        <template v-else>
+          <p>
+            {{ engine === 'bcut' ? '必剪失败后，会自动把完整音轨发给备用服务。' : '转写时会把完整音轨发给所选服务。' }}
+            {{ paidEngine === 'aliyun' ? '百炼使用北京地域的临时存储，文件链接有效期为 48 小时。' : '长视频会分段转写并合并为完整字幕。' }}
+            使用该服务可能产生费用。
+          </p>
+          <p v-if="credentialError" role="alert" class="flex flex-wrap items-center gap-1.5 text-ink">
+            <AlertCircle :size="15" class="text-warning" />{{ credentialError }}
+            <button type="button" class="text-accent underline" @click="$emit('open-models', paidEngine === 'aliyun' ? 'qwen' : 'groq')">去配置</button>
+          </p>
+          <p v-else class="flex items-center gap-1.5 text-accent"><CheckCircle2 :size="15" />已检测到密钥，尚未验证额度和权限。</p>
+        </template>
+      </div>
+
+      <details v-if="usesFunASR" :open="isFunASR || !funasrReady" class="space-y-4 rounded-xl border border-line bg-surface p-4">
+        <summary class="cursor-pointer text-[13px] font-semibold text-ink">
+          本地模型和热词
+          <span class="ml-2 text-[12px] font-normal" :class="funasrReady ? 'text-success' : 'text-muted'">
+            {{ funasrReady ? 'FunASR 已就绪' : isDownloading ? '模型下载中…' : funasrStatus ? '模型未就绪' : '正在检查…' }}
+          </span>
+        </summary>
         <div class="flex flex-wrap items-start justify-between gap-3">
           <div class="space-y-1">
             <div class="flex flex-wrap items-center gap-2">
               <h3 class="text-[13.5px] font-semibold text-ink">FunASR 本地引擎（SeACo-Paraformer + VAD + 标点）</h3>
               <span
+                v-if="funasrStatus"
                 class="rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
                 :class="cudaAvailable ? 'border-success/25 bg-success/10 text-success' : 'border-line bg-surface-2 text-muted'"
               >
@@ -242,7 +279,7 @@ onUnmounted(() => {
                   ? '正在从 ModelScope 下载 FunASR 模型，状态每 3 秒自动刷新…'
                   : funasrStatus?.failed
                     ? 'FunASR 模型下载失败，请检查网络后重试。'
-                    : 'FunASR 本地模型尚未下载，点击右侧按钮一键下载。'
+                    : isFunASR ? '请先下载 FunASR 模型。' : '必剪仍可正常使用。下载模型后，电脑才能在必剪失败时接手。'
             }}
           </span>
         </div>
@@ -270,33 +307,8 @@ onUnmounted(() => {
             />
           </label>
         </div>
-      </div>
+      </details>
 
-      <!-- 在线转写说明 -->
-      <div v-else class="space-y-2.5 rounded-xl border border-line bg-surface p-4 text-[12px] leading-6 text-muted">
-        <fieldset v-if="engine === 'bcut'" :disabled="saving" class="flex flex-wrap gap-2">
-          <legend class="mb-2 text-[13px] font-semibold text-ink">必剪失败后的备用服务</legend>
-          <label v-for="item in backups" :key="item.value"
-            class="cursor-pointer rounded-full border px-3 py-1 focus-within:ring-2 focus-within:ring-accent/40"
-            :class="fallback === item.value ? 'border-accent bg-accent text-white' : 'border-line hover:border-accent/40'">
-            <input v-model="fallback" type="radio" name="transcriber-backup" :value="item.value" class="sr-only" />
-            {{ item.label }}
-          </label>
-        </fieldset>
-        <p v-if="!paidEngine">只向必剪发送音轨。失败后会提示你重试，不会切换到本地模型。</p>
-        <template v-else>
-          <p>
-            {{ engine === 'bcut' ? '必剪失败后，会自动把完整音轨发给备用服务。' : '转写时会把完整音轨发给所选服务。' }}
-            {{ paidEngine === 'aliyun' ? '百炼使用北京地域的临时存储，文件链接有效期为 48 小时。' : '长视频会分段转写并合并为完整字幕。' }}
-            使用该服务可能产生费用。
-          </p>
-          <p v-if="credentialError" role="alert" class="flex flex-wrap items-center gap-1.5 text-ink">
-            <AlertCircle :size="15" class="text-warning" />{{ credentialError }}
-            <button type="button" class="text-accent underline" @click="$emit('open-models', paidEngine === 'aliyun' ? 'qwen' : 'groq')">去配置</button>
-          </p>
-          <p v-else class="flex items-center gap-1.5 text-accent"><CheckCircle2 :size="15" />已检测到密钥，尚未验证额度和权限。</p>
-        </template>
-      </div>
 
       <div class="flex flex-wrap items-center gap-3">
         <button

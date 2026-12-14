@@ -58,6 +58,8 @@ Thumbs.db
 /output/
 /note_results/
 /backend/config/
+**/config/remote_link.json
+**/config/remote_link.json.*
 /backend/desktop-profile/
 /backend/static/
 /backend/app/resources/models/

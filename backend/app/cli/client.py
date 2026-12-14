@@ -622,7 +622,7 @@ class ShizhiClient:
                             "fallback_type": tcfg.get("fallback_type", ""),
                             "cuda_available": cuda.get("cuda_available"),
                             "gpu_name": cuda.get("gpu_name"),
-                            "funasr_ready": is_funasr_downloaded() if local else None,
+                            "funasr_ready": is_funasr_downloaded() if local or tcfg["fallback_type"] == "funasr" else None,
                         },
                     }
                 except Exception:

@@ -1,6 +1,7 @@
 """墨舟笔记多端互联配置与局域网安全访问网关（持久化到 config/companion.json，绝不在日志中输出配对令牌）。"""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 import json
@@ -18,6 +19,7 @@ _LOCK = threading.Lock()
 
 LOOPBACK_ONLY_PREFIXES: Tuple[str, ...] = (
     "/api/companion/config",
+    "/api/companion/remote",
     "/api/companion/rotate",
     "/api/obsidian/config",
     "/api/add_provider",
@@ -123,12 +125,15 @@ class CompanionManager:
                         return {
                             "lan_enabled": bool(raw.get("lan_enabled", False)),
                             "token": token,
+                            # 已有设备沿用原来的资料库编号，重置局域网令牌时保留这个编号。
+                            "workspace": raw.get("workspace") or hashlib.sha256(("mozhou-pair:" + token).encode()).hexdigest()[:32],
                         }
             except Exception:
                 pass
         fresh = {
             "lan_enabled": False,
             "token": secrets.token_hex(16),
+            "workspace": secrets.token_hex(16),
         }
         self._write_unlocked(fresh)
         return fresh

@@ -77,7 +77,7 @@ def get_transcriber_config():
             "available_types": AVAILABLE_TRANSCRIBER_TYPES,
             "cuda_available": cuda_info["cuda_available"],
             "gpu_name": cuda_info["gpu_name"],
-            "funasr_ready": is_funasr_downloaded() if local else False,
+            "funasr_ready": is_funasr_downloaded() if local or config["fallback_type"] == "funasr" else False,
             "whisper_model_size": "",
             "whisper_model_sizes": [],
             "mlx_whisper_available": False,

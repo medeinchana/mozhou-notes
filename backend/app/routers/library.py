@@ -388,11 +388,15 @@ def list_notes(
     status: Optional[str] = None,
     page: int = 1,
     page_size: int = 50,
+    mobile: bool = False,
 ):
     try:
         page = max(1, page)
         page_size = min(200, max(1, page_size))
         items, total = library_dao.list_notes(q, group_id, status, page, page_size)
+        if mobile:
+            from app.services.mobile_sync import add_stamps
+            add_stamps(items)
         return R.success(data={"items": items, "total": total, "page": page, "page_size": page_size})
     except Exception as exc:
         return R.error(msg=exc)

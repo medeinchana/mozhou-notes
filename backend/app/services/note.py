@@ -46,6 +46,7 @@ from app.services.provider import ProviderService
 from app.transcriber.base import Transcriber
 from app.transcriber.transcriber_provider import get_transcriber, _transcribers
 from app.transcriber.bcut import BcutQueryBlocked, BcutTaskFailed
+from app.transcriber import funasr_transcriber
 from app.transcriber.online import TranscriptionProgress
 from app.utils.note_helper import prepend_source_link, prose_lines, replace_content_markers, replace_time_markers
 from app.utils.screenshot_marker import extract_screenshot_timestamps
@@ -808,11 +809,17 @@ class NoteGenerator:
                         ),
                     )
                 except (BcutQueryBlocked, BcutTaskFailed, TimeoutError, ConnectionError):
-                    if self.fallback_type not in PAID_TRANSCRIBER_TYPES:
+                    if backup == "funasr":
+                        if not funasr_transcriber.is_funasr_downloaded():
+                            raise RuntimeError("必剪转写失败，本地 FunASR 模型尚未就绪。请在「设置 → 转写引擎」下载模型后重试。")
+                        self._update_status(task_id, status_phase, message="必剪转写失败，正在使用本地 FunASR 转写。")
+                        transcript = run(get_transcriber("funasr", hotwords=getattr(self, "hotwords", "")))
+                    elif backup in PAID_TRANSCRIBER_TYPES:
+                        label = "阿里云百炼" if backup == "aliyun" else "Groq"
+                        self._update_status(task_id, status_phase, message=f"必剪未完成转写，正在使用备用服务{label}。")
+                        transcript = run(get_transcriber(backup))
+                    else:
                         raise
-                    label = "阿里云百炼" if self.fallback_type == "aliyun" else "Groq"
-                    self._update_status(task_id, status_phase, message=f"必剪未完成转写，正在使用备用服务{label}。")
-                    transcript = run(get_transcriber(self.fallback_type))
             else:
                 # A timed-out paid request may already have been accepted and billed.
                 transcript = run(self.transcriber)

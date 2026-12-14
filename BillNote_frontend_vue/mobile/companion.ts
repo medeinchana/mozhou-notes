@@ -5,10 +5,12 @@ export interface CompanionCredentials {
 
 export interface CompanionPingInfo {
   app: string
+  workspace?: string
+  catalog_version?: string
   version: string
   note_count: number
   group_count: number
-  groups: Array<{ id: string; name: string; order: number }>
+  groups: Array<{ id: string; name: string; order: number; count?: number }>
   default_provider_id: string
   default_model_name: string
   visual_ready: boolean
@@ -21,15 +23,18 @@ export interface RemoteNoteSummary {
   platform?: string | null
   title: string
   duration: number
-  cover_url: string | null
+  cover_url?: string | null
   group_id: string | null
   status: string
   created_at: string | null
   updated_at: string | null
+  stamp?: string
 }
 
 export interface RemoteNoteDetail extends RemoteNoteSummary {
   markdown: string
+  revision?: string
+  topic?: string
   transcript?: {
     segments?: Array<{ start: number; end: number; text: string }>
   }
@@ -45,13 +50,18 @@ export interface MobileMindmapBranch {
 
 const BRANCH_COLORS = ['#125646', '#2B5B84', '#8B5A2B', '#6A4C93', '#2E6F5E', '#9C4A3B']
 
+export function pairingUri(text: string): string {
+  return text.match(/mozhou:\/\/pair\?[^\s"'<>]+/i)?.[0] || ''
+}
+
 export function parsePairingInput(raw: string): CompanionCredentials | null {
   const text = String(raw || '').trim()
   if (!text) return null
 
-  const uriMatch = text.match(/mozhou:\/\/pair\?([^\s"'<>]+)/i)
-  if (uriMatch) {
-    const params = new URLSearchParams(uriMatch[1])
+  const uri = pairingUri(text)
+  if (uri) {
+    const params = new URL(uri).searchParams
+    if (params.has('r')) return null
     const url = (params.get('url') || '').trim().replace(/\/+$/, '')
     const token = (params.get('token') || '').trim()
     if (url && token) return { url, token }

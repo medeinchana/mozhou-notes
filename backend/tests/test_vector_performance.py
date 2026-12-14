@@ -10,6 +10,39 @@ from app.routers import chat
 from app.services import chat_service, vector_store
 
 
+def test_chat_can_read_last_seven_characters_after_5000():
+    from app.services import chat_tools
+
+    text = "前" * 5000 + "环后再谈放大。"
+    result = json.loads(chat_tools.execute_tool("demo", "get_note_content", {}, data={"markdown": text}))
+    assert result["markdown"] == text
+
+
+def test_long_note_chat_can_read_end_and_page_through_middle(monkeypatch):
+    from app.services import chat_tools
+
+    body = "开始\n" + "甲乙丙\n" * 7000 + "### 中间章节\n" + "丁戊己\n" * 7500 + "最后一句完整。"
+    data = {"markdown": body}
+    monkeypatch.setattr(chat_tools, "_load_note_data", lambda _: data)
+    call = chat_tools.note_tool_runner("lesson")
+    preview = json.loads(call("get_note_content", {}))
+    assert preview["markdown"].startswith("开始") and preview["markdown"].endswith("最后一句完整。")
+    assert "截断" not in preview["markdown"] and preview["next_offset"] > 0
+    pages, offset = [], 0
+    while offset is not None:
+        page = json.loads(call("get_note_content", {"offset": offset}))
+        pages.append(page["markdown"])
+        offset = page.get("next_offset")
+        assert len(pages) <= 4
+    assert "".join(pages) == body
+    assert "中间章节" in json.loads(call("get_note_content", {"keyword": "中间章节"}))["markdown"]
+    assert "error" in json.loads(call("get_note_content", {"offset": -1}))
+    monkeypatch.setattr(chat_service, "_load_note_data", lambda _: data)
+    context = chat_service._supplement_sparse_context("lesson", "", [])
+    assert "完整笔记正文" not in context and "最后一句完整。" in context
+    assert len(context) < 25000
+
+
 @pytest.fixture
 def store(tmp_path, monkeypatch):
     monkeypatch.setattr(vector_store, "NOTE_OUTPUT_DIR", str(tmp_path))

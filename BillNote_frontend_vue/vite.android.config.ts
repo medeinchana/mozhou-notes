@@ -17,6 +17,7 @@ export default defineConfig({
       name: 'mozhou-art',
       writeBundle() {
         mkdirSync(output + 'brand', { recursive: true })
+        copyFileSync(path('./node_modules/jsqr/LICENSE'), output + 'jsqr-LICENSE.txt')
         for (const file of ['mozhou.svg', 'qinglu.webp', 'mozhou.webp', 'seasons.webp', 'gardens.webp', 'voyages.webp', 'study.webp']) {
           copyFileSync(path('./public/brand/' + file), output + 'brand/' + file)
         }

@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 PAID_TRANSCRIBER_TYPES = ("aliyun", "groq")
-VALID_TRANSCRIBER_TYPES = ("funasr", "bcut", *PAID_TRANSCRIBER_TYPES)
+FALLBACK_TRANSCRIBER_TYPES = ("funasr", *PAID_TRANSCRIBER_TYPES)
+VALID_TRANSCRIBER_TYPES = ("bcut", *FALLBACK_TRANSCRIBER_TYPES)
 LEGACY_TRANSCRIBER_TYPES = ("fast-whisper", "mlx-whisper", "kuaishou")
 FUNASR_DEFAULT_MODEL_NAME = "seaco-paraformer-zh"
 
@@ -66,15 +67,18 @@ class TranscriberConfigManager:
         raw_hotwords = data.get("hotwords", os.getenv("FUNASR_HOTWORDS", ""))
         hotwords = _normalize_hotwords(raw_hotwords)
 
-        fallback = data.get("fallback_type", "")
-        if raw_type != "bcut" or fallback not in PAID_TRANSCRIBER_TYPES:
+        # 缺省使用本机；显式保存的空字符串表示关闭备用。
+        fallback = data.get("fallback_type", "funasr")
+        if ttype != "bcut" or fallback not in FALLBACK_TRANSCRIBER_TYPES:
+            fallback = ""
+        if raw_type != "bcut" and fallback in PAID_TRANSCRIBER_TYPES:
             fallback = ""
         if self.path.exists() and (
             data.get("transcriber_type") in LEGACY_TRANSCRIBER_TYPES
             or "whisper_model_size" in data
         ):
             migrated = {"transcriber_type": ttype, "hotwords": hotwords}
-            if fallback:
+            if ttype == "bcut":
                 migrated["fallback_type"] = fallback
             try:
                 self._write(migrated)
@@ -102,9 +106,11 @@ class TranscriberConfigManager:
         existing = self.get_config()
         ttype = _normalize_transcriber_type(transcriber_type)
         if fallback_type is None:
-            fallback_type = existing["fallback_type"] if ttype == "bcut" else ""
-        if fallback_type and (ttype != "bcut" or fallback_type not in PAID_TRANSCRIBER_TYPES):
-            raise ValueError("只有必剪可以指定阿里云百炼或 Groq 作为备用。")
+            fallback_type = ""
+            if ttype == "bcut":
+                fallback_type = existing["fallback_type"] if existing["transcriber_type"] == "bcut" else "funasr"
+        if fallback_type and (ttype != "bcut" or fallback_type not in FALLBACK_TRANSCRIBER_TYPES):
+            raise ValueError("只有必剪可以指定本地 FunASR、阿里云百炼或 Groq 作为备用。")
         if hotwords is None:
             final_hotwords = _normalize_hotwords(existing.get("hotwords", ""))
         else:

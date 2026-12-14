@@ -10,4 +10,6 @@
 
 MIT License 允许修改、分发和商业使用，但要求在副本中保留原版权声明与许可声明。发布到 GitHub 时请保留 `LICENSE` 与本文件。
 
-墨舟笔记以 [laobi-shike](https://github.com/wyj5114/laobi-shike) 为基础，扩展了课程图文识别、笔记风格、工作台、命令行、桌面和移动端体验。上游版权与许可声明保留。第三方依赖与可选模型遵循各自的许可，Android 语音组件说明见 [speech-notices.txt](android/speech-notices.txt)。
+墨舟笔记以 [laobi-shike](https://github.com/wyj5114/laobi-shike) 为基础，扩展了课程图文识别、笔记风格、工作台、命令行、桌面和移动端体验。上游版权与许可声明保留。第三方依赖与可选模型遵循各自的许可。
+
+Android 端使用 [jsQR](https://github.com/cozmo/jsQR) 1.4.0 在设备上识别配对码，按 Apache License 2.0 授权。构建脚本将随包提供的许可证写入 APK 中的 `assets/web/jsqr-LICENSE.txt`。

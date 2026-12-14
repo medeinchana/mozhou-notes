@@ -10,6 +10,7 @@ from app.routers import config as routes
 from app.services import note
 from app.services.provider import ProviderService
 from app.services.transcriber_config_manager import TranscriberConfigManager
+from app.transcriber import funasr_transcriber
 
 
 def test_defaults_migration_and_explicit_backup(tmp_path, monkeypatch):
@@ -17,16 +18,22 @@ def test_defaults_migration_and_explicit_backup(tmp_path, monkeypatch):
     path = tmp_path / "transcriber.json"
     mgr = TranscriberConfigManager(str(path))
     assert mgr.get_transcriber_type() == "bcut"
+    assert mgr.get_config()["fallback_type"] == "funasr"
     path.write_text(json.dumps({"transcriber_type": "kuaishou", "hotwords": "Python"}))
-    assert mgr.get_config()["fallback_type"] == ""
+    assert mgr.get_config()["fallback_type"] == "funasr"
     assert mgr.get_transcriber_type() == "bcut"
     assert json.loads(path.read_text())["transcriber_type"] == "bcut"
     assert mgr.get_hotwords() == "Python"
     mgr.update_config("bcut", fallback_type="groq")
     assert mgr.update_config("bcut", hotwords="PCB")["fallback_type"] == "groq"
     assert mgr.update_config("funasr")["fallback_type"] == ""
-    assert mgr.update_config("bcut")["fallback_type"] == ""
-    for invalid in ("funasr", "kuaishou", "bcut", "other"):
+    assert mgr.update_config("bcut")["fallback_type"] == "funasr"
+    mgr.update_config("bcut", fallback_type="")
+    assert mgr.update_config("bcut", hotwords="FPGA")["fallback_type"] == ""
+    path.write_text(json.dumps({"transcriber_type": "bcut", "fallback_type": "", "whisper_model_size": "old"}))
+    assert mgr.get_config()["fallback_type"] == ""
+    assert json.loads(path.read_text())["fallback_type"] == ""
+    for invalid in ("kuaishou", "bcut", "other"):
         with pytest.raises(ValueError):
             mgr.update_config("bcut", fallback_type=invalid)
 
@@ -36,23 +43,77 @@ def test_config_exposes_only_credential_status_and_skips_gpu(tmp_path, monkeypat
     mgr.update_config("bcut")
     monkeypatch.setattr(routes, "transcriber_config_manager", mgr)
     monkeypatch.setattr(routes, "get_cuda_info", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(routes, "is_funasr_downloaded", lambda: True)
     monkeypatch.delenv("GROQ_API_KEY", raising=False)
     monkeypatch.setenv("DASHSCOPE_API_KEY", "test-secret")
     monkeypatch.setattr(ProviderService, "get_provider_by_id", lambda _: None)
     resp = routes.get_transcriber_config()
     assert b"test-secret" not in resp.body
     data = json.loads(resp.body)["data"]
-    assert data["fallback_type"] == ""
+    assert data["fallback_type"] == "funasr" and data["funasr_ready"]
     assert data["credential_errors"]["aliyun"] == ""
     assert "API Key" in data["credential_errors"]["groq"]
-    for engine, fallback in [("invalid", ""), ("bcut", "groq"), ("groq", ""), ("bcut", "funasr")]:
+    for engine, fallback in [("invalid", ""), ("bcut", "groq"), ("groq", ""), ("funasr", "funasr")]:
         resp = routes.update_transcriber_config(routes.TranscriberConfigRequest(
             transcriber_type=engine, fallback_type=fallback))
         assert json.loads(resp.body)["code"] != 0
-        assert mgr.get_config()["fallback_type"] == ""
+        assert mgr.get_config()["fallback_type"] == "funasr"
     resp = routes.update_transcriber_config(routes.TranscriberConfigRequest(
         transcriber_type="bcut", fallback_type="aliyun"))
     assert json.loads(resp.body)["data"]["fallback_type"] == "aliyun"
+    for backup in ("", "funasr"):
+        resp = routes.update_transcriber_config(routes.TranscriberConfigRequest(
+            transcriber_type="bcut", fallback_type=backup))
+        assert json.loads(resp.body)["data"]["fallback_type"] == backup
+        assert mgr.get_config()["fallback_type"] == backup
+
+
+@pytest.mark.parametrize("failure, attempts", [
+    (note.BcutQueryBlocked("HTTP 412"), 1),
+    (note.BcutTaskFailed("任务失败"), 1),
+    (ConnectionError(), 3),
+    (TimeoutError(), 3),
+])
+def test_bcut_uses_local_backup_with_task_hotwords(tmp_path, monkeypatch, failure, attempts):
+    monkeypatch.setattr("app.services.task_recovery.time.sleep", Mock())
+    monkeypatch.setattr(funasr_transcriber, "is_funasr_downloaded", lambda: True)
+    gen = note.NoteGenerator.__new__(note.NoteGenerator)
+    gen.transcriber_type, gen.fallback_type, gen.hotwords = "bcut", "funasr", "FPGA"
+    gen._update_status, gen.transcriber = Mock(), Mock()
+    gen.transcriber.transcript.side_effect = failure
+    local = Mock()
+    local.transcript.return_value = note.TranscriptResult("zh", "本地结果", [])
+    monkeypatch.setattr(note, "get_transcriber", Mock(return_value=local))
+    audio = tmp_path / "complete.mp4"
+    audio.write_bytes(b"video")
+    cache = tmp_path / "lecture_transcript.json"
+    progress = note.TranscriptionProgress(tmp_path / "lecture.asr.json", str(audio))
+    progress.save("bcut", job="pending")
+    for _ in range(2):
+        result = gen._transcribe_audio(str(audio), cache, TaskStatus.TRANSCRIBING)
+        assert result.full_text == "本地结果"
+    assert not progress.path.exists()
+    assert gen.transcriber.transcript.call_count == attempts
+    note.get_transcriber.assert_called_once_with("funasr", hotwords="FPGA")
+    local.transcript.assert_called_once_with(file_path=str(audio))
+    assert any("本地 FunASR" in call.kwargs.get("message", "") for call in gen._update_status.call_args_list)
+
+
+def test_unavailable_local_backup_does_not_block_bcut_or_upload_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(funasr_transcriber, "is_funasr_downloaded", lambda: False)
+    monkeypatch.setattr(note, "get_transcriber", Mock(side_effect=AssertionError))
+    gen = note.NoteGenerator.__new__(note.NoteGenerator)
+    gen.transcriber_type, gen.fallback_type = "bcut", "funasr"
+    gen._update_status, gen._handle_exception, gen.transcriber = Mock(), Mock(), Mock()
+    gen.transcriber.transcript.return_value = note.TranscriptResult("zh", "必剪成功", [])
+    assert gen._transcribe_audio("a.mp4", tmp_path / "ok.json", TaskStatus.TRANSCRIBING).full_text == "必剪成功"
+    gen.transcriber.transcript.side_effect = note.BcutTaskFailed("任务失败")
+    with pytest.raises(RuntimeError, match="FunASR.*下载"):
+        gen._transcribe_audio("a.mp4", tmp_path / "missing.json", TaskStatus.TRANSCRIBING)
+    gen.fallback_type = ""
+    with pytest.raises(note.BcutTaskFailed):
+        gen._transcribe_audio("a.mp4", tmp_path / "off.json", TaskStatus.TRANSCRIBING)
+    note.get_transcriber.assert_not_called()
 
 
 def test_paid_timeout_is_not_resubmitted(tmp_path, monkeypatch):
@@ -77,12 +138,13 @@ def test_bad_settings_never_switch_local_files_to_online(tmp_path):
     assert mgr.get_config()["fallback_type"] == ""
 
 
-def test_no_automatic_backup_for_silent_or_invalid_media(tmp_path, monkeypatch):
+@pytest.mark.parametrize("backup", ["aliyun", "funasr"])
+def test_no_automatic_backup_for_silent_or_invalid_media(tmp_path, monkeypatch, backup):
     calls = Mock(side_effect=AssertionError("must not upload"))
     monkeypatch.setattr(note, "get_transcriber", calls)
     gen = note.NoteGenerator()
     gen.transcriber_type = "bcut"
-    gen.fallback_type = "aliyun"
+    gen.fallback_type = backup
     gen._update_status = gen._handle_exception = Mock()
     gen.transcriber = Mock()
     for exc in (note.NoSpeechError("silent"), FileNotFoundError("missing")):
@@ -90,6 +152,20 @@ def test_no_automatic_backup_for_silent_or_invalid_media(tmp_path, monkeypatch):
         with pytest.raises(type(exc)):
             gen._transcribe_audio("not-available.mp4", tmp_path / "tr.json", TaskStatus.TRANSCRIBING)
     calls.assert_not_called()
+
+
+def test_local_backup_hotwords_are_part_of_material_cache_key():
+    from app.services.material_cache import _source_key
+
+    gen = Mock(transcriber_type="bcut", fallback_type="funasr", hotwords="PCB")
+    args = (gen, None, "https://example.test/video", "bilibili", "medium", None)
+    key = _source_key(*args)
+    gen.hotwords = "FPGA"
+    assert _source_key(*args) != key
+    gen.fallback_type = ""
+    key = _source_key(*args)
+    gen.hotwords = "PCB"
+    assert _source_key(*args) == key
 
 
 def test_online_credentials_respect_disabled_providers_and_official_hosts(monkeypatch):
@@ -128,6 +204,10 @@ def test_cli_status_reports_cloud_without_cpu_flags():
         "type": "bcut", "fallback_type": "aliyun",
     }}})
     assert "必剪" in line and "阿里云" in line and "CUDA" not in line
+    line = _format_human("status", {"health": {"transcriber_summary": {
+        "type": "bcut", "fallback_type": "funasr", "funasr_ready": False,
+    }}})
+    assert "必剪" in line and "本地 FunASR" in line and "模型未就绪" in line
 
 
 def test_groq_cannot_silently_drop_a_partial_result(online_audio, monkeypatch):

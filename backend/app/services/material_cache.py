@@ -38,7 +38,7 @@ def _source_key(generator, downloader, url, platform, quality, section):
     backup = getattr(generator, "fallback_type", "")
     return digest(
         "media-v1", platform, url, parse_section(section), getattr(quality, "value", quality),
-        engine, backup, getattr(generator, "hotwords", "") if engine == "funasr" else "",
+        engine, backup, getattr(generator, "hotwords", "") if "funasr" in (engine, backup) else "",
         os.getenv("GROQ_TRANSCRIBER_MODEL") if "groq" in (engine, backup) else None,
         os.getenv("SHIZHI_DATA_ROOT"), os.getenv("VIDEO_MAX_HEIGHT"),
     )

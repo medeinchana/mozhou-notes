@@ -1,30 +1,46 @@
-# 墨舟笔记 Android
+# 墨舟笔记 Android 1.3
 
-APK 离线内置 Vue 手机界面、中文转写模型、Vosk 与 JNA。手机不需要 Windows 服务，应用内页面只从已打入包的资源加载。新装时手机笔记库为空。
+手机和平板共用 `output/Mozhou-Android.apk`。电脑负责下载、转写、画面识别和生成，安卓设备负责投递、阅读与编辑。使用同一签名的旧版用户可直接覆盖安装，卸载会删除应用内数据。
 
-## 本地构建
+## 连接与阅读
 
-在 Windows 项目根目录使用 PowerShell 7。需要 Node.js 与 npm、JDK 17、Android SDK Platform 34、Build Tools 34.0.0。可用 JAVA_HOME 与 ANDROID_HOME 指定位置。
+1. 在电脑上打开「设置 → 多端互联」。外出时可通过[自己的墨舟中继](../relay/README.md)连接，手机只需安装墨舟。使用 Tailscale 直连时，两端需先加入同一 Tailscale 网络。电脑需保持联网、唤醒和工作台运行。默认的源码启动脚本只监听本机，使用直连前请查看[源码版直连设置](../docs/guide.md#源码版直连)。
+2. 点击「用中继配对」或「用 Tailscale 配对」。在安卓墨舟的「设置 → 电脑工作台互联」点「扫码连接」，核对地址后确认。扫码只在设备上处理画面，也可以粘贴配对码。远程码 5 分钟内有效，每台设备各用一个。重新生成、关掉配对码或切换连接开关后，旧码失效。配对后可以在电脑单独移除设备。
+3. 两条线路均就绪时，配对码会同时记下首选和备用线路。优先线路不可用时，读取笔记和投递链接会尝试备用线路。若配对时只有一路，启用另一路后重新扫码即可加入备用线路。原始音视频文件上传、删除电脑任务和向电脑导出 Obsidian 请在可信网络里使用「局域网直连」。发送文件时保持应用在前台，电脑开始处理后即可离开。
+4. 首次配对只读取已有笔记目录。之后完成的笔记默认接收正文和转写，断线或切后台期间错过的内容会在重新连接、打开应用或回到前台时补齐。前台有任务时约每 4 秒检查进度，空闲时约每 12 秒检查变化。可在「设置 → 笔记同步」暂停自动接收或立即同步。
+5. 在「笔记库 → 电脑工作台」选择专题，点「离线保存当前列表」补存历史笔记。也可打开单篇，点「离线缓存」选择配图。断开电脑后在「本机离线」阅读。预览未保存的图片和 AI 问答需要连接电脑。
+
+宽屏工作台和笔记库采用双栏，阅读时可在侧栏切换笔记。缩小分屏或旋转设备后按实际宽度重新排版。
+
+## 数据与空间
+
+- 自动接收只保存文字和转写。离线配图默认总上限 64 MB，单篇最多 8 MB，可调整总额或关闭新增。调低限额会保留已有图片。清理离线配图不会删除正文、转写或旧版影音笔记。
+- 「设置 → 本机存储」展示安装包、文字、配图等占用。部分系统只返回估计值。旧版笔记再次保存后更新分类统计。若旧版展开过语音模型，可在这里单独释放。
+- 自动上传默认关闭。开启后，新手记及关联笔记的标题、专题、正文修改会发回配对的电脑。旧版无版本记录的本机副本不会被自动覆盖。两端同时修改时保留本机内容，可核对后另存到电脑。
+- 批量删除前会列出涉及的笔记。删除本机副本只影响当前设备。删除电脑任务会移除电脑上的对应笔记、转写及任务缓存，已经存到设备上的副本保留。处理中任务受保护。
+- 卸载或换机前可导出 Markdown 或 ZIP。较大的笔记库请在笔记库按专题或搜索结果分批导出。
+
+## 构建与测试
+
+在 Windows 项目根目录使用 PowerShell 7、Node.js 24、JDK 17、Android SDK Platform 34 和 Build Tools 34.0.0。通过 `JAVA_HOME` 与 `ANDROID_HOME` 指定本机路径。
 
 ```powershell
-Set-Location BillNote_frontend_vue
-npm ci
-node --experimental-strip-types --test mobile/notebook.test.mjs
-npm run build:android
-Set-Location ..
-pwsh -NoProfile -File .\android\build.ps1
+Push-Location BillNote_frontend_vue
+npm.cmd ci
+node --experimental-strip-types --test mobile/*.test.mjs
+npm.cmd run build:android
+Pop-Location
+.\android\build.ps1
 ```
 
-测试命令使用 Node 24。网页构建目录为 `output/android-build/web`，打包时使用 `android/src`、`android/res` 和此目录。首次打包会下载转写组件与 D8 并校验 SHA-256，之后可使用本地缓存。APK 位于 `output/Mozhou-Android.apk`。
+构建将移动网页写入 `output/android-build/web`，使用 SDK 自带 D8 编译，输出 APK 及同名的 `.sha256` 文件。首次构建会生成 `android/.signing/`。请私密备份该目录，不要提交或对外发送。更新沿用原签名与包名，并提高 `versionCode`。
 
-## 更新
+使用 JDK 17 在本机回环地址测试传输与旧文件清理。测试仅操作新建的临时目录。
 
-首次构建生成 `android/.signing/`，内含签名私钥和随机密码。整个目录需单独私密备份，不能提交或发送给其他人。发布更新时沿用该目录、包名和签名，并提高 AndroidManifest.xml 的 versionCode。丢失签名将无法覆盖更新原包。
-
-## 验收
-
-- 断开网络后启动应用，写一篇有专题的笔记，关闭再打开，确认能搜索、编辑和阅读。
-- 在系统文件选择器中选择一段有普通话音轨的本机视频。首次运行需约 65 MiB 模型展开空间。保持应用在前台，检查转写、画面、重点摘录和校对功能。
-- 从 Windows 版的专题导出 ZIP，再从手机的「导入笔记」选择该文件，检查专题和内容。新装前可用「设置」导出 Markdown，压缩包较大时可在笔记库按专题或关键词分批导出。
-- 仅在需要联网精读时填入兼容 Chat Completions 的 HTTPS 接口根地址、模型名与密钥。按「发送文字并生成」会向所选服务发送转写或正文，精读版另存。密钥仅在当前应用会话内使用。
+```powershell
+$src = 'android/src/cn/mozhou/notes'
+$test = 'output/android-build/transfer-tests'
+javac -encoding UTF-8 -d $test "$src/MultipartUpload.java" "$src/SpeechFiles.java" android/tests/TransferTest.java
+java -cp $test cn.mozhou.notes.TransferTest $test
+```
 

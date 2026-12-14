@@ -68,7 +68,8 @@ final class ServerBridge {
     static void saveConfig(Context ctx, String rawUrl, String rawToken) throws IOException {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         if (rawUrl == null || rawUrl.trim().isEmpty()) {
-            prefs.edit().remove(KEY_URL).remove(KEY_TOKEN).apply();
+            RemoteDevice.forget(prefs.getString(KEY_TOKEN, ""));
+            prefs.edit().remove(KEY_URL).remove(KEY_TOKEN).remove("alternate").apply();
             return;
         }
         String cleanUrl = normalizeBaseUrl(rawUrl);
@@ -76,15 +77,23 @@ final class ServerBridge {
         if (cleanToken.isEmpty()) {
             throw new IOException("缺少配对令牌，请从电脑端「设置 → 多端互联」复制完整配对码");
         }
-        prefs.edit().putString(KEY_URL, cleanUrl).putString(KEY_TOKEN, cleanToken).apply();
+        if (cleanToken.startsWith(RemoteDevice.MARKER)) throw new IOException("请使用远程配对码");
+        RemoteDevice.forget(prefs.getString(KEY_TOKEN, ""));
+        prefs.edit().putString(KEY_URL, cleanUrl).putString(KEY_TOKEN, cleanToken).remove("alternate").apply();
     }
 
     static JSONObject loadConfig(Context ctx) {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         JSONObject out = new JSONObject();
         try {
-            out.put("url", prefs.getString(KEY_URL, ""));
-            out.put("token", prefs.getString(KEY_TOKEN, ""));
+            String base = prefs.getString(KEY_URL, "");
+            String token = prefs.getString(KEY_TOKEN, "");
+            out.put("url", base);
+            if (token.startsWith(RemoteDevice.MARKER)) {
+                out.put("token", token.split("\\.")[0]);
+                out.put("route", RemoteDevice.route(base));
+                out.put("alternate", !prefs.getString("alternate", "").isEmpty());
+            } else out.put("token", token);
         } catch (Exception ignored) {
         }
         return out;
@@ -92,6 +101,10 @@ final class ServerBridge {
 
     static String requestJson(Context ctx, String method, String apiPath, String jsonBody) throws IOException {
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if ("PAIR".equals(method) && "/api/companion/link".equals(apiPath)) {
+            RemoteDevice.pair(prefs, jsonBody);
+            return "{\"code\":0,\"data\":" + loadConfig(ctx) + "}";
+        }
         String baseUrl = prefs.getString(KEY_URL, "");
         String token = prefs.getString(KEY_TOKEN, "");
         if (baseUrl == null || baseUrl.isEmpty() || token == null || token.isEmpty()) {
@@ -100,6 +113,9 @@ final class ServerBridge {
         String cleanBase = normalizeBaseUrl(baseUrl);
         if (apiPath == null || !apiPath.startsWith("/api/") || apiPath.contains("..")) {
             throw new IOException("非法的接口路径");
+        }
+        if (token.startsWith(RemoteDevice.MARKER)) {
+            return new String(RemoteDevice.request(prefs, method, apiPath, jsonBody, MAX_JSON_BYTES), StandardCharsets.UTF_8);
         }
         URL target = new URL(cleanBase + apiPath);
         HttpURLConnection conn = (HttpURLConnection) target.openConnection();
@@ -143,7 +159,7 @@ final class ServerBridge {
 
     static WebResourceResponse proxyMediaResponse(Context ctx, String subPath) {
         try {
-            MediaPayload payload = fetchMediaBytes(ctx, subPath);
+            MediaPayload payload = fetchMediaBytes(ctx, subPath, MAX_MEDIA_BYTES);
             return new WebResourceResponse(payload.mime, null, new ByteArrayInputStream(payload.bytes));
         } catch (Exception e) {
             return new WebResourceResponse(
@@ -157,8 +173,8 @@ final class ServerBridge {
         }
     }
 
-    static String fetchMediaAsDataUrl(Context ctx, String subPath) throws IOException {
-        MediaPayload payload = fetchMediaBytes(ctx, subPath);
+    static String fetchMediaAsDataUrl(Context ctx, String subPath, int available) throws IOException {
+        MediaPayload payload = fetchMediaBytes(ctx, subPath, Math.min(available, MAX_MEDIA_BYTES));
         return "data:" + payload.mime + ";base64," + Base64.encodeToString(payload.bytes, Base64.NO_WRAP);
     }
 
@@ -172,7 +188,8 @@ final class ServerBridge {
         }
     }
 
-    private static MediaPayload fetchMediaBytes(Context ctx, String subPath) throws IOException {
+    private static MediaPayload fetchMediaBytes(Context ctx, String subPath, int limit) throws IOException {
+        if (limit <= 0) throw new IOException("离线配图额度已用完");
         SharedPreferences prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String baseUrl = prefs.getString(KEY_URL, "");
         String token = prefs.getString(KEY_TOKEN, "");
@@ -187,6 +204,11 @@ final class ServerBridge {
         if (!(path.startsWith("/media/") || path.startsWith("/static/") || path.startsWith("/uploads/"))) {
             throw new IOException("仅允许加载笔记配图与静态媒体资源");
         }
+        if (token.startsWith(RemoteDevice.MARKER)) {
+            byte[] image = RemoteDevice.request(prefs, "GET", path, null, limit);
+            if (image.length == 0 || image[0] == '{') throw new IOException("未找到配图，或图片超出远程传输上限");
+            return new MediaPayload(guessImageMime(path), image);
+        }
         URL target = new URL(cleanBase + path);
         HttpURLConnection conn = (HttpURLConnection) target.openConnection();
         try {
@@ -200,6 +222,7 @@ final class ServerBridge {
                 throw new IOException("媒体加载失败 HTTP " + status);
             }
             String contentType = conn.getContentType();
+            if (conn.getContentLengthLong() > limit) throw new IOException("图片超出空间上限");
             String mime = (contentType != null && contentType.contains("/"))
                     ? contentType.split(";")[0].trim()
                     : guessImageMime(path);
@@ -209,7 +232,7 @@ final class ServerBridge {
                 int n;
                 while ((n = in.read(buf)) != -1) {
                     total += n;
-                    if (total > MAX_MEDIA_BYTES) throw new IOException("单张媒体资源超过 12 MB 上限");
+                    if (total > limit) throw new IOException("图片超出空间上限");
                     out.write(buf, 0, n);
                 }
                 return new MediaPayload(mime, out.toByteArray());

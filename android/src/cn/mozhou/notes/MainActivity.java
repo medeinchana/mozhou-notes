@@ -5,7 +5,9 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
+import android.provider.OpenableColumns;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Looper;
@@ -23,7 +25,11 @@ import org.json.JSONObject;
 
 public final class MainActivity extends Activity {
     private static final String ORIGIN = "https://appassets.androidplatform.net";
-    private static final int MEDIA = 1, TEXT = 2, EXPORT = 3;
+    private static final int MEDIA = 1, TEXT = 2, EXPORT = 3, SCAN = 4;
+    private PermissionRequest cameraRequest;
+    private Uri sharedMedia;
+    private String mediaId, mediaName;
+    private long mediaLength;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService networkPool = Executors.newFixedThreadPool(4);
     private WebView browser;
@@ -34,6 +40,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
+        worker.execute(() -> SpeechFiles.temporaryBytes(getCacheDir(), true, System.currentTimeMillis() - 86400000L));
         captureIncomingIntent(getIntent(), false);
 
         browser = new WebView(this);
@@ -88,6 +95,24 @@ public final class MainActivity extends Activity {
         });
 
         browser.setWebChromeClient(new WebChromeClient() {
+            @Override public void onPermissionRequest(PermissionRequest request) {
+                String origin = request.getOrigin().toString();
+                String[] resources = request.getResources();
+                if ((!origin.equals(ORIGIN) && !origin.equals(ORIGIN + "/")) || cameraRequest != null
+                        || resources.length != 1 || !PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(resources[0])) {
+                    request.deny();
+                } else if (checkSelfPermission(android.Manifest.permission.CAMERA) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    request.grant(resources);
+                } else {
+                    cameraRequest = request;
+                    requestPermissions(new String[]{android.Manifest.permission.CAMERA}, SCAN);
+                }
+            }
+
+            @Override public void onPermissionRequestCanceled(PermissionRequest request) {
+                if (request == cameraRequest) cameraRequest = null;
+            }
+
             @Override public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> callback, FileChooserParams params) {
                 if (documents != null) documents.onReceiveValue(null);
                 documents = callback;
@@ -103,6 +128,21 @@ public final class MainActivity extends Activity {
         browser.loadUrl(ORIGIN + "/index.html");
     }
 
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != SCAN || cameraRequest == null) return;
+        PermissionRequest request = cameraRequest;
+        cameraRequest = null;
+        if (results.length == 1 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            request.grant(new String[]{PermissionRequest.RESOURCE_VIDEO_CAPTURE});
+        } else request.deny();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        emit("resume", "null");
+    }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
@@ -114,6 +154,14 @@ public final class MainActivity extends Activity {
         String action = intent.getAction();
         try {
             if (Intent.ACTION_SEND.equals(action)) {
+                String type = intent.getType();
+                if (type != null && (type.startsWith("video/") || type.startsWith("audio/"))) {
+                    Uri uri = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                    if (uri == null || !"content".equals(uri.getScheme())) return;
+                    receiveMedia(uri);
+
+                    return;
+                }
                 CharSequence shared = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
                 if (shared != null && shared.toString().trim().length() > 0) {
                     JSONObject payload = new JSONObject()
@@ -140,7 +188,87 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void receiveMedia(Uri uri) {
+        String id = java.util.UUID.randomUUID().toString();
+        mediaId = id;
+        sharedMedia = null;
+        worker.execute(() -> {
+            String name = "";
+            long size = -1;
+            String[] columns = {OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE};
+            try (Cursor cursor = getContentResolver().query(uri, columns, null, null, null)) {
+                if (cursor != null && cursor.moveToFirst()) {
+                    int label = cursor.getColumnIndex(columns[0]), bytes = cursor.getColumnIndex(columns[1]);
+                    if (label >= 0 && !cursor.isNull(label)) name = cursor.getString(label);
+                    if (bytes >= 0 && !cursor.isNull(bytes)) size = cursor.getLong(bytes);
+                }
+            } catch (Exception ignored) {}
+            if (!name.contains(".")) {
+                try {
+                    String mime = getContentResolver().getType(uri);
+                    String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                    if (ext != null) name = (name.isEmpty() ? "音视频" : name) + "." + ext;
+                } catch (Exception ignored) {}
+            }
+            final String display = name;
+            final long length = size;
+            runOnUiThread(() -> {
+                if (!id.equals(mediaId) || isDestroyed()) return;
+                try {
+                    if (display.isEmpty()) throw new IOException();
+                    sharedMedia = uri;
+                    mediaName = display;
+                    mediaLength = length;
+                    JSONObject file = new JSONObject().put("id", id).put("name", display).put("bytes", length);
+                    pendingIntentPayload = new JSONObject().put("kind", "media").put("file", file).toString();
+                    emit("intent", pendingIntentPayload);
+                } catch (Exception e) { message("无法读取文件名，请在文件管理器中重新选择"); }
+            });
+        });
+    }
+
     private final class Bridge {
+        @JavascriptInterface public void inspectStorage() {
+            networkPool.execute(() -> {
+                JSONObject out = new JSONObject();
+                try {
+                    File root = getNoBackupFilesDir();
+                    out.put("apk", new File(getPackageCodePath()).length())
+                            .put("free", root.getUsableSpace())
+                            .put("model", SpeechFiles.modelBytes(root, false))
+                            .put("temporary", SpeechFiles.temporaryBytes(getCacheDir(), false, Long.MAX_VALUE));
+                    android.app.usage.StorageStatsManager manager = getSystemService(android.app.usage.StorageStatsManager.class);
+                    android.app.usage.StorageStats stats = manager.queryStatsForUid(getApplicationInfo().storageUuid, android.os.Process.myUid());
+                    out.put("used", stats.getAppBytes() + stats.getDataBytes());
+                } catch (Exception ignored) {}
+                emit("disk", out.toString());
+            });
+        }
+
+
+        @JavascriptInterface public void storageAction(String action) {
+            runOnUiThread(() -> {
+                if (busy) { emit("error", JSONObject.quote("请等待当前操作结束")); return; }
+                busy = true;
+                worker.execute(() -> {
+                    try {
+                        if ("model".equals(action)) {
+                            SpeechFiles.modelBytes(getNoBackupFilesDir(), true);
+                        } else if ("temporary".equals(action)) {
+                            if (SpeechFiles.temporaryBytes(getCacheDir(), true, Long.MAX_VALUE) != 0)
+                                throw new IOException("部分文件正在使用，请稍后重试");
+                        } else throw new IOException("暂不支持此操作");
+                        emit("storage", JSONObject.quote(action));
+                    } catch (Exception e) {
+                        emit("error", JSONObject.quote(e instanceof IOException && e.getMessage() != null
+                                ? e.getMessage() : "存储操作失败，请稍后重试"));
+                    } finally {
+                        runOnUiThread(() -> busy = false);
+                    }
+                });
+            });
+        }
+
         @JavascriptInterface public void pickMedia() {
             runOnUiThread(() -> {
                 if (busy) return;
@@ -150,20 +278,45 @@ public final class MainActivity extends Activity {
             });
         }
 
-        @JavascriptInterface public void download(String url) {
-            runOnUiThread(() -> process(null, url));
-        }
-
-        @JavascriptInterface public void refine(String endpoint, String model, String key, String style, String input) {
-            worker.execute(() -> {
-                try {
-                    String text = NoteWriter.write(endpoint, model, key, style, input);
-                    emit("written", JSONObject.quote(text));
-                } catch (Exception e) {
-                    emit("error", JSONObject.quote(e instanceof IOException ? e.getMessage() : "无法读取模型返回的笔记"));
+        @JavascriptInterface public void uploadMedia(String id) {
+            runOnUiThread(() -> {
+                if (sharedMedia == null || !mediaId.equals(id) || busy) {
+                    emit("error", JSONObject.quote("文件已变化或正在处理，请重新确认"));
+                    return;
                 }
+                final Uri uri = sharedMedia;
+                final String name = mediaName;
+                final long length = mediaLength;
+                JSONObject config = ServerBridge.loadConfig(MainActivity.this);
+                busy = true;
+                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                worker.execute(() -> {
+                    try (InputStream in = getContentResolver().openInputStream(uri)) {
+                        String base = ServerBridge.normalizeBaseUrl(config.optString("url"));
+                        String token = config.optString("token");
+                        if (token.startsWith(RemoteDevice.MARKER)) throw new IOException("远程连接可投递链接，发送本机文件请切换至局域网");
+                        if (token.isEmpty()) throw new IOException("请先连接电脑");
+                        String raw = MultipartUpload.send(base, token, name, length, in,
+                                percent -> emit("progress", "[\"正在发送到电脑\"," + percent + "]"));
+                        JSONObject reply = new JSONObject(raw);
+                        if (reply.optInt("code", -1) != 0) throw new IOException(reply.optString("msg", "电脑未接收文件"));
+                        String url = reply.getJSONObject("data").getString("url");
+                        emit("uploaded", new JSONObject().put("id", id).put("url", url).toString());
+                    } catch (Exception e) {
+                        String reason = e.getMessage();
+                        if (!(e instanceof IOException) || reason == null || !reason.matches("^[\\u4e00-\\u9fff].{0,120}$"))
+                            reason = "文件发送失败，请确认电脑在线、网络稳定并重新选择文件";
+                        emit("error", JSONObject.quote(reason));
+                    } finally {
+                        runOnUiThread(() -> {
+                            busy = false;
+                            getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                        });
+                    }
+                });
             });
         }
+
 
         @JavascriptInterface public void save(String filename, String data) {
             runOnUiThread(() -> {
@@ -215,10 +368,10 @@ public final class MainActivity extends Activity {
             });
         }
 
-        @JavascriptInterface public void cacheMedia(String reqId, String mediaPath) {
+        @JavascriptInterface public void cacheMedia(String reqId, String mediaPath, int available) {
             networkPool.execute(() -> {
                 try {
-                    String dataUrl = ServerBridge.fetchMediaAsDataUrl(MainActivity.this, mediaPath);
+                    String dataUrl = ServerBridge.fetchMediaAsDataUrl(MainActivity.this, mediaPath, available);
                     JSONObject envelope = new JSONObject()
                             .put("id", reqId)
                             .put("ok", true)
@@ -323,7 +476,8 @@ public final class MainActivity extends Activity {
             documents.onReceiveValue(uri == null ? null : new Uri[]{uri});
             documents = null;
         } else if (code == MEDIA && uri != null) {
-            process(uri, null);
+            receiveMedia(uri);
+
         } else if (code == EXPORT) {
             String encoded = exportData;
             exportData = null;
@@ -347,28 +501,6 @@ public final class MainActivity extends Activity {
         runOnUiThread(() -> {
             if (isDestroyed()) return;
             browser.evaluateJavascript("window.mozhouEvent && window.mozhouEvent(" + JSONObject.quote(type) + "," + data + ")", null);
-        });
-    }
-
-    private void process(Uri document, String url) {
-        if (busy) return;
-        busy = true;
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        emit("progress", "[\"准备媒体\",0]");
-        worker.execute(() -> {
-            try {
-                JSONObject result = MediaNote.create(this, document, url,
-                        (label, percent) -> emit("progress", "[" + JSONObject.quote(label) + "," + percent + "]"));
-                emit("note", result.toString());
-            } catch (Exception | LinkageError error) {
-                String detail = error.getMessage();
-                emit("error", JSONObject.quote(detail == null ? "手机无法解析该文件，请尝试其他音视频。" : detail));
-            } finally {
-                runOnUiThread(() -> {
-                    busy = false;
-                    getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-                });
-            }
         });
     }
 

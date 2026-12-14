@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import threading
 import uuid
 from typing import Any, Dict, Optional
 
@@ -12,12 +13,15 @@ from app.db import library_dao
 from app.enmus.note_enums import DownloadQuality
 from app.enmus.task_status_enums import TaskStatus
 from app.services.companion_manager import CompanionManager, is_loopback_host
+from app.services import mobile_sync
+from app.services.mobile_sync import SyncNote
 from app.services.note import _is_usable_provider
 from app.services.task_status import update_status
 from app.utils.response import ResponseWrapper as R
 from app.utils.url_parser import extract_video_id
 
 router = APIRouter()
+_submit_lock = threading.Lock()
 
 
 class CompanionConfigUpdate(BaseModel):
@@ -27,6 +31,7 @@ class CompanionConfigUpdate(BaseModel):
 
 class CompanionSubmitRequest(BaseModel):
     video_url: str
+    request_id: Optional[uuid.UUID] = None
     style: Optional[str] = "detailed"
     group_id: Optional[str] = None
     illustrated: bool = True
@@ -105,10 +110,14 @@ def update_companion_config(data: CompanionConfigUpdate, request: Request):
 
 
 @router.get("/companion/ping")
-def companion_ping():
+def companion_ping(known: Optional[str] = None):
     from app.services.note_style_manager import NoteStyleConfigManager
     from app.services.visual_analysis import configuration as visual_configuration
 
+    workspace = mobile_sync.workspace_id()
+    version = mobile_sync.catalog_version(workspace)
+    if known == version:
+        return R.success(data={"unchanged": True})
     _, total = library_dao.list_notes(None, None, None, 1, 1)
     groups = library_dao.list_groups()
     vcfg = visual_configuration()
@@ -121,7 +130,9 @@ def companion_ping():
     return R.success(
         data={
             "app": "墨舟笔记",
-            "version": "1.1.0",
+            "version": "1.3.0",
+            "workspace": workspace,
+            "catalog_version": version,
             "note_count": total,
             "group_count": len(groups),
             "groups": groups,
@@ -133,8 +144,49 @@ def companion_ping():
     )
 
 
+@router.get("/companion/notes/{task_id}")
+def companion_note(task_id: str):
+    try:
+        return R.success(data=mobile_sync.read_note(task_id))
+    except (LookupError, FileNotFoundError):
+        return R.error("未找到电脑笔记正文", code=404)
+    except (ValueError, OSError):
+        return R.error("电脑笔记暂不可读", code=409)
+
+
+@router.post("/companion/sync")
+def companion_sync(data: SyncNote, background_tasks: BackgroundTasks):
+    try:
+        result = mobile_sync.sync_note(data)
+    except PermissionError:
+        return R.error("配对无效或无法访问笔记目录", code=403)
+    except (LookupError, FileNotFoundError):
+        return R.error("电脑笔记已删除，保留手机副本", code=404)
+    except RuntimeError as exc:
+        return R.error(exc, code=409)
+    except ValueError as exc:
+        return R.error(exc, code=400)
+    except Exception:
+        return R.error("电脑写入失败，手机修改已保留，请稍后重试", code=500)
+    if result["changed"]:
+        from app.services.vector_store import refresh_index
+        background_tasks.add_task(refresh_index, result["id"])
+    return R.success(data=result)
+
+
 @router.post("/companion/submit")
 def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks):
+    if data.request_id is None:
+        return _submit(data, background_tasks, str(uuid.uuid4()))
+    # 同一次投递跨网络重试只进队一次，用户再次主动投递会生成新编号。
+    task_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"mozhou-submit:{mobile_sync.workspace_id()}:{data.request_id}"))
+    with _submit_lock:
+        if library_dao.get_note_metadata(task_id):
+            return R.success(data={"task_id": task_id, "duplicate": True}, msg="电脑已收到本次投递")
+        return _submit(data, background_tasks, task_id)
+
+
+def _submit(data: CompanionSubmitRequest, background_tasks: BackgroundTasks, task_id: str):
     """供已配对的手机端直接投递抖音 / B 站 / 小红书 / YouTube 分享文案或链接到电脑后台生成图文笔记。"""
     from app.routers.note import VideoRequest, _save_request, _execute_note_task, task_serial_executor
     from app.services.note import is_known_gallery_or_article_url
@@ -179,7 +231,6 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
         if not readiness["ready"]:
             return R.error(msg=f"电脑端转写模型未就绪：{readiness['reason']}", code=300102)
 
-    task_id = str(uuid.uuid4())
     video_id = extract_video_id(validated.video_url, validated.platform) or task_id
     validated.task_id = task_id
     _save_request(validated)
@@ -193,13 +244,14 @@ def companion_submit(data: CompanionSubmitRequest, background_tasks: BackgroundT
         "youtube": "YouTube",
         "kuaishou": "快手",
         "x": "X",
+        "local": "本地文件",
     }
     plabel = platform_labels.get(validated.platform, validated.platform or "视频")
     library_dao.upsert_note(
         task_id,
         {
             "video_id": video_id,
-            "title": f"手机投递 · 正在解析 {plabel} 视频…",
+            "title": f"手机投递 · 正在解析{plabel}内容…",
             "platform": validated.platform,
             "status": TaskStatus.PENDING.value,
             "group_id": validated.group_id,

@@ -16,6 +16,7 @@ from app.utils.note_helper import latest_markdown
 logger = get_logger(__name__)
 
 NOTE_OUTPUT_DIR = os.getenv("NOTE_OUTPUT_DIR", "note_results")
+NOTE_PAGE = 24000
 
 
 def _load_note_data(task_id: str) -> Optional[dict]:
@@ -74,10 +75,13 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "get_note_content",
-            "description": "获取 AI 生成的完整笔记内容（Markdown 格式）。",
+            "description": "读取笔记。长文默认展示开头与结尾，可按 keyword 查找章节，或传入 next_offset 继续读取。",
             "parameters": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "offset": {"type": "integer", "minimum": 0, "description": "从第几个字符开始连续读取，从 0 计数"},
+                    "keyword": {"type": "string", "description": "定位标题、章节号或关键词"},
+                },
                 "required": [],
             },
         },
@@ -112,7 +116,7 @@ def execute_tool(task_id: str, tool_name: str, arguments: dict, *, data: Optiona
     elif tool_name == "get_video_info":
         return _get_video_info(data)
     elif tool_name == "get_note_content":
-        return _get_note_content(data)
+        return _get_note_content(data, arguments)
     else:
         return json.dumps({"error": f"未知工具: {tool_name}"}, ensure_ascii=False)
 
@@ -202,9 +206,30 @@ def _get_video_info(data: dict) -> str:
     return json.dumps(info, ensure_ascii=False)
 
 
-def _get_note_content(data: dict) -> str:
+def note_preview(text: str, limit: int = NOTE_PAGE) -> str:
+    if len(text) <= limit:
+        return text
+    tail = limit // 4
+    return text[:limit - tail] + "\n\n[中间内容未在本次节选中展示，以下为结尾]\n\n" + text[-tail:]
+
+
+def _get_note_content(data: dict, args: Optional[dict] = None) -> str:
     md = latest_markdown(data.get("markdown"))
-    # 限制长度
-    if len(md) > 5000:
-        md = md[:5000] + "\n\n... (内容过长已截断)"
-    return json.dumps({"markdown": md}, ensure_ascii=False)
+    args = args or {}
+    start = args.get("offset")
+    keyword = str(args.get("keyword") or "").strip()
+    if keyword:
+        index = md.find(keyword)
+        if index < 0:
+            return json.dumps({"error": "笔记中未找到该关键词"}, ensure_ascii=False)
+        start = max(0, index - 1200)
+    if start is None:
+        text = note_preview(md)
+        end = NOTE_PAGE * 3 // 4 if len(md) > NOTE_PAGE else len(md)
+    elif type(start) is int and 0 <= start <= len(md):
+        end = min(len(md), start + NOTE_PAGE)
+        text = md[start:end]
+    else:
+        return json.dumps({"error": "offset 超出笔记范围"}, ensure_ascii=False)
+    return json.dumps({"markdown": text, "total_chars": len(md),
+                       "next_offset": end if end < len(md) else None}, ensure_ascii=False)

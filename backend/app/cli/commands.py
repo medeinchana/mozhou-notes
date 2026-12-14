@@ -249,9 +249,11 @@ def _format_human(command: str, data: Any) -> str:
                 f"ASR: {tsum.get('type')} | CUDA={tsum.get('cuda_available')} ({tsum.get('gpu_name') or 'CPU'}) | funasr_ready={tsum.get('funasr_ready')}"
             )
         elif tsum.get("type"):
-            names = {"bcut": "必剪", "aliyun": "阿里云百炼", "groq": "Groq"}
+            names = {"bcut": "必剪", "aliyun": "阿里云百炼", "groq": "Groq", "funasr": "本地 FunASR"}
             label = names.get(tsum["type"], tsum["type"])
             backup = names.get(tsum.get("fallback_type"), "未启用")
+            if tsum.get("fallback_type") == "funasr" and tsum.get("funasr_ready") is False:
+                backup += "（模型未就绪）"
             lines.append(f"笔记转写优先使用字幕 | 在线转写 {label} | 备用服务 {backup}")
         return "\n".join(lines)
 

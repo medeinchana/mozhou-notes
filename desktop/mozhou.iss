@@ -1,7 +1,7 @@
 ﻿[Setup]
 AppId=Mozhou.Notes
 AppName=墨舟笔记
-AppVersion=1.4.0
+AppVersion=1.4.1
 DefaultDirName={localappdata}\Programs\Mozhou
 DefaultGroupName=墨舟笔记
 DisableProgramGroupPage=yes
@@ -14,7 +14,7 @@ UninstallDisplayIcon={app}\Mozhou.exe
 Uninstallable=not ExtractOnly
 OutputDir=..\output
 #ifdef SplitInstaller
-OutputBaseFilename=Mozhou-Setup-x64-1.4.0
+OutputBaseFilename=Mozhou-Setup-x64-1.4.1
 DiskSpanning=yes
 DiskSliceSize=1550000000
 SlicesPerDisk=1

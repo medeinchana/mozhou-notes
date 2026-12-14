@@ -8,7 +8,7 @@
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
-  <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0">下载 Windows 1.4.0</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.1">下载 Windows 1.4.1</a> ·
   <a href="https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk">下载 Android 1.4.0</a> ·
   <a href="docs/sample-note.md">看一篇示例</a> ·
   <a href="#笔记风格">笔记风格</a> ·
@@ -39,7 +39,7 @@
 
 ## 快速开始
 
-**Windows 安装包**　在[下载页](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0)把同一版本的一个 `.exe` 和两个 `.bin` 文件放进同一个文件夹，保留原文件名，双击 `.exe`。升级前请等待任务结束，并在系统托盘彻底退出墨舟。
+**Windows 安装包**　在[下载页](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.1)把同一版本的一个 `.exe` 和两个 `.bin` 文件放进同一个文件夹，保留原文件名，双击 `.exe`。升级前请等待任务结束，并在系统托盘彻底退出墨舟。
 
 以下以 Windows 源码版为例。准备 Git、Python 3.12、Node.js 24、npm、FFmpeg 和 ffprobe。先确认两个媒体命令能在终端运行，也可以把它们放在 [tools/ffmpeg/bin/](tools/README.md)。
 
@@ -62,6 +62,8 @@ npm.cmd --prefix BillNote_frontend_vue ci
 2. 在首页粘贴链接或选择「本地导入」。第一次建议试一条带字幕的公开视频，选「深度精读」，先保留默认的处理范围。
 3. 课程里有板书、代码或演示时，到「设置 → 画面识别」选择识别方式，再在首页「设置与下载」中打开「图文笔记」。
 4. 选择专题并点「生成笔记」。在「任务」里看进度，完成后打开「笔记库」，尝试提问「这段演示里改了哪个参数，结果有什么变化？」
+
+首次配置时，可以直接点击密钥输入框下方的链接。「模型服务」里的 [DeepSeek](https://platform.deepseek.com/api_keys) 和「画面识别」里的 [LongCat](https://longcat.chat/platform/api_keys) 都会在浏览器中打开对应的官方密钥页。手机和平板沿用电脑上的配置。
 
 遇到需要登录的视频、转写失败或缺少图片时，请看[常见问题与排查顺序](docs/guide.md#常见问题)。
 
@@ -107,7 +109,7 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。平板横屏时可以在左侧切换笔记，右侧阅读正文。
 
-**升级到 1.4.0 时，请一并更新并重启电脑工作台。** 重新同步后，可以在手机上切换查看同一节课的不同风格。当前版本支持编辑，其他版本只读。
+**Android 1.4.0 可连接 Windows 1.4.1。** 如需在手机上切换查看同一节课的不同风格，请使用 1.4.0 或更高版本的电脑工作台，重启后重新同步。当前版本支持编辑，其他版本只读。
 
 手机和电脑会按相同规则识别分享文案中的第一条链接，支持 B 站短链、图文网页、音视频直链和 M3U8。远程投递仅限电脑能访问的公网 HTTP 或 HTTPS 链接，本地文件请走局域网。
 

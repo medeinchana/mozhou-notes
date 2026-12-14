@@ -58,6 +58,7 @@ import {
   list,
   markdown,
   read,
+  readVersion,
   save,
   withPictures,
   type Entry,
@@ -329,16 +330,27 @@ const SANITIZE_OPTS = {
   ],
 }
 
+const previewId = ref('')
+const reading = computed(() => readVersion(remoteCurrent.value || current.value, previewId.value))
+const localReading = computed(() => current.value && { ...current.value, body: reading.value.body })
+watch([() => remoteCurrent.value?.id, () => current.value?.id, () => reading.value.active], () => {
+  previewId.value = ''
+})
+watch(previewId, () => {
+  collapsedBranches.value = {}
+  if (readerTab.value !== 'mindmap') readerTab.value = 'body'
+})
+
 const activeMarkdown = computed(() => {
   if (remoteCurrent.value) {
     return rewriteRemoteMediaMarkdown(
-      remoteCurrent.value.markdown || '',
+      reading.value.body,
       pcUrl.value,
       pcToken.value,
       Boolean(native?.apiCall),
     )
   }
-  const note = current.value
+  const note = localReading.value
   if (!note) return ''
   const live = !!(note.workspace && note.workspace === workspace.value && pcConnected.value)
   const text = withPictures(note, !live)
@@ -346,6 +358,7 @@ const activeMarkdown = computed(() => {
 })
 
 const activeTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
+const exportTitle = computed(() => activeTitle.value + (reading.value.preview ? ' - ' + reading.value.preview.label : ''))
 
 const html = computed(() => DOMPurify.sanitize(renderer.render(activeMarkdown.value), SANITIZE_OPTS))
 
@@ -358,7 +371,7 @@ function MindmapLabel({ node }: { node: MobileMindmapBranch }) {
 
 const mindmapTree = computed(() =>
   buildMobileMindmapTree(
-    remoteCurrent.value?.markdown || current.value?.body || '',
+    reading.value.body,
     activeTitle.value,
     mindmapMode.value,
   ),
@@ -817,7 +830,11 @@ async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, budget?: { remai
   const existing = old?.revision ? old : undefined
   const local = existing ? await read(existing.id) : undefined
   const pictures: Record<string, string> = {}
-  const paths = extractRemoteMediaPaths(detail.markdown)
+  const { versions, active } = readVersion(detail)
+  const paths = new Set(extractRemoteMediaPaths(detail.markdown))
+  for (const version of versions) {
+    if (version.id !== active) extractRemoteMediaPaths(version.markdown).forEach(path => paths.add(path))
+  }
   let bytes = existing?.cachedBytes || 0
   for (const path of paths) {
     if (session !== connection) throw new Error('连接已更改，请重新保存')
@@ -849,12 +866,14 @@ async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, budget?: { remai
     source: local?.source || platformName(detail.platform),
     media: local?.media,
     body: detail.markdown,
+    active_version_id: active,
+    versions: versions.length ? versions : undefined,
     pictures,
     segments: detail.transcript?.segments ?? [],
   }
   await save([entry], [], existing)
   if (current.value?.id === entry.id && !editing.value) current.value = entry
-  return budget ? paths.length - Object.keys(pictures).length : 0
+  return budget ? paths.size - Object.keys(pictures).length : 0
 }
 
 function chooseCache(batch: boolean) {
@@ -933,6 +952,10 @@ async function pushToPc(row: Summary, copy = false) {
   })
   if (session !== connection) throw new Error('配对已变化，请核对电脑记录')
   const updated = { ...note, remoteId: data.id, revision: data.revision, stamp: data.stamp, workspace: pair, pending: false }
+  if (copy) {
+    delete updated.active_version_id
+    delete updated.versions
+  }
   await save([updated], [], row)
   if (copy) localStorage.removeItem(retryKey)
   conflictIds.value.delete(row.id)
@@ -1143,6 +1166,7 @@ async function show(id: string) {
 }
 
 function edit() {
+  if (reading.value.preview) return
   const old = current.value
   editing.value = old ? { ...old, media: old.media && { ...old.media } } : draft(topic.value === '__standalone__' ? '' : topic.value)
   remoteCurrent.value = undefined
@@ -1345,16 +1369,14 @@ async function syncNoteToPcObsidian() {
 }
 
 function sendNoteToMobileObsidian() {
-  const titleText = activeTitle.value || '学习笔记'
+  const titleText = exportTitle.value || '学习笔记'
   const topicText = remoteCurrent.value
     ? pcGroupName(remoteCurrent.value.group_id)
     : current.value?.topic || ''
   const platformText = remoteCurrent.value
     ? platformName(remoteCurrent.value.platform)
     : current.value?.source || ''
-  const rawBody = remoteCurrent.value
-    ? remoteCurrent.value.markdown || ''
-    : current.value?.body || ''
+  const rawBody = reading.value.body
 
   if (!rawBody.trim()) {
     notify('当前笔记尚无正文可导入')
@@ -1372,7 +1394,7 @@ function sendNoteToMobileObsidian() {
     const opened = native.openExternal(payload.obsidianUri)
     if (opened) {
       notify(
-        payload.strippedImages
+        payload.strippedImages && !reading.value.preview
           ? '已唤起本机 Obsidian（如需完整原图附件可点「同步电脑 Obsidian」）'
           : '已唤起本机 Obsidian 导入笔记',
       )
@@ -1395,13 +1417,11 @@ function sendNoteToMobileObsidian() {
 }
 
 function exportActiveMarkdown() {
+  const name = fileName(exportTitle.value) + '.md'
   if (remoteCurrent.value) {
-    const encoder = new TextEncoder()
-    void sendFile(fileName(remoteCurrent.value.title) + '.md', encoder.encode(remoteCurrent.value.markdown || ''))
-    return
-  }
-  if (current.value) {
-    void sendFile(fileName(current.value.title) + '.md', markdown(current.value))
+    void sendFile(name, new TextEncoder().encode(reading.value.body))
+  } else if (localReading.value) {
+    void sendFile(name, markdown(localReading.value))
   }
 }
 
@@ -1597,12 +1617,12 @@ onBeforeUnmount(() => {
             <span>{{ cachedByRemoteId.has(remoteCurrent.id) ? '已缓存' : '离线缓存' }}</span>
           </button>
           <button aria-label="导出 Markdown" @click="exportActiveMarkdown"><Download /></button>
-          <button v-if="!secureLink" aria-label="删除电脑任务和笔记" :disabled="!pcConnected" @click="previewDelete(new Set([remoteCurrent.id]), '', true)"><Trash2 /></button>
+          <button v-if="!secureLink && !reading.preview" aria-label="删除电脑任务和笔记" :disabled="!pcConnected" @click="previewDelete(new Set([remoteCurrent.id]), '', true)"><Trash2 /></button>
         </template>
         <template v-else-if="current">
           <button aria-label="导出 Markdown" @click="exportActiveMarkdown"><Download /></button>
-          <button aria-label="编辑" @click="edit"><Pencil /></button>
-          <button aria-label="删除" @click="previewDelete(new Set([current.id]), '', false)"><Trash2 /></button>
+          <button v-if="!reading.preview" aria-label="编辑" @click="edit"><Pencil /></button>
+          <button v-if="!reading.preview" aria-label="删除" @click="previewDelete(new Set([current.id]), '', false)"><Trash2 /></button>
         </template>
       </template>
 
@@ -1678,6 +1698,15 @@ onBeforeUnmount(() => {
               {{ new Date(current.updated).toLocaleString('zh-CN') }}
               <template v-if="current.media"> · {{ duration(current.media.seconds) }}</template>
             </small>
+            <label v-if="reading.versions.length" class="reader-version">
+              <small>笔记版本</small>
+              <select v-model="previewId" aria-label="切换笔记版本">
+                <option v-for="v in reading.versions" :key="v.id" :value="v.id === reading.active ? '' : v.id">
+                  {{ v.label }}{{ v.id === reading.active ? (current?.pending ? ' · 本机草稿' : ' · 当前') : '' }}
+                </option>
+              </select>
+              <small v-if="reading.preview">只读预览</small>
+            </label>
           </div>
 
           <!-- 阅读器四视图切换栏 -->
@@ -1696,7 +1725,7 @@ onBeforeUnmount(() => {
               <Clock3 />整理 {{ activeOrganized.length || '' }}
             </button>
             <button
-              v-if="remoteCurrent && pcConnected"
+              v-if="remoteCurrent && pcConnected && !reading.preview"
               :class="{ active: readerTab === 'chat' }"
               @click="readerTab = 'chat'"
             >
@@ -1708,7 +1737,7 @@ onBeforeUnmount(() => {
           <template v-if="readerTab === 'body'">
             <div class="flex flex-wrap gap-2 mb-3">
               <button
-                v-if="pcConnected && !secureLink && (remoteCurrent?.id || current?.remoteId)"
+                v-if="pcConnected && !secureLink && !reading.preview && !current?.pending && (remoteCurrent?.id || current?.remoteId)"
                 type="button"
                 class="conn-pill is-online"
                 :disabled="obsidianSyncingMobile"
@@ -1727,7 +1756,7 @@ onBeforeUnmount(() => {
                 <span>唤起本机 Obsidian</span>
               </button>
             </div>
-            <button v-if="current && pcConnected && workspace" class="sub-btn sync-one" :disabled="syncingNotes" @click="chooseSync">
+            <button v-if="current && pcConnected && workspace && !reading.preview" class="sub-btn sync-one" :disabled="syncingNotes" @click="chooseSync">
               <RefreshCw />{{ conflictIds.has(current.id) ? '两端内容有变化 · 另存到电脑' : '同步文字到电脑' }}
             </button>
             <article class="article-body" v-html="html" @click="onReaderArticleClick"></article>
@@ -1843,7 +1872,7 @@ onBeforeUnmount(() => {
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.3.3</small>
+            <small>墨舟笔记 · 1.4.0</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2200,6 +2229,7 @@ onBeforeUnmount(() => {
                   <strong>{{ rn.title }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '单条视频' }}
+                    <template v-if="(rn.version_count || 0) > 1"> · {{ rn.version_count }} 个版本</template>
                     <template v-if="rn.duration"> · {{ duration(rn.duration) }}</template>
                     · {{ remoteStatusLabel(rn.status) }}
                     <template v-if="cachedByRemoteId.has(rn.id)"> · ✓ 已缓存</template>
@@ -2231,7 +2261,9 @@ onBeforeUnmount(() => {
                 <span v-else class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
                 <span>
                   <strong>{{ n.title }}</strong>
-                  <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}</small>
+                  <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}
+                    <template v-if="(n.version_count || 0) > 1"> · {{ n.version_count }} 个版本</template>
+                  </small>
                   <small v-if="conflictIds.has(n.id)">两端内容有变化 · 已保留本机版本</small>
                   <small v-else-if="n.pending">本机有未同步的修改</small>
                 </span>

@@ -1,5 +1,6 @@
 import MarkdownIt, { type Token } from 'markdown-it'
 import { mathPlugin } from '../src/utils/math.ts'
+import type { NoteVersions } from './notebook'
 
 export interface CompanionCredentials {
   url: string
@@ -32,9 +33,10 @@ export interface RemoteNoteSummary {
   created_at: string | null
   updated_at: string | null
   stamp?: string
+  version_count?: number
 }
 
-export interface RemoteNoteDetail extends RemoteNoteSummary {
+export interface RemoteNoteDetail extends RemoteNoteSummary, NoteVersions {
   markdown: string
   revision?: string
   topic?: string

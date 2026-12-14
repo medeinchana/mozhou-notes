@@ -38,6 +38,16 @@ def version_info(path: Path, data: dict) -> dict:
                 active_version_id=active_id, version_count=len(rows), revision=revision)
 
 
+def reading_versions(path: Path, data: dict) -> list[dict]:
+    """配对设备只接收各版最新正文，保留电脑端的当前版本和编辑历史。"""
+    from app.services.note_style_manager import NoteStyleConfigManager
+
+    labels = {item["value"]: item["label"].removesuffix("（推荐）")
+              for item in NoteStyleConfigManager().list_all()["all"]}
+    return [dict(id=v["id"], style=v["style"], label=labels.get(v["style"], v["style"] or "原始笔记"),
+                 markdown=latest_markdown(v["markdown"])) for v in _versions(path, data)]
+
+
 def check_revision(info: dict, revision: str | None) -> None:
     if revision != info["revision"]:
         raise ValueError("笔记已在其他窗口更新，请刷新后重试。")

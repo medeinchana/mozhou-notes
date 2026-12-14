@@ -14,6 +14,7 @@ from app.db import library_dao
 from app.db.models.note_groups import NoteGroup
 from app.db.models.video_tasks import VideoTask
 from app.services.companion_manager import CompanionManager
+from app.services.note_versions import reading_versions
 from app.utils.atomic_file import atomic_json, atomic_text
 from app.utils.note_helper import latest_markdown
 from app.utils.task_locks import has_active_analysis, task_submission_lock
@@ -79,13 +80,17 @@ def read_note(task_id: str) -> dict:
         task = db.query(VideoTask).filter_by(task_id=task_id).first()
         if not task:
             raise LookupError("电脑上的笔记已删除")
-        with (library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json").open("rb") as stream:
+        path = library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json"
+        with path.open("rb") as stream:
             raw = stream.read()
             stamp = _stamp(os.fstat(stream.fileno()))
         content = json.loads(raw)
         topic = _topic(db, task)
         info = library_dao._note_dict(task)
         info.pop("cover_url", None)
+        if content.get("versions"):
+            rows = reading_versions(path, content)
+            info.update(active_version_id=content["active_version_id"], versions=rows, version_count=len(rows))
         return dict(info, topic=topic, stamp=stamp,
                     revision=_revision(task, topic, raw), markdown=latest_markdown(content.get("markdown")),
                     transcript={"segments": (content.get("transcript") or {}).get("segments", [])})

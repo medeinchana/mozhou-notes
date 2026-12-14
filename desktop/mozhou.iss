@@ -1,7 +1,7 @@
-[Setup]
+﻿[Setup]
 AppId=Mozhou.Notes
 AppName=墨舟笔记
-AppVersion=1.1.0
+AppVersion=1.4.0
 DefaultDirName={localappdata}\Programs\Mozhou
 DefaultGroupName=墨舟笔记
 DisableProgramGroupPage=yes
@@ -13,14 +13,21 @@ SetupIconFile=mozhou.ico
 UninstallDisplayIcon={app}\Mozhou.exe
 Uninstallable=not ExtractOnly
 OutputDir=..\output
+#ifdef SplitInstaller
+OutputBaseFilename=Mozhou-Setup-x64-1.4.0
+DiskSpanning=yes
+DiskSliceSize=1550000000
+SlicesPerDisk=1
+#else
 OutputBaseFilename=Mozhou-Setup-x64
+#endif
 Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=no
 ChangesAssociations=no
 
 [Files]
-Source: "..\output\Mozhou-win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__,*.pyc,*.log,*.db,*.db-wal,*.db-shm,.env,*.lib,\resources\python\Lib\site-packages\torch\include,\resources\python\Lib\site-packages\tornado\test,\resources\python\Lib\site-packages\future\backports\test"
+Source: "..\output\Mozhou-win-x64\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "__pycache__,*.pyc,*.log,*.db,*.db-wal,*.db-shm,.env,*.lib,\resources\python\Lib\site-packages\torch\include,\resources\python\Lib\site-packages\tornado\test,\resources\python\Lib\site-packages\future\backports\test,\resources\python\Lib\site-packages\Crypto\SelfTest,\resources\python\Lib\site-packages\Cryptodome\SelfTest"
 
 [Icons]
 Name: "{userprograms}\墨舟笔记"; Filename: "{app}\Mozhou.exe"; AppUserModelID: "Mozhou.Notes"; Check: not ExtractOnly

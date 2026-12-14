@@ -1,12 +1,14 @@
-# 墨舟笔记 Android 1.3.3
+# 墨舟笔记 Android 1.4.0
 
-[下载 Android 1.3.3 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.3.3/Mozhou-Android-1.3.3.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.3.3)
+[下载 Android 1.4.0 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0)
 
 Android 8.0 及以上的手机和平板共用同一个安装包。电脑负责下载、转写、画面识别和生成，安卓设备负责投递、阅读与编辑。
 
 **从旧版升级**　同一签名的旧版可直接覆盖安装。若系统提示签名不一致，请先从旧版导出本机笔记，卸载会删除应用内数据。要使用新版分享链接识别和备用中继入口，请同时更新并重启[电脑工作台](../README.md#快速开始)。
 
 ## 连接与阅读
+
+电脑端也升级到 1.4.0 并重启后，重新同步笔记，就能在手机上切换查看已保存的课程笔记、深度精读和速览等版本。当前版本可以编辑，其他版本只读。切换预览不会改变电脑上的当前版本。
 
 1. 在电脑上打开「设置 → 多端互联」。外出时可通过[自己的墨舟中继](../relay/README.md)连接，手机只需安装墨舟。使用 Tailscale 直连时，两端需先加入同一 Tailscale 网络。电脑需保持联网、唤醒和工作台运行。默认的源码启动脚本只监听本机，使用直连前请查看[源码版直连设置](../docs/guide.md#源码版直连)。
 2. 点击「用中继配对」或「用 Tailscale 配对」。在安卓墨舟的「设置 → 电脑工作台互联」点「扫码连接」，核对地址后确认。扫码只在设备上处理画面，也可以粘贴配对码。远程码 5 分钟内有效，每台设备各用一个。重新生成、关掉配对码或切换连接开关后，旧码失效。配对后可以在电脑单独移除设备。

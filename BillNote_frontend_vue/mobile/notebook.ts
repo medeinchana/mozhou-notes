@@ -13,7 +13,12 @@ export interface TranscriptSegmentItem {
   text: string
 }
 
-export interface Entry {
+export interface NoteVersions {
+  active_version_id?: string
+  versions?: { id: string; style: string; label: string; markdown: string }[]
+}
+
+export interface Entry extends NoteVersions {
   id: string
   title: string
   topic: string
@@ -30,10 +35,21 @@ export interface Entry {
   cachedBytes?: number
   segments?: TranscriptSegmentItem[]
 }
-export type Summary = Omit<Entry, 'body' | 'media' | 'segments' | 'pictures'> & {
+export type Summary = Omit<Entry, 'body' | 'media' | 'segments' | 'pictures' | 'versions'> & {
   excerpt: string
   contentBytes?: number
   frameBytes?: number
+  version_count?: number
+}
+
+// 切换仅改变阅读内容，当前版本始终使用顶层正文，保留尚未同步的本机修改。
+export function readVersion(note?: NoteVersions & { body?: string; markdown?: string }, selectedId = '') {
+  const active = note?.active_version_id
+  const rows = note?.versions || []
+  const versions = active && rows.length > 1 && rows.some(v => v.id === active) &&
+    rows.every(v => typeof v.markdown === 'string') ? rows : []
+  const preview = versions.find(v => v.id === selectedId && v.id !== active)
+  return { active, versions, preview, body: preview?.markdown ?? note?.body ?? note?.markdown ?? '' }
 }
 
 export function draft(topic = ''): Entry {
@@ -83,17 +99,19 @@ function imageUrl(value: string | Blob): Promise<string> {
 
 // 目录只含摘要。图片在 IndexedDB 内用二进制保存，仅打开单篇时还原。
 export function storedEntry(entry: Entry) {
-  const { body, media, segments, pictures, ...index } = entry
+  const { body, media, segments, pictures, versions: rows, ...index } = entry
+  const versions = rows?.map(v => v.id === index.active_version_id ? { ...v, markdown: '' } : v)
   const blobs = Object.fromEntries(Object.entries(pictures || {}).map(([path, src]) => [path, imageBlob(src)]))
   index.cachedBytes = Object.values(blobs).reduce((sum, b) => sum + (b instanceof Blob ? b.size : 0), 0)
   const frames = media?.frames.map(f => ({ ...f, src: imageBlob(f.src) }))
   const excerpt = body.slice(0, 360).replace(/!\[[^\]]*\]\(data:image\/[^)]*(?:\)|$)/gi, '')
     .replace(/[#*>\n]+/g, ' ').trim().slice(0, 78)
   const contentBytes = strToU8(body).length + strToU8(media?.text || '').length + strToU8(JSON.stringify(segments || [])).length
+    + (versions ? strToU8(JSON.stringify(versions)).length : 0)
   const frameBytes = frames?.reduce((sum, f) => sum + (f.src instanceof Blob ? f.src.size : f.src.length), 0) || 0
   return {
-    note: { ...index, body, segments, pictures: blobs, media: media && { ...media, frames } },
-    summary: { ...index, excerpt, contentBytes, frameBytes },
+    note: { ...index, body, versions, segments, pictures: blobs, media: media && { ...media, frames } },
+    summary: { ...index, excerpt, contentBytes, frameBytes, version_count: versions?.length },
   }
 }
 

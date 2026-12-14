@@ -40,6 +40,7 @@ export function syncAction(local: Summary, remote: RemoteNoteSummary | undefined
   if (!local.remoteId) return local.pending ? 'push' : 'skip'
   if (!local.revision || !remote || remote.status !== 'SUCCESS') return 'skip'
   if (local.pending) return 'push'
+  if (remote.version_count && (local.version_count || 1) !== remote.version_count) return 'pull'
   if (local.stamp !== remote.stamp || local.title !== remote.title || local.topic !== topic) return 'pull'
   return 'skip'
 }

@@ -1,4 +1,4 @@
-param([switch]$Refresh, [switch]$Installer)
+﻿param([switch]$Refresh, [switch]$Installer, [switch]$SplitInstaller)
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path $PSScriptRoot
 $build = Join-Path $repo 'output/desktop-build'
@@ -16,6 +16,7 @@ function Copy-Tree($source, $target, $extra = @()) {
 $resources = Join-Path $destination 'resources'
 $python = Join-Path $resources 'python'
 $backend = Join-Path $resources 'backend'
+Copy-Tree (Join-Path $repo 'skills/mozhou-notes') (Join-Path $resources 'skills/mozhou-notes')
 if (-not $Refresh) {
     $venv = Join-Path $repo 'backend/.venv'
     $runtime = ((Get-Content (Join-Path $venv 'pyvenv.cfg') | Where-Object { $_ -match '^home\s*=' }) -split '=', 2)[1].Trim()
@@ -49,9 +50,11 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot '使用说明.txt') -Destination
 & "$repo/backend/.venv/Scripts/python.exe" -c "import sys; from PyInstaller import config; from PyInstaller.utils.win32.icon import CopyIcons; config.CONF['workpath'] = sys.argv[1]; CopyIcons(sys.argv[2], sys.argv[3])" $build "$destination/Mozhou.exe" "$PSScriptRoot/mozhou.ico"
 if ($LASTEXITCODE -ne 0) { throw 'Failed to apply app icon' }
 Write-Output $destination
-if ($Installer) {
+if ($Installer -or $SplitInstaller) {
     $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
-    & $compiler /Q (Join-Path $PSScriptRoot 'mozhou.iss')
+    $options = @('/Q')
+    if ($SplitInstaller) { $options += '/DSplitInstaller' }
+    & $compiler @options (Join-Path $PSScriptRoot 'mozhou.iss')
     if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
 }
 exit 0

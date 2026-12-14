@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fetchLibrary, deletable, deletionPlan, syncAction, imageBudget, incomingNotes, pictureSize } from './library.ts'
-import { storedEntry, withPictures } from './notebook.ts'
-import { pairingUri, parsePairingInput } from './companion.ts'
+import { markdown, readVersion, storedEntry, withPictures } from './notebook.ts'
+import { buildMobileMindmapTree, pairingUri, parsePairingInput } from './companion.ts'
 
 test('扫码、分享与粘贴均能识别远程配对码，不能作为普通链接或局域网令牌转发', () => {
   const code = 'mozhou://pair?r=https://demo.example&d=test.test&k=sample&a=http://100.80.1.1:38485'
@@ -31,6 +31,39 @@ test('目录不含大图及转写，笔记用二进制保存图片，展示恢�
   assert.equal(withPictures({body:note.body}), note.body)
 })
 
+test('电脑与离线版本可只读切换，导图和导出使用所选正文，切回仍为本机草稿', () => {
+  const versions = [
+    { id: 'brief', style: 'concise', label: '简明', markdown: '## 摘要\n![配图](/media/brief.jpg)' },
+    { id: 'main', style: 'detailed', label: '详细', markdown: '电脑原文' },
+  ]
+  const remote = { active_version_id: 'main', versions, markdown: '电脑原文' }
+  assert.equal(readVersion(remote).body, '电脑原文')
+  assert.equal(readVersion(remote, 'brief').body, versions[0].markdown)
+  const { note, summary } = storedEntry({ active_version_id: 'main', versions, body: '本机草稿', pending: true })
+  assert.equal(summary.version_count, 2)
+  assert.equal('versions' in summary, false)
+  assert.equal(note.versions[1].markdown, '')
+  const { preview, body } = readVersion(note, 'brief')
+  assert.equal(preview.label, '简明')
+  assert.equal(buildMobileMindmapTree(body, '').branches[0].title, '摘要')
+  const file = markdown({ ...note, body, pictures: { '/media/brief.jpg': 'data:image/jpeg;base64,/9j/' } })
+  assert.equal(new TextDecoder().decode(file), '## 摘要\n![配图](data:image/jpeg;base64,/9j/)')
+  for (const id of ['', 'main', 'removed']) {
+    assert.equal(readVersion(note, id).body, '本机草稿')
+    assert.equal(readVersion(note, id).preview, undefined)
+  }
+  assert.equal(note.pending, true)
+  assert.equal(versions[1].markdown, '电脑原文')
+})
+
+test('旧后端、仅有版本摘要和单版本笔记均直接阅读正文', () => {
+  for (const versions of [undefined, [{ id: 'a' }, { id: 'b' }], [{ id: 'a', markdown: '正文' }]]) {
+    const view = readVersion({ active_version_id: 'a', versions, markdown: '正文' }, 'b')
+    assert.equal(view.body, '正文')
+    assert.deepEqual(view.versions, [])
+  }
+})
+
 test('配图预算只限制新增图片，不删除已有内容，不接受任意异常设置', () => {
   assert.equal(pictureSize('data:image/png;base64,AA=='), 1)
   assert.equal(pictureSize('data:image/jpeg;base64,AAAAAAA='), 5)
@@ -49,6 +82,9 @@ test('只同步当前配对的关联笔记，电脑删除后不重建，未上�
   assert.equal(run({pending:true}, null), 'skip')
   assert.equal(run({pending:true}, {...pc, status:'PENDING'}), 'skip')
   assert.equal(run({}, {...pc, stamp:'2'}), 'pull')
+  assert.equal(run({}, {...pc, version_count:2}), 'pull')
+  assert.equal(run({version_count:2}, {...pc, version_count:2}), 'skip')
+  assert.equal(run({pending:true}, {...pc, version_count:2}), 'push')
   assert.equal(run({pending:true}, {...pc, stamp:'2'}), 'push')
   assert.equal(run({remoteId:undefined, pending:true}), 'push')
   assert.equal(run({remoteId:undefined}), 'skip')

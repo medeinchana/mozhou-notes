@@ -8,7 +8,8 @@
 
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
-  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.3.3/Mozhou-Android-1.3.3.apk">下载 Android 1.3.3</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0">下载 Windows 1.4.0</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk">下载 Android 1.4.0</a> ·
   <a href="docs/sample-note.md">看一篇示例</a> ·
   <a href="#笔记风格">笔记风格</a> ·
   <a href="#手机和平板">手机和平板</a> ·
@@ -37,6 +38,8 @@
 **可以从哪里导入？** 电脑端支持本地音视频、一次导入多张 JPG、PNG 或 WebP，也能识别 B 站、YouTube、抖音、小红书、快手、TikTok、X 和微信公众号等来源的部分公开内容。可读取的内容取决于链接类型、平台限制和账号权限。纯文字帖与图集会按图文资料处理，无须先找音轨。
 
 ## 快速开始
+
+**Windows 安装包**　在[下载页](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0)把同一版本的一个 `.exe` 和两个 `.bin` 文件放进同一个文件夹，保留原文件名，双击 `.exe`。升级前请等待任务结束，并在系统托盘彻底退出墨舟。
 
 以下以 Windows 源码版为例。准备 Git、Python 3.12、Node.js 24、npm、FFmpeg 和 ffprobe。先确认两个媒体命令能在终端运行，也可以把它们放在 [tools/ffmpeg/bin/](tools/README.md)。
 
@@ -100,11 +103,13 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 ## 手机和平板
 
-[**下载 Android 1.3.3 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.3.3/Mozhou-Android-1.3.3.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.3.3) · Android 8.0 及以上，手机和平板通用。
+[**下载 Android 1.4.0 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0) · Android 8.0 及以上，手机和平板通用。
 
 看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。平板横屏时可以在左侧切换笔记，右侧阅读正文。
 
-**升级到 1.3.3 时，请一并更新并重启电脑工作台。** 手机和电脑会按相同规则识别分享文案中的第一条链接，支持 B 站短链、图文网页、音视频直链和 M3U8。远程投递仅限电脑能访问的公网 HTTP 或 HTTPS 链接，本地文件请走局域网。
+**升级到 1.4.0 时，请一并更新并重启电脑工作台。** 重新同步后，可以在手机上切换查看同一节课的不同风格。当前版本支持编辑，其他版本只读。
+
+手机和电脑会按相同规则识别分享文案中的第一条链接，支持 B 站短链、图文网页、音视频直链和 M3U8。远程投递仅限电脑能访问的公网 HTTP 或 HTTPS 链接，本地文件请走局域网。
 
 阅读已有笔记时，打开「思维导图」即可展开表格和段落。用「知识精简」浏览要点，切到「完整细节」查看各列说明、公式和代码缩进，无需重新生成笔记。
 

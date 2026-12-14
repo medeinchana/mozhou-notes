@@ -119,6 +119,28 @@ def test_existing_pc_metadata_concurrency_and_deleted_rows(phone, tmp_path):
     assert not path.exists() and library_dao.list_notes()[1] == 0
 
 
+def test_phone_versions_read_only_and_stale_edit_protected(phone, tmp_path):
+    from app.services.note_versions import save_version
+
+    client, payload = phone
+    key = str(uuid.uuid4())
+    path = tmp_path / f"{key}.json"
+    library_dao.upsert_note(key, dict(title="函数", status="SUCCESS"))
+    data = {"markdown": [{"content": "旧稿"}, {"content": "同一正文"}], "style": "skill"}
+    path.write_text(json.dumps(data), encoding="utf-8")
+    card = save_version(path, data, new_style="minimal", markdown="同一正文")
+    before = path.read_bytes()
+    detail = client.get(f"/api/companion/notes/{key}").json()["data"]
+    assert path.read_bytes() == before and detail["active_version_id"] == card["active_version_id"]
+    assert [row["label"] for row in detail["versions"]] == ["墨舟课程笔记", "极简速览卡片"]
+    assert all(row["markdown"] == "同一正文" for row in detail["versions"])
+    assert all(set(row) == {"id", "style", "label", "markdown"} for row in detail["versions"])
+    payload.update(task_id=key, revision=detail["revision"], title="函数", topic="", markdown="手机离线修改")
+    save_version(path, json.loads(before), select="original")
+    assert client.post("/api/companion/sync", json=payload).json()["code"] == 409
+    assert library_dao.read_result(key)["markdown"] == data["markdown"]
+
+
 def test_unchanged_poll_skips_full_catalog_and_notices_queue_and_group(phone, monkeypatch):
     client, payload = phone
     ping = "/api/companion/ping"

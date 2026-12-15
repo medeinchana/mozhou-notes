@@ -88,9 +88,10 @@ def read_note(task_id: str) -> dict:
         topic = _topic(db, task)
         info = library_dao._note_dict(task)
         info.pop("cover_url", None)
-        if content.get("versions"):
+        if task.status == "SUCCESS":
             rows = reading_versions(path, content)
-            info.update(active_version_id=content["active_version_id"], versions=rows, version_count=len(rows))
+            info.update(active_version_id=content.get("active_version_id", "original"),
+                        versions=rows, version_count=len(rows))
         return dict(info, topic=topic, stamp=stamp,
                     revision=_revision(task, topic, raw), markdown=latest_markdown(content.get("markdown")),
                     transcript={"segments": (content.get("transcript") or {}).get("segments", [])})

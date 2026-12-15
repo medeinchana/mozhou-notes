@@ -19,6 +19,7 @@ import {
   FolderInput,
   GitBranch,
   ImagePlus,
+  Layers,
   LayoutDashboard,
   LibraryBig,
   ListChecks,
@@ -333,10 +334,22 @@ const SANITIZE_OPTS = {
 const previewId = ref('')
 const reading = computed(() => readVersion(remoteCurrent.value || current.value, previewId.value))
 const localReading = computed(() => current.value && { ...current.value, body: reading.value.body })
-watch([() => remoteCurrent.value?.id, () => current.value?.id, () => reading.value.active], () => {
+const refreshingVersions = ref(false)
+
+function versionName(row?: { label?: string; style: string }) {
+  return row?.label || styles.find(style => style.value === row?.style)?.label.replace(/（推荐）$/, '') ||
+    row?.style || (row ? '原始笔记' : '风格未标注')
+}
+
+function VersionCount({ count }: { count?: number }) {
+  return count && count > 1 ? h('em', { class: 'version-count' }, [h(Layers), count + ' 个版本']) : null
+}
+
+watch([() => remoteCurrent.value?.id, () => current.value?.id], () => {
   previewId.value = ''
 })
-watch(previewId, () => {
+watch(() => reading.value.preview?.id, id => {
+  if (!id) previewId.value = ''
   collapsedBranches.value = {}
   if (readerTab.value !== 'mindmap') readerTab.value = 'body'
 })
@@ -358,7 +371,7 @@ const activeMarkdown = computed(() => {
 })
 
 const activeTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
-const exportTitle = computed(() => activeTitle.value + (reading.value.preview ? ' - ' + reading.value.preview.label : ''))
+const exportTitle = computed(() => activeTitle.value + (reading.value.preview ? ' - ' + versionName(reading.value.preview) : ''))
 
 const html = computed(() => DOMPurify.sanitize(renderer.render(activeMarkdown.value), SANITIZE_OPTS))
 
@@ -389,6 +402,14 @@ const cachedByRemoteId = computed(() => {
     if (!map.has(item.remoteId) || (item.revision && !map.get(item.remoteId)?.revision)) map.set(item.remoteId, item)
   }
   return map
+})
+
+const refreshableNoteId = computed(() => {
+  if (!pcConnected.value) return
+  if (remoteCurrent.value?.status === 'SUCCESS') return remoteCurrent.value.id
+  const note = current.value
+  if (note?.remoteId && note.revision && !note.pending && workspace.value && note.workspace === workspace.value &&
+      cachedByRemoteId.value.get(note.remoteId)?.id === note.id) return note.remoteId
 })
 
 const pcGroupsMap = computed(() => {
@@ -803,6 +824,37 @@ async function getRemoteNote(id: string, complete = true) {
   return pcApi<RemoteNoteDetail>('GET', route + encodeURIComponent(id))
 }
 
+async function refreshVersions(silent = false) {
+  const id = refreshableNoteId.value
+  const opened = remoteCurrent.value || current.value
+  if (!id || refreshingVersions.value || syncingNotes.value || cachingOffline.value) return
+  const session = connection
+  refreshingVersions.value = true
+  try {
+    const detail = await getRemoteNote(id)
+    if (session !== connection || opened !== (remoteCurrent.value || current.value) || editing.value ||
+        refreshableNoteId.value !== id) return
+    if (detail.id !== id || detail.status !== 'SUCCESS' || !detail.markdown?.trim()) throw new Error('笔记暂不可用，已保留当前内容')
+    if (!detail.versions?.length) {
+      if (!silent) notify('电脑未返回版本信息，请更新电脑工作台')
+      return
+    }
+    if (remoteCurrent.value) {
+      if (remoteCurrent.value.active_version_id !== detail.active_version_id) {
+        chatHistory.value = []
+        chatAsking.value = false
+      }
+      remoteCurrent.value = detail
+    } else {
+      await cacheNoteDetailToPhone(detail)
+      catalog.value = await list()
+    }
+    if (!silent) notify('已刷新笔记版本')
+  } catch (cause) {
+    if (!silent) error(cause)
+  } finally { refreshingVersions.value = false }
+}
+
 async function refreshStorage() {
   native?.inspectStorage?.()
 
@@ -830,10 +882,11 @@ async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, budget?: { remai
   const existing = old?.revision ? old : undefined
   const local = existing ? await read(existing.id) : undefined
   const pictures: Record<string, string> = {}
-  const { versions, active } = readVersion(detail)
+  const { versions, active, incomplete } = readVersion(detail)
+  if (incomplete) throw new Error('部分版本缺少正文，请刷新后再缓存')
   const paths = new Set(extractRemoteMediaPaths(detail.markdown))
   for (const version of versions) {
-    if (version.id !== active) extractRemoteMediaPaths(version.markdown).forEach(path => paths.add(path))
+    if (version.id !== active && version.markdown) extractRemoteMediaPaths(version.markdown).forEach(path => paths.add(path))
   }
   let bytes = existing?.cachedBytes || 0
   for (const path of paths) {
@@ -1157,6 +1210,7 @@ async function show(id: string) {
   try {
     remoteCurrent.value = undefined
     current.value = await read(id)
+    if (receiveNew.value && !current.value.versions?.length) void refreshVersions(true)
     readerTab.value = 'body'
     collapsedBranches.value = {}
     top()
@@ -1657,7 +1711,9 @@ onBeforeUnmount(() => {
       <button v-for="note in nearby" :key="note.id" :aria-current="(remoteCurrent || current)?.id === note.id"
         :disabled="loadingRemoteNote" @click="'status' in note ? openRemoteNote(note) : show(note.id)">
         <span>{{ note.title }}</span>
-        <small>{{ 'status' in note ? pcGroupName(note.group_id) || platformName(note.platform) : note.topic || note.source }}</small>
+        <small>{{ 'status' in note ? pcGroupName(note.group_id) || platformName(note.platform) : note.topic || note.source }}
+          <VersionCount :count="note.version_count" />
+        </small>
       </button>
     </aside>
 
@@ -1698,15 +1754,33 @@ onBeforeUnmount(() => {
               {{ new Date(current.updated).toLocaleString('zh-CN') }}
               <template v-if="current.media"> · {{ duration(current.media.seconds) }}</template>
             </small>
-            <label v-if="reading.versions.length" class="reader-version">
-              <small>笔记版本</small>
-              <select v-model="previewId" aria-label="切换笔记版本">
-                <option v-for="v in reading.versions" :key="v.id" :value="v.id === reading.active ? '' : v.id">
-                  {{ v.label }}{{ v.id === reading.active ? (current?.pending ? ' · 本机草稿' : ' · 当前') : '' }}
-                </option>
-              </select>
-              <small v-if="reading.preview">只读预览</small>
-            </label>
+            <section v-if="remoteCurrent?.status === 'SUCCESS' || current?.remoteId || reading.versions.length"
+              class="reader-version" aria-label="笔记版本">
+              <div class="version-heading">
+                <span><Layers />笔记版本</span>
+                <strong v-if="reading.versions.length < 2">{{ versionName(reading.versions[0]) }}</strong>
+                <small v-else>{{ reading.versions.length }} 个版本</small>
+                <small v-if="reading.preview" aria-live="polite">只读预览</small>
+                <small v-else-if="current?.pending">本机草稿</small>
+                <button v-if="refreshableNoteId" type="button" aria-label="刷新笔记版本"
+                  :disabled="refreshingVersions || syncingNotes || cachingOffline" @click="refreshVersions()">
+                  <RefreshCw :class="{ spin: refreshingVersions }" />刷新
+                </button>
+              </div>
+              <div v-if="reading.versions.length > 1" class="version-options" role="group" aria-label="切换笔记版本">
+                <button v-for="v in reading.versions" :key="v.id" type="button"
+                  :aria-pressed="v.id === reading.selected"
+                  @click="previewId = v.id === reading.active ? '' : v.id">
+                  <Check v-if="v.id === reading.selected" />
+                  {{ versionName(v) }}
+                  <small v-if="v.id === reading.active && reading.preview">{{ remoteCurrent ? '电脑当前' : current?.pending ? '草稿' : '可编辑' }}</small>
+                </button>
+              </div>
+              <small v-if="reading.incomplete" class="version-hint">部分版本缺少正文，请连接新版电脑工作台后刷新。</small>
+              <small v-else-if="current?.remoteId && !reading.versions.length && !pcConnected" class="version-hint">
+                这份缓存没有版本信息，连接电脑后可刷新。
+              </small>
+            </section>
           </div>
 
           <!-- 阅读器四视图切换栏 -->
@@ -1872,7 +1946,7 @@ onBeforeUnmount(() => {
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.0</small>
+            <small>墨舟笔记 · 1.4.1</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2100,6 +2174,7 @@ onBeforeUnmount(() => {
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '最新单条' }} ·
                     <em class="not-italic text-accent">{{ remoteStatusLabel(rn.status) }}</em>
+                    <VersionCount :count="rn.version_count" />
                     <template v-if="cachedByRemoteId.has(rn.id)"> · ✓ 已存本机</template>
                   </small>
                 </span>
@@ -2120,7 +2195,9 @@ onBeforeUnmount(() => {
                 <span class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
                 <span>
                   <strong>{{ n.title }}</strong>
-                  <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}</small>
+                  <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}
+                    <VersionCount :count="n.version_count" />
+                  </small>
                 </span>
                 <ChevronRight />
               </button>
@@ -2229,7 +2306,7 @@ onBeforeUnmount(() => {
                   <strong>{{ rn.title }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '单条视频' }}
-                    <template v-if="(rn.version_count || 0) > 1"> · {{ rn.version_count }} 个版本</template>
+                    <VersionCount :count="rn.version_count" />
                     <template v-if="rn.duration"> · {{ duration(rn.duration) }}</template>
                     · {{ remoteStatusLabel(rn.status) }}
                     <template v-if="cachedByRemoteId.has(rn.id)"> · ✓ 已缓存</template>
@@ -2262,7 +2339,7 @@ onBeforeUnmount(() => {
                 <span>
                   <strong>{{ n.title }}</strong>
                   <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}
-                    <template v-if="(n.version_count || 0) > 1"> · {{ n.version_count }} 个版本</template>
+                    <VersionCount :count="n.version_count" />
                   </small>
                   <small v-if="conflictIds.has(n.id)">两端内容有变化 · 已保留本机版本</small>
                   <small v-else-if="n.pending">本机有未同步的修改</small>
@@ -2305,7 +2382,9 @@ onBeforeUnmount(() => {
                 <span class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
                   <strong>{{ rn.title }}</strong>
-                  <small>{{ platformName(rn.platform) }} · {{ remoteStatusLabel(rn.status) }}</small>
+                  <small>{{ platformName(rn.platform) }} · {{ remoteStatusLabel(rn.status) }}
+                    <VersionCount :count="rn.version_count" />
+                  </small>
                 </span>
                 <ChevronRight />
               </button>
@@ -2392,7 +2471,7 @@ onBeforeUnmount(() => {
 
           <template v-else-if="prompt === 'cache'">
             <h2>保存到本机</h2>
-            <p>{{ cacheBatch ? '逐篇保存当前列表中已完成的笔记，跳过已有的副本。' : '保存这篇笔记的正文和转写。' }}不下载原始视频。</p>
+            <p>{{ cacheBatch ? '逐篇保存当前列表中已完成的笔记，跳过已有的副本。' : '保存这篇笔记的所有版本和转写。' }}不下载原始视频。</p>
             <label class="check-line"><input type="checkbox" v-model="includeImages" :disabled="!remainingImages" />同时保存配图，方便离线查看</label>
             <p v-if="!remainingImages">配图额度已用完或关闭，可在设置中调整。仍可保存文字。</p>
             <p v-else-if="includeImages">每篇最多 8 MB，全部笔记还可保存 {{ formatBytes(remainingImages) }} 配图。</p>

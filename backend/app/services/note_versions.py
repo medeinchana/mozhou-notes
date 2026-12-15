@@ -24,7 +24,7 @@ def _versions(path: Path, data: dict) -> list[dict]:
     }
     if data.get("author_agent"):
         active["author_agent"] = data["author_agent"]
-    versions = [*data.get("versions", []), active]
+    versions = [*(data.get("versions") or []), active]
     return sorted(versions, key=lambda v: (v["id"] != "original", v["id"]))
 
 
@@ -39,13 +39,23 @@ def version_info(path: Path, data: dict) -> dict:
 
 
 def reading_versions(path: Path, data: dict) -> list[dict]:
-    """配对设备只接收各版最新正文，保留电脑端的当前版本和编辑历史。"""
-    from app.services.note_style_manager import NoteStyleConfigManager
+    """单版本正文只在顶层传一次。多版本沿用旧版手机支持的完整列表。"""
+    from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG
 
-    labels = {item["value"]: item["label"].removesuffix("（推荐）")
-              for item in NoteStyleConfigManager().list_all()["all"]}
-    return [dict(id=v["id"], style=v["style"], label=labels.get(v["style"], v["style"] or "原始笔记"),
-                 markdown=latest_markdown(v["markdown"])) for v in _versions(path, data)]
+    rows = _versions(path, data)
+    labels = {item["value"]: item["label"].removesuffix("（推荐）") for item in BUILTIN_STYLE_CATALOG}
+    if any(row.get("style") and row["style"] not in labels for row in rows):
+        from app.services.note_style_manager import NoteStyleConfigManager
+
+        labels.update({item["value"]: item["label"] for item in NoteStyleConfigManager().list_all()["custom"]})
+    versions = []
+    for row in rows:
+        style = row.get("style") or ""
+        item = dict(id=row["id"], style=style, label=labels.get(style, style or "原始笔记"))
+        if len(rows) > 1:
+            item["markdown"] = latest_markdown(row.get("markdown"))
+        versions.append(item)
+    return versions
 
 
 def check_revision(info: dict, revision: str | None) -> None:

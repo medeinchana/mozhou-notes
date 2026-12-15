@@ -56,12 +56,36 @@ test('电脑与离线版本可只读切换，导图和导出使用所选正文�
   assert.equal(versions[1].markdown, '电脑原文')
 })
 
-test('旧后端、仅有版本摘要和单版本笔记均直接阅读正文', () => {
-  for (const versions of [undefined, [{ id: 'a' }, { id: 'b' }], [{ id: 'a', markdown: '正文' }]]) {
-    const view = readVersion({ active_version_id: 'a', versions, markdown: '正文' }, 'b')
-    assert.equal(view.body, '正文')
-    assert.deepEqual(view.versions, [])
+test('单版本也能看到风格，正文只读顶层，离线保存仍有版本名', () => {
+  const remote = { active_version_id: 'original', markdown: '正文',
+    versions: [{ id: 'original', label: '墨舟课程笔记', style: 'skill' }] }
+  const view = readVersion(remote)
+  assert.equal(view.versions[0].label, '墨舟课程笔记')
+  assert.equal(view.body, '正文')
+  const { note, summary } = storedEntry({ body: view.body, active_version_id: view.active, versions: view.versions })
+  assert.equal(summary.version_count, 1)
+  assert.equal(readVersion(note).versions[0].label, '墨舟课程笔记')
+  assert.equal(note.versions[0].markdown, '')
+})
+
+test('部分版本缺正文时其余版本仍可点选，旧摘要不能冒充其他版本的正文', () => {
+  const note = { active_version_id: 'a', markdown: '本篇正文', versions: [
+    { id: 'a', label: '课程笔记', style: 'skill' },
+    { id: 'b', label: '速览', style: 'minimal' },
+    { id: 'c', label: '深度精读', style: 'detailed', markdown: '另一份内容' },
+    { id: 'd', label: '旧版', style: '', markdown: '  ' },
+  ] }
+  const selected = readVersion(note, 'c')
+  assert.deepEqual(selected.versions.map(v => v.id), ['a', 'c'])
+  assert.equal(selected.body, '另一份内容')
+  assert.equal(selected.incomplete, true)
+  for (const id of ['b', 'd', 'removed']) {
+    assert.equal(readVersion(note, id).body, '本篇正文')
+    assert.equal(readVersion(note, id).preview, undefined)
   }
+  assert.equal(readVersion({ markdown: '旧正文', version_count: 2 }).incomplete, true)
+  assert.equal(readVersion({ markdown: '旧正文' }).body, '旧正文')
+  assert.equal(readVersion({ body: '手记' }).versions.length, 0)
 })
 
 test('配图预算只限制新增图片，不删除已有内容，不接受任意异常设置', () => {

@@ -168,11 +168,34 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .reading .article-body .katex-display, .reading .article-body table { display: block; max-width: 100%; overflow-x: auto; padding-block: 4px; }
 .reading .article-body table :is(th,td) { min-width: 76px; }
 .reading .paint h1 { margin-block: 10px; }
-.reader-version { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
-.reader-version select {
-  flex: 1; min-width: 0; height: 42px; padding: 0 10px; border: 1px solid var(--color-line); border-radius: 10px;
-  background: var(--color-surface); color: var(--color-accent); font-size: 14px; font-weight: 600;
+.version-count {
+  display: inline-flex; align-items: center; gap: 4px; vertical-align: middle; white-space: nowrap;
+  margin-left: 6px; padding: 1px 7px; border-radius: 6px; background: var(--color-accent-soft);
+  color: var(--color-accent); font-size: 12px; font-weight: 600; font-style: normal;
 }
+.phone-app .version-count svg { width: 13px; height: 13px; }
+.reader-version {
+  margin-top: 14px; padding: 4px 12px; background: var(--color-surface); border-radius: 14px;
+  border: 1px solid var(--color-line); color: var(--color-accent);
+}
+.version-heading, .version-heading > span, .version-heading button, .version-options button {
+  display: flex; align-items: center; gap: 6px;
+}
+.version-heading { gap: 5px 10px; min-height: 42px; flex-wrap: wrap; font-size: 13px; }
+.version-heading > span { font-weight: 600; color: var(--color-ink); }
+.version-heading strong { flex: 1; min-width: 6em; font-size: 14px; }
+.version-heading button { margin-left: auto; min-height: 42px; padding-inline: 3px; }
+.reader-version svg { width: 15px; height: 15px; }
+.version-options { display: flex; flex-wrap: wrap; gap: 7px; padding: 1px 0 8px; }
+.version-options button {
+  justify-content: center; min-height: 43px; flex: 1 1 auto; max-width: 100%; padding: 7px 10px;
+  border: 1px solid var(--color-line); background: var(--color-paper); border-radius: 10px;
+  color: var(--color-ink); font-size: 14px; line-height: 1.45; font-weight: 600; overflow-wrap: anywhere;
+}
+.version-options button[aria-pressed=true] { background: #124f43; border-color: #124f43; color: #fff8e7; }
+.version-options button[aria-pressed=true] svg { color: #f6d59a; stroke-width: 2.5; }
+.version-options button small { flex: none; font-weight: 400; }
+.version-hint { display: block; padding-bottom: 7px; }
 .reader-subtabs {
   display: flex; gap: 6px; overflow-x: auto; padding: 4px; margin-bottom: 18px;
   border-radius: 13px; border: 1px solid var(--color-line); background: var(--color-surface);

@@ -15,7 +15,7 @@ export interface TranscriptSegmentItem {
 
 export interface NoteVersions {
   active_version_id?: string
-  versions?: { id: string; style: string; label: string; markdown: string }[]
+  versions?: { id: string; style: string; label?: string; markdown?: string }[]
 }
 
 export interface Entry extends NoteVersions {
@@ -43,13 +43,16 @@ export type Summary = Omit<Entry, 'body' | 'media' | 'segments' | 'pictures' | '
 }
 
 // 切换仅改变阅读内容，当前版本始终使用顶层正文，保留尚未同步的本机修改。
-export function readVersion(note?: NoteVersions & { body?: string; markdown?: string }, selectedId = '') {
+export function readVersion(note?: NoteVersions & { body?: string; markdown?: string; version_count?: number }, selectedId = '') {
   const active = note?.active_version_id
   const rows = note?.versions || []
-  const versions = active && rows.length > 1 && rows.some(v => v.id === active) &&
-    rows.every(v => typeof v.markdown === 'string') ? rows : []
+  const versions = active && rows.some(v => v.id === active)
+    ? rows.filter(v => v.id === active || (typeof v.markdown === 'string' && v.markdown.trim()))
+    : []
   const preview = versions.find(v => v.id === selectedId && v.id !== active)
-  return { active, versions, preview, body: preview?.markdown ?? note?.body ?? note?.markdown ?? '' }
+  const incomplete = Math.max(rows.length, note?.version_count || 0) > Math.max(versions.length, 1)
+  return { active, versions, preview, selected: preview?.id ?? active, incomplete,
+    body: preview?.markdown ?? note?.body ?? note?.markdown ?? '' }
 }
 
 export function draft(topic = ''): Entry {

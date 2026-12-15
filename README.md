@@ -9,7 +9,7 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.1">下载 Windows 1.4.1</a> ·
-  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk">下载 Android 1.4.0</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.1/Mozhou-Android-1.4.1.apk">下载 Android 1.4.1</a> ·
   <a href="docs/sample-note.md">看一篇示例</a> ·
   <a href="#笔记风格">笔记风格</a> ·
   <a href="#手机和平板">手机和平板</a> ·
@@ -107,11 +107,13 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 ## 手机和平板
 
-[**下载 Android 1.4.0 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/v1.4.0/Mozhou-Android-1.4.0.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.0) · Android 8.0 及以上，手机和平板通用。
+[**下载 Android 1.4.1 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.1/Mozhou-Android-1.4.1.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.1) · Android 8.0 及以上，手机和平板通用。
 
 看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。平板横屏时可以在左侧切换笔记，右侧阅读正文。
 
-**Android 1.4.0 可连接 Windows 1.4.1。** 如需在手机上切换查看同一节课的不同风格，请使用 1.4.0 或更高版本的电脑工作台，重启后重新同步。当前版本支持编辑，其他版本只读。
+**在手机上切换笔记版本**　首页和笔记库会标出多版本笔记。打开一篇笔记，在标题下方点选「墨舟课程笔记」或「深度精读」等已保存的风格。正文、思维导图和单篇导出会跟着切换。离线保存后也能切换，整个过程不会调用模型或改变电脑当前版本。
+
+已有 Windows 1.4.1 安装包支持多版本阅读。要让只有一版的笔记也显示风格名，请更新到本次发布的电脑端源码并重启服务，再点手机「笔记版本」旁的「刷新」。[查看升级说明](android/README.md)
 
 手机和电脑会按相同规则识别分享文案中的第一条链接，支持 B 站短链、图文网页、音视频直链和 M3U8。远程投递仅限电脑能访问的公网 HTTP 或 HTTPS 链接，本地文件请走局域网。
 
@@ -122,7 +124,7 @@ npm.cmd --prefix BillNote_frontend_vue ci
   <a href="docs/tablet-reader.png"><img src="docs/tablet-reader.png" alt="安卓平板双栏阅读，左边是专题笔记，右边是采样公式和 Python 代码" width="72%"></a>
 </p>
 
-<p align="center"><a href="docs/phone.png">手机工作台</a> · <a href="docs/tablet-reader.png">平板双栏阅读</a> · <a href="docs/tablet-dark.png">深色阅读</a></p>
+<p align="center"><a href="docs/phone.png">手机工作台</a> · <a href="docs/android-versions.png">切换笔记版本</a> · <a href="docs/tablet-reader.png">平板双栏阅读</a> · <a href="docs/tablet-dark.png">深色阅读</a></p>
 
 | 连接方式 | 适合什么时候用 | 准备工作 |
 | --- | --- | --- |

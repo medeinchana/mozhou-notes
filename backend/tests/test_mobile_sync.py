@@ -119,7 +119,33 @@ def test_existing_pc_metadata_concurrency_and_deleted_rows(phone, tmp_path):
     assert not path.exists() and library_dao.list_notes()[1] == 0
 
 
+@pytest.mark.parametrize("style, label", [("skill", "墨舟课程笔记"), ("detailed", "深度精读"), ("", "原始笔记")])
+def test_phone_single_version_is_named_without_copying_body(phone, tmp_path, style, label):
+    from app.routers import remote
+
+    client, _ = phone
+    key = str(uuid.uuid4())
+    path = tmp_path / f"{key}.json"
+    library_dao.upsert_note(key, dict(title="函数", status="SUCCESS"))
+    data = {"markdown": [{"content": "旧稿"}, {"content": "当前正文"}]}
+    if style == "skill":
+        path.with_suffix(".request.json").write_text(json.dumps({"style": style}))
+    elif style:
+        data.update(style=style, active_version_id="saved", versions=[])
+    path.write_text(json.dumps(data))
+    before = path.read_bytes()
+    route = f"/api/companion/notes/{key}"
+    detail = client.get(route).json()["data"]
+    linked = json.loads(asyncio.run(remote.dispatch({"method": "GET", "path": route})))["data"]
+    assert linked == detail
+    active = data.get("active_version_id", "original")
+    assert detail["active_version_id"] == active and detail["version_count"] == 1
+    assert detail["versions"] == [{"id": active, "style": style, "label": label}]
+    assert detail["markdown"] == "当前正文" and path.read_bytes() == before
+
+
 def test_phone_versions_read_only_and_stale_edit_protected(phone, tmp_path):
+    from app.routers import remote
     from app.services.note_versions import save_version
 
     client, payload = phone
@@ -135,6 +161,9 @@ def test_phone_versions_read_only_and_stale_edit_protected(phone, tmp_path):
     assert [row["label"] for row in detail["versions"]] == ["墨舟课程笔记", "极简速览卡片"]
     assert all(row["markdown"] == "同一正文" for row in detail["versions"])
     assert all(set(row) == {"id", "style", "label", "markdown"} for row in detail["versions"])
+    linked = asyncio.run(remote.dispatch({"method": "GET", "path": f"/api/companion/notes/{key}"}))
+    assert json.loads(linked)["data"]["versions"] == detail["versions"]
+    assert path.read_bytes() == before
     payload.update(task_id=key, revision=detail["revision"], title="函数", topic="", markdown="手机离线修改")
     save_version(path, json.loads(before), select="original")
     assert client.post("/api/companion/sync", json=payload).json()["code"] == 409

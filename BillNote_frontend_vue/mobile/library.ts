@@ -99,6 +99,14 @@ export function deletionPlan(notes: RemoteNoteSummary[], groups: Folder[], selec
 
 const mobileTitleCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
+export function formatMobileEpisodeTitle(raw?: string | null): string {
+  const trimmed = (raw || '').trim()
+  if (!trimmed) return '未命名笔记'
+  const episode = trimmed.match(/(?:^|\s)(p\d+)\s+(.+)$/i)
+  if (episode) return `${episode[1].toUpperCase()} · ${episode[2].trim()}`
+  return trimmed
+}
+
 export function extractMobileEpisodeNumber(note: { video_id?: string | null; title?: string | null }): number | null {
   const vidMatch = /(?:^|_)p0*(\d+)$/i.exec((note.video_id || '').trim())
   if (vidMatch) return Number(vidMatch[1])

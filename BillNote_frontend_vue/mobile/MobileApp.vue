@@ -83,6 +83,7 @@ import {
   deletionPlan,
   fetchLibrary,
   formatBytes,
+  formatMobileEpisodeTitle,
   imageBudget,
   imageLimits,
   incomingNotes,
@@ -1954,7 +1955,7 @@ onBeforeUnmount(() => {
       <h2><LibraryBig />{{ topic && topic !== '__standalone__' ? topic : remoteCurrent ? '电脑笔记' : '本机笔记' }}</h2>
       <button v-for="note in nearby" :key="note.id" :aria-current="(remoteCurrent || current)?.id === note.id"
         :disabled="loadingRemoteNote" @click="'status' in note ? openRemoteNote(note) : show(note.id)">
-        <span>{{ note.title }}</span>
+        <span>{{ formatMobileEpisodeTitle(note.title) }}</span>
         <small>{{ 'status' in note ? pcGroupName(note.group_id) || platformName(note.platform) : note.topic || note.source }}
           <VersionCount :count="note.version_count" />
         </small>
@@ -2218,7 +2219,7 @@ onBeforeUnmount(() => {
                 @click="jumpToEpisode(episodeContext.prev)"
               >
                 <small><ArrowLeft />上一篇</small>
-                <strong>{{ episodeContext.prev ? episodeContext.prev.title : '已是第一篇' }}</strong>
+                <strong>{{ episodeContext.prev ? formatMobileEpisodeTitle(episodeContext.prev.title) : '已是第一篇' }}</strong>
               </button>
               <button
                 type="button"
@@ -2227,7 +2228,7 @@ onBeforeUnmount(() => {
                 @click="jumpToEpisode(episodeContext.next)"
               >
                 <small>下一篇<ArrowRight /></small>
-                <strong>{{ episodeContext.next ? episodeContext.next.title : '已是最后一篇' }}</strong>
+                <strong>{{ episodeContext.next ? formatMobileEpisodeTitle(episodeContext.next.title) : '已是最后一篇' }}</strong>
               </button>
             </div>
           </nav>
@@ -2852,7 +2853,7 @@ onBeforeUnmount(() => {
                 @click="jumpToEpisode(item)"
               >
                 <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
-                <span class="ep-title">{{ item.title }}</span>
+                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title) }}</span>
                 <Check v-if="(remoteCurrent || current)?.id === item.id" />
               </button>
             </div>
@@ -2932,7 +2933,7 @@ onBeforeUnmount(() => {
                 <SquareCheck v-if="rewriteSelectedIds.has(item.id)" />
                 <Square v-else />
                 <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
-                <span class="ep-title">{{ item.title }}</span>
+                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title) }}</span>
               </button>
             </div>
 

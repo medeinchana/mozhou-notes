@@ -267,9 +267,10 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   font-size: 12.5px; color: var(--color-muted); font-weight: 600;
 }
+.ep-nav-meta > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .ep-nav-meta button {
-  display: inline-flex; align-items: center; gap: 5px; color: var(--color-accent);
-  font-size: 12.5px; font-weight: 600; padding: 4px 8px; border-radius: 8px; background: var(--color-accent-soft);
+  flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; color: var(--color-accent);
+  font-size: 12.5px; font-weight: 600; padding: 4px 10px; border-radius: 8px; background: var(--color-accent-soft);
 }
 .phone-app .ep-nav-meta svg { width: 14px; height: 14px; }
 .ep-nav-cards { display: grid; grid-template-columns: 1fr; gap: 10px; }

@@ -251,6 +251,80 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .chat-input-bar input { flex: 1; height: 38px; background: transparent; outline: none; font-size: 14px; }
 .send-btn { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: #124f43; color: #fff9e7; }
 
+/* 连续分集阅读（顶栏选集胶囊 + 底部上一篇/下一篇双卡 + 选集与批量转风格抽屉） */
+.ep-top-row { margin-top: 8px; display: flex; flex-wrap: wrap; gap: 8px; }
+.ep-pill {
+  display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 11px;
+  border-radius: 999px; border: 1px solid var(--color-line); background: var(--color-surface);
+  color: var(--color-accent); font-size: 12.5px; font-weight: 600;
+}
+.phone-app .ep-pill svg { width: 14px; height: 14px; }
+.ep-nav-footer {
+  margin-top: 26px; padding-top: 18px; border-top: 1px dashed var(--color-line);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.ep-nav-meta {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 12.5px; color: var(--color-muted); font-weight: 600;
+}
+.ep-nav-meta button {
+  display: inline-flex; align-items: center; gap: 5px; color: var(--color-accent);
+  font-size: 12.5px; font-weight: 600; padding: 4px 8px; border-radius: 8px; background: var(--color-accent-soft);
+}
+.phone-app .ep-nav-meta svg { width: 14px; height: 14px; }
+.ep-nav-cards { display: grid; grid-template-columns: 1fr; gap: 10px; }
+.ep-nav-card {
+  display: flex; flex-direction: column; gap: 5px; width: 100%; padding: 13px 15px;
+  text-align: left; transition: border-color .15s, background .15s;
+}
+.ep-nav-card small {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+  font-weight: 600; color: var(--color-muted);
+}
+.phone-app .ep-nav-card small svg { width: 14px; height: 14px; }
+.ep-nav-card strong {
+  font-size: 14.5px; line-height: 1.45; color: var(--color-ink);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.ep-nav-card.is-next {
+  border-color: color-mix(in srgb, var(--color-accent) 42%, var(--color-line));
+  background: color-mix(in srgb, var(--color-accent-soft) 55%, var(--color-surface));
+}
+.ep-nav-card.is-next small { color: var(--color-accent); justify-content: flex-end; }
+.ep-nav-card.is-next strong { color: var(--color-accent); text-align: right; }
+@media (min-width: 520px) {
+  .ep-nav-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+.ep-sheet-list, .rewrite-sheet-list {
+  max-height: 36vh; overflow-y: auto; border: 1px solid var(--color-line);
+  border-radius: 12px; background: var(--color-paper); margin: 8px 0;
+}
+.ep-sheet-item, .rewrite-sheet-item {
+  width: 100%; display: flex; align-items: center; gap: 9px; padding: 11px 12px;
+  text-align: left; border-bottom: 1px solid var(--color-line); font-size: 13.5px; color: var(--color-ink);
+}
+.ep-sheet-item:last-child, .rewrite-sheet-item:last-child { border-bottom: 0; }
+.ep-sheet-item[aria-current=true], .rewrite-sheet-item[aria-pressed=true] {
+  background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600;
+}
+.ep-num {
+  flex: none; font-family: monospace; font-size: 11.5px; font-weight: 700;
+  padding: 2px 6px; border-radius: 6px; background: var(--color-surface); color: var(--color-muted);
+}
+.ep-title { flex: 1; min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
+.rewrite-field-label { display: block; margin-top: 6px; font-size: 13px; font-weight: 600; color: var(--color-ink); }
+.rewrite-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+  gap: 8px; padding: 6px 2px; font-size: 13px;
+}
+.rewrite-check-toggle { display: inline-flex; align-items: center; gap: 6px; font-weight: 600; color: var(--color-ink); }
+.rewrite-quick-btns { display: inline-flex; align-items: center; gap: 6px; }
+.rewrite-quick-btns button {
+  padding: 4px 10px; border-radius: 8px; border: 1px solid var(--color-line);
+  background: var(--color-paper); font-size: 12.5px; font-weight: 600; color: var(--color-accent);
+}
+
 .reading figure { margin: 14px 0; background: var(--color-surface); border-radius: 14px; overflow: hidden; }
 .reading figure img { margin: auto; max-height: 65vh; }
 .reading figcaption { padding: 8px; text-align: center; font-size: 13px; }

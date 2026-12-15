@@ -1,6 +1,18 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { fetchLibrary, deletable, deletionPlan, syncAction, imageBudget, incomingNotes, pictureSize } from './library.ts'
+import {
+  fetchLibrary,
+  deletable,
+  deletionPlan,
+  syncAction,
+  imageBudget,
+  incomingNotes,
+  pictureSize,
+  extractMobileEpisodeNumber,
+  remoteEpisodeContext,
+  localEpisodeContext,
+  rewriteCandidatesForScope,
+} from './library.ts'
 import { markdown, readVersion, storedEntry, withPictures } from './notebook.ts'
 import { buildMobileMindmapTree, pairingUri, parsePairingInput } from './companion.ts'
 
@@ -171,4 +183,46 @@ test('仅允许明确选择的空专题被删除，服务器仍须校验该组�
   assert.deepEqual(empty.payload(true), {task_ids:[], delete_groups:{g:[]}})
   assert.throws(() => deletionPlan(notes, group, new Set(), '高数'))
   assert.throws(() => deletionPlan([], group, new Set(), '英语'))
+})
+
+test('手机端连续阅读：专题按课程集数升序并自动跳过未完成任务，未分组按时间升序', () => {
+  assert.equal(extractMobileEpisodeNumber({ video_id: 'BV1xx_p09', title: '随意标题' }), 9)
+  assert.equal(extractMobileEpisodeNumber({ title: '【强化篇】13 差分线布线' }), 13)
+  assert.equal(extractMobileEpisodeNumber({ title: 'P02 原理图基础' }), 2)
+
+  const courseRows = [
+    { id: 'ep13', video_id: 'BV1_p13', title: '【强化篇】13 差分线', group_id: 'pcb', status: 'SUCCESS', created_at: '2026-12-15T10:00:00Z' },
+    { id: 'ep10', video_id: 'BV1_p10', title: '【入门篇】10 覆铜', group_id: 'pcb', status: 'SUMMARIZING', created_at: '2026-12-15T09:00:00Z' },
+    { id: 'ep9', video_id: 'BV1_p9', title: '【入门篇】9 线宽规则', group_id: 'pcb', status: 'SUCCESS', created_at: '2026-12-15T11:00:00Z' },
+    { id: 'ep1', video_id: 'BV1_p1', title: '【入门篇】1 导学', group_id: 'pcb', status: 'SUCCESS', created_at: '2026-12-15T12:00:00Z' },
+    { id: 'ep2', video_id: 'BV1_p2', title: '【入门篇】2 器件', group_id: 'pcb', status: 'FAILED', created_at: '2026-12-15T08:00:00Z' },
+    { id: 'other', video_id: 'BV2_p1', title: '其他课', group_id: 'stm32', status: 'SUCCESS', created_at: '2026-12-15T07:00:00Z' },
+  ]
+  const ctxMid = remoteEpisodeContext(courseRows, { id: 'ep9', group_id: 'pcb' })
+  assert.deepEqual(ctxMid.items.map(n => n.id), ['ep1', 'ep9', 'ep13'])
+  assert.equal(ctxMid.index, 1)
+  assert.equal(ctxMid.prev?.id, 'ep1')
+  assert.equal(ctxMid.next?.id, 'ep13')
+
+  const ungrouped = [
+    { id: 'u2', video_id: 'v2', title: '后看的视频', group_id: null, status: 'SUCCESS', created_at: '2026-12-15T14:00:00Z' },
+    { id: 'u1', video_id: 'v1', title: '先看的视频', group_id: null, status: 'SUCCESS', created_at: '2026-12-15T08:00:00Z' },
+    { id: 'u3', video_id: 'v3', title: '未完成', group_id: null, status: 'PENDING', created_at: '2026-12-15T09:00:00Z' },
+  ]
+  const ctxUngrouped = remoteEpisodeContext([...courseRows, ...ungrouped], { id: 'u1', group_id: null })
+  assert.deepEqual(ctxUngrouped.items.map(n => n.id), ['u1', 'u2'])
+  assert.equal(ctxUngrouped.prev, undefined)
+  assert.equal(ctxUngrouped.next?.id, 'u2')
+
+  const localRows = [
+    { id: 'l3', title: '【进阶】12 布局', topic: 'PCB', updated: 300 },
+    { id: 'l1', title: '【入门】2 封装', topic: 'PCB', updated: 500 },
+    { id: 'l2', title: '随手记', topic: '', updated: 100 },
+  ]
+  const localCtx = localEpisodeContext(localRows, { id: 'l1', topic: 'PCB' })
+  assert.deepEqual(localCtx.items.map(n => n.id), ['l1', 'l3'])
+  assert.equal(localCtx.next?.id, 'l3')
+
+  assert.deepEqual(rewriteCandidatesForScope([...courseRows, ...ungrouped], 'pcb').map(n => n.id), ['ep1', 'ep9', 'ep13'])
+  assert.deepEqual(rewriteCandidatesForScope([...courseRows, ...ungrouped], 'ungrouped').map(n => n.id), ['u1', 'u2'])
 })

@@ -33,8 +33,11 @@ CLI_AGENT_PROVIDER_TYPE = "cli-agent"
 
 DEFAULT_AGY_MODELS: List[str] = [
     "agy-default",
-    "gemini-4-carbon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
     "gemini-4-neon-high",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
     "gemini-4-hydrogen-medium",
     "claude-sonnet-5-5-medium",
     "claude-opus-5-5-medium",
@@ -558,7 +561,7 @@ def _iter_agy_events(
             cmd.extend(["--add-dir", str(tmpdir_path)])
             paths_block = "\n".join(f"- {p}" for p in image_paths)
             prompt = (
-                "请直接使用 read_file（或 view_file）工具并行读取以下本地图片文件（切勿调用任何其他无关工具），观察完整画面内容后立即严格按要求作答：\n"
+                "请在同一轮直接并行调用 read_file（或 view_file）一次性读取以下全部本地图片文件（切勿调用任何其他无关工具，也不要输出中间思考说明），观察完整画面内容后立即严格按要求输出最终结果：\n"
                 f"{paths_block}\n\n"
                 f"{prompt}"
             )
@@ -700,7 +703,7 @@ def _run_agy_sync(
             cmd.extend(["--add-dir", str(tmpdir_path)])
             paths_block = "\n".join(f"- {p}" for p in image_paths)
             prompt = (
-                "请直接使用 read_file（或 view_file）工具并行读取以下本地图片文件（切勿调用任何其他无关工具），观察完整画面内容后立即严格按要求作答：\n"
+                "请在同一轮直接并行调用 read_file（或 view_file）一次性读取以下全部本地图片文件（切勿调用任何其他无关工具，也不要输出中间思考说明），观察完整画面内容后立即严格按要求输出最终结果：\n"
                 f"{paths_block}\n\n"
                 f"{prompt}"
             )

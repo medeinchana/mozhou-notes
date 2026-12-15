@@ -276,3 +276,41 @@ def test_cross_route_retry_enqueues_one_task(monkeypatch):
     req.request_id = companion.uuid.uuid4()
     companion.companion_submit(req, BackgroundTasks())
     assert len(set(calls)) == 2
+
+
+def test_remote_batch_rewrite_pins_desktop_llm_and_supports_status_and_cancel(monkeypatch):
+    from app.routers import companion, library, remote
+
+    captured = {}
+
+    def fake_start(data, tasks):
+        captured["provider_id"] = data.provider_id
+        captured["model_name"] = data.model_name
+        captured["style"] = data.style
+        captured["group_id"] = data.group_id
+        return companion.R.success({"style": data.style, "items": [{"id": "n1", "status": "queued"}]})
+
+    monkeypatch.setattr(companion, "_resolve_default_pc_llm", lambda: ("agy", "gemini-4-neon-high"))
+    monkeypatch.setattr(library, "start_rewrite_batch", fake_start)
+    monkeypatch.setattr(library, "get_rewrite_batch_status", lambda: companion.R.success({"style": "skill", "items": []}))
+    monkeypatch.setattr(library, "cancel_rewrite_batch", lambda: companion.R.success({"cancelled": 2}))
+
+    res_post = json.loads(asyncio.run(remote.dispatch({
+        "method": "POST",
+        "path": "/api/notes/batch-rewrite",
+        "body": {"style": "skill", "group_id": "pcb", "provider_id": "untrusted", "model_name": "untrusted"},
+    })))
+    assert res_post["code"] == 0
+    assert captured == {
+        "provider_id": "agy",
+        "model_name": "gemini-4-neon-high",
+        "style": "skill",
+        "group_id": "pcb",
+    }
+
+    res_get = json.loads(asyncio.run(remote.dispatch({"method": "GET", "path": "/api/notes/batch-rewrite"})))
+    assert res_get["code"] == 0 and res_get["data"]["items"] == []
+
+    res_del = json.loads(asyncio.run(remote.dispatch({"method": "DELETE", "path": "/api/notes/batch-rewrite"})))
+    assert res_del["code"] == 0 and res_del["data"]["cancelled"] == 2
+

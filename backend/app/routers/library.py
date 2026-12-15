@@ -16,7 +16,7 @@ from app.db import library_dao
 from app.enmus.task_status_enums import TaskStatus
 from app.utils.atomic_file import atomic_json
 from app.utils.note_helper import latest_markdown
-from app.services.task_serial_executor import DEFAULT_BATCH_CONCURRENCY, task_serial_executor
+from app.services.task_serial_executor import ConcurrentTaskExecutor, DEFAULT_BATCH_CONCURRENCY, task_serial_executor
 from app.services.note_versions import check_revision, save_version, version_info
 from app.utils.response import ResponseWrapper as R
 from app.utils.task_locks import has_active_analysis, visual_lock
@@ -24,6 +24,16 @@ from app.utils.task_locks import has_active_analysis, visual_lock
 router = APIRouter()
 _visual_batch_lock = threading.Lock()
 _visual_batch: list[dict] = []
+_rewrite_batch_lock = threading.Lock()
+_rewrite_cancel_event = threading.Event()
+_rewrite_executor = ConcurrentTaskExecutor(max_workers=3)
+_rewrite_batch_meta: Dict[str, Any] = {
+    "style": "",
+    "style_label": "",
+    "group_id": None,
+    "group_name": "",
+}
+_rewrite_batch: list[dict] = []
 MAX_VISUAL_BATCH = 200
 
 
@@ -70,6 +80,11 @@ def _reindex_task_safe(task_id: str) -> None:
 def active_visual_tasks() -> set[str]:
     with _visual_batch_lock:
         return {item["id"] for item in _visual_batch if item["status"] in ("queued", "running")}
+
+
+def active_rewrite_tasks() -> set[str]:
+    with _rewrite_batch_lock:
+        return {item["id"] for item in _rewrite_batch if item["status"] in ("queued", "running")}
 
 
 @router.get('/visual_batch')
@@ -306,6 +321,17 @@ class NoteRewriteRequest(BaseModel):
     include_visual: bool = True
     replace_version_id: Optional[str] = None
     revision: Optional[str] = None
+
+
+class NoteBatchRewriteRequest(BaseModel):
+    style: str
+    group_id: Optional[str] = None
+    note_ids: Optional[List[str]] = Field(default=None, max_length=MAX_VISUAL_BATCH)
+    provider_id: Optional[str] = None
+    model_name: Optional[str] = None
+    include_visual: bool = True
+    force_regenerate: bool = False
+    concurrency: int = Field(default=DEFAULT_BATCH_CONCURRENCY, ge=1, le=8)
 
 
 class NoteVersionEdit(BaseModel):
@@ -638,6 +664,220 @@ def list_prepared_notes(limit: int = 50):
         return R.error(msg=str(exc), code=500)
 
 
+def _resolve_target_style(raw_style: str) -> tuple[str, str]:
+    from app.gpt.style_prompts import STYLE_PROMPTS
+    from app.services.note_style_manager import NoteStyleConfigManager
+
+    cleaned = (raw_style or "").strip()
+    if not cleaned:
+        raise ValueError("请选择目标笔记风格")
+    catalog = NoteStyleConfigManager().list_all()
+    for item in catalog.get("all") or []:
+        if item.get("value") == cleaned:
+            label = str(item.get("label") or cleaned).removesuffix("（推荐）")
+            return cleaned, label
+    if cleaned in STYLE_PROMPTS or cleaned == "skill":
+        return cleaned, ("墨舟课程笔记" if cleaned == "skill" else cleaned)
+    raise ValueError("不支持该笔记风格，请刷新后重新选择。")
+
+
+def _snapshot_rewrite_batch() -> Dict[str, Any]:
+    with _rewrite_batch_lock:
+        return {
+            **_rewrite_batch_meta,
+            "items": [item.copy() for item in _rewrite_batch],
+        }
+
+
+@router.get("/notes/batch-rewrite")
+def get_rewrite_batch_status():
+    return R.success(data=_snapshot_rewrite_batch())
+
+
+@router.delete("/notes/batch-rewrite")
+def cancel_rewrite_batch():
+    """取消当前批量转风格队列中尚未开始处理的项目，释放批次锁。"""
+    _rewrite_cancel_event.set()
+    cancelled = 0
+    with _rewrite_batch_lock:
+        for item in _rewrite_batch:
+            if item.get("status") == "queued":
+                item.update(status="skipped", message="已取消转换")
+                cancelled += 1
+        snapshot = {
+            **_rewrite_batch_meta,
+            "items": [it.copy() for it in _rewrite_batch],
+        }
+    return R.success(data={**snapshot, "cancelled": cancelled}, msg="已取消未开始的转换任务")
+
+
+@router.post("/notes/batch-rewrite")
+def start_rewrite_batch(data: NoteBatchRewriteRequest, background_tasks: BackgroundTasks):
+    """按整个文件夹（group_id）或所选笔记列表（note_ids）批量转换笔记风格。"""
+    from app.services.note import rewrite_note_with_style
+
+    try:
+        cleaned_style, style_label = _resolve_target_style(data.style)
+    except ValueError as exc:
+        return R.error(msg=str(exc), code=400)
+
+    raw_group_id = (data.group_id or "").strip() or None
+    group_name = ""
+    if raw_group_id == "ungrouped":
+        group_name = "未分组"
+    elif raw_group_id == "all":
+        group_name = "全部笔记"
+    elif raw_group_id:
+        matched_group = next((g for g in library_dao.list_groups() if g["id"] == raw_group_id), None)
+        if not matched_group:
+            return R.error(msg="找不到该专题文件夹，请刷新后重试。", code=404)
+        group_name = matched_group["name"]
+
+    explicit_ids = (
+        list(dict.fromkeys(str(tid).strip() for tid in data.note_ids if str(tid).strip()))
+        if data.note_ids is not None
+        else None
+    )
+
+    if explicit_ids is not None:
+        if not explicit_ids:
+            return R.error(msg="请至少选择一篇笔记", code=400)
+        if len(explicit_ids) > MAX_VISUAL_BATCH:
+            return R.error(msg=f"单次批量转换最多支持 {MAX_VISUAL_BATCH} 篇笔记", code=400)
+        ordered_ids = explicit_ids
+        metadata = library_dao.get_batch_metadata(ordered_ids)
+    elif raw_group_id:
+        query_group = None if raw_group_id == "all" else raw_group_id
+        fetched: List[Dict[str, Any]] = []
+        page = 1
+        while len(fetched) < MAX_VISUAL_BATCH:
+            page_items, total = library_dao.list_notes(None, query_group, None, page, 200)
+            fetched.extend(page_items)
+            if len(fetched) >= total or not page_items:
+                break
+            page += 1
+        if not fetched:
+            return R.error(msg=f"文件夹「{group_name}」中暂无笔记", code=400)
+        fetched.reverse()
+        trimmed = fetched[:MAX_VISUAL_BATCH]
+        ordered_ids = [row["id"] for row in trimmed]
+        metadata = {row["id"]: row for row in trimmed}
+    else:
+        return R.error(msg="请选择专题文件夹或至少勾选一篇笔记", code=400)
+
+    with _rewrite_batch_lock:
+        if any(item["status"] in ("queued", "running") for item in _rewrite_batch):
+            return R.error(msg="已有一批笔记正在转换风格，请等待当前批次完成。", code=409)
+
+        items: list[dict] = []
+        jobs: list[tuple[dict]] = []
+        for task_id in ordered_ids:
+            note = metadata.get(task_id)
+            item: dict = {
+                "id": task_id,
+                "title": (note or {}).get("title") or task_id,
+                "status": "queued",
+                "style": cleaned_style,
+                "reused": False,
+            }
+            items.append(item)
+            if not note:
+                item.update(status="skipped", message="笔记不存在，已跳过")
+                continue
+            if note.get("status") != TaskStatus.SUCCESS.value:
+                item.update(status="skipped", message="笔记尚未生成完成，已跳过")
+                continue
+            item["message"] = "排队等待转换…"
+            jobs.append((item,))
+
+        if not jobs:
+            return R.error(msg="所选范围内暂无已生成完成的笔记可供转风格。", code=400)
+
+        _rewrite_cancel_event.clear()
+        _rewrite_batch_meta.update(
+            style=cleaned_style,
+            style_label=style_label,
+            group_id=raw_group_id,
+            group_name=group_name,
+        )
+        _rewrite_batch[:] = items
+        snapshot = {
+            **_rewrite_batch_meta,
+            "items": [it.copy() for it in items],
+        }
+
+    def process(item: dict) -> None:
+        task_id = item["id"]
+        with _rewrite_batch_lock:
+            if _rewrite_cancel_event.is_set() or item.get("status") != "queued":
+                if item.get("status") == "queued":
+                    item.update(status="skipped", message="已取消转换")
+                return
+            item.update(status="running", message=f"正在转换为「{style_label}」…")
+        try:
+            note_meta = library_dao.get_note_metadata(task_id)
+            if not note_meta or note_meta.get("status") != TaskStatus.SUCCESS.value:
+                with _rewrite_batch_lock:
+                    item.update(status="skipped", message="笔记尚未生成完成，已跳过")
+                return
+            note_json_path = Path(library_dao.NOTE_OUTPUT_DIR) / f"{task_id}.json"
+            if not note_json_path.is_file():
+                with _rewrite_batch_lock:
+                    item.update(status="failed", message="笔记文件缺失，请先重试生成原任务")
+                return
+
+            with visual_lock(task_id, "versions"):
+                raw_data = json.loads(note_json_path.read_text(encoding="utf-8"))
+                info = version_info(note_json_path, raw_data)
+                existing_ver = next((v for v in info["versions"] if v.get("style") == cleaned_style), None)
+
+                if existing_ver and not data.force_regenerate:
+                    if existing_ver["id"] != info["active_version_id"]:
+                        rewrite_note_with_style(
+                            task_id=task_id,
+                            style=cleaned_style,
+                            include_visual=data.include_visual,
+                        )
+                        done_msg = f"已切换至已有「{style_label}」版本"
+                    else:
+                        done_msg = f"当前已是「{style_label}」版本"
+                    outcome = {"status": "done", "reused": True, "message": done_msg}
+                elif existing_ver and data.force_regenerate:
+                    if existing_ver["id"] != info["active_version_id"]:
+                        info = save_version(note_json_path, raw_data, select=existing_ver["id"])
+                    rewrite_note_with_style(
+                        task_id=task_id,
+                        style=cleaned_style,
+                        provider_id=data.provider_id,
+                        model_name=data.model_name,
+                        include_visual=data.include_visual,
+                        replace_version_id=info["active_version_id"],
+                        revision=info["revision"],
+                    )
+                    outcome = {"status": "done", "reused": False, "message": f"已重新生成「{style_label}」"}
+                else:
+                    rewrite_note_with_style(
+                        task_id=task_id,
+                        style=cleaned_style,
+                        provider_id=data.provider_id,
+                        model_name=data.model_name,
+                        include_visual=data.include_visual,
+                    )
+                    outcome = {"status": "done", "reused": False, "message": f"已生成「{style_label}」"}
+        except ValueError as error:
+            outcome = {"status": "failed", "message": str(error)}
+        except Exception as exc:
+            outcome = {"status": "failed", "message": f"转换失败：{exc}"}
+
+        with _rewrite_batch_lock:
+            item.update(outcome)
+
+    # 使用独立的轻量改写线程池，避免后台有几十集视频下载排队时把风格转换堵在队尾
+    concurrency = max(1, min(data.concurrency, _rewrite_executor.max_workers, len(jobs)))
+    background_tasks.add_task(_rewrite_executor.run_batch, process, jobs, concurrency)
+    return R.success(data=snapshot, msg=f"已提交 {len(jobs)} 篇笔记批量转为「{style_label}」")
+
+
 @router.get("/notes/{task_id}")
 def get_note(task_id: str):
     try:
@@ -666,8 +906,8 @@ def _delete_tasks(data: NoteBatchDeleteRequest, *, single: bool = False):
         selected = set(data.task_ids)
         for members in data.delete_groups.values():
             selected.update(members)
-        if selected & active_visual_tasks() or has_active_analysis(selected):
-            return R.error(msg="所选任务正在配图，请在配图完成后删除。", code=409)
+        if selected & (active_visual_tasks() | active_rewrite_tasks()) or has_active_analysis(selected):
+            return R.error(msg="所选任务正在配图或转换风格，请等待处理完成后再删除。", code=409)
         count = library_dao.delete_notes(data.task_ids, delete_groups=data.delete_groups)
         return R.success(data=None if single else {"deleted": count}, msg="笔记已删除")
     except LookupError as exc:
@@ -692,7 +932,7 @@ def _change_version(task_id: str, version_id: str, action: str, revision: str | 
     note = library_dao.get_note_metadata(task_id)
     if not note:
         return R.error(msg="笔记不存在", code=404)
-    if note["status"] != "SUCCESS" or has_active_analysis({task_id}) or task_id in active_visual_tasks():
+    if note["status"] != "SUCCESS" or has_active_analysis({task_id}) or task_id in (active_visual_tasks() | active_rewrite_tasks()):
         return R.error(msg="请等当前笔记处理完成后再操作。", code=409)
     path = library_dao.NOTE_OUTPUT_DIR / f"{task_id}.json"
     try:

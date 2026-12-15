@@ -928,8 +928,8 @@ def detect_scene_timestamps(
         raise RuntimeError("未找到 ffmpeg，无法检测场景切换。")
     # 长课只快扫编码关键帧。无可用变化时仍有均匀采样和静默段采样。
     interval = max(0.32, duration / 1800)
-    # 在解码前丢弃非关键帧，避免部分 AV1 解码器仍逐帧解码整节课。
-    fast_seek = ["-discard", "nokey"] if duration > 600 else []
+    # 在解码前丢弃非关键帧，避免 2 分钟以上课程视频逐帧软解触发 45s 超时（<=120s 短片仍逐帧扫描）。
+    fast_seek = ["-discard", "nokey"] if duration > 120 else []
     filters = (
         f"setpts=PTS-STARTPTS,select='isnan(prev_selected_t)+gte(t-prev_selected_t,{interval:.4f})',"
         "scale=640:360:flags=fast_bilinear,format=gray,tblend=all_mode=difference,"
@@ -938,7 +938,7 @@ def detect_scene_timestamps(
     try:
         completed = subprocess.run(
             [
-                ffmpeg, "-nostdin", "-loglevel", "error", "-threads", "2", "-filter_threads", "1",
+                ffmpeg, "-nostdin", "-loglevel", "error", "-threads", "4", "-filter_threads", "2",
                 *fast_seek, "-i", str(video_path), "-an", "-sn", "-vf", filters, "-f", "null", "-",
             ],
             check=False,

@@ -51,11 +51,16 @@ def _action(message: dict, tasks: BackgroundTasks) -> bytes:
             if not 1 <= page <= 100000:
                 raise ValueError
             return library.list_notes(page=page, page_size=size, mobile=True).body
+        if path == "/api/notes/batch-rewrite":
+            return library.get_rewrite_batch_status().body
         match = re.fullmatch(r"/api/(?:companion/)?notes/([\w-]{1,128})", path)
-        if match and match[1] != "batch-delete":
+        if match and match[1] not in ("batch-delete", "batch-rewrite"):
             return companion.companion_note(match[1]).body
         if path.startswith(("/static/", "/media/", "/uploads/")):
             return _image(path)
+    if message.get("method") == "DELETE":
+        if path == "/api/notes/batch-rewrite":
+            return library.cancel_rewrite_batch().body
     if message.get("method") == "POST":
         body = message.get("body")
         if not isinstance(body, dict):
@@ -78,6 +83,10 @@ def _action(message: dict, tasks: BackgroundTasks) -> bytes:
                     or any(row.role not in ("user", "assistant") for row in item.history)):
                 raise ValueError
             return chat.ask_question(item).body
+        if path == "/api/notes/batch-rewrite":
+            pid, model = companion._resolve_default_pc_llm()
+            item = library.NoteBatchRewriteRequest.model_validate({**body, "provider_id": pid, "model_name": model})
+            return library.start_rewrite_batch(item, tasks).body
     return R.error("这项操作仅在电脑或局域网中可用。", code=403).body
 
 

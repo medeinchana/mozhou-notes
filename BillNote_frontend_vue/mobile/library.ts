@@ -96,3 +96,117 @@ export function deletionPlan(notes: RemoteNoteSummary[], groups: Folder[], selec
     },
   }
 }
+
+const mobileTitleCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+export function extractMobileEpisodeNumber(note: { video_id?: string | null; title?: string | null }): number | null {
+  const vidMatch = /(?:^|_)p0*(\d+)$/i.exec((note.video_id || '').trim())
+  if (vidMatch) return Number(vidMatch[1])
+  const title = note.title || ''
+  const pMatch = /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(title)
+  if (pMatch) return Number(pMatch[1])
+  const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(title)
+  if (leadMatch) return Number(leadMatch[1])
+  return null
+}
+
+function parseMobileTime(raw?: string | number | null): number {
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0
+  if (!raw) return 0
+  const ts = Date.parse(raw)
+  return Number.isNaN(ts) ? 0 : ts
+}
+
+function compareMobileCourseItems(
+  a: { id: string; title?: string | null; video_id?: string | null; ts: number },
+  b: { id: string; title?: string | null; video_id?: string | null; ts: number },
+  grouped: boolean,
+): number {
+  if (grouped) {
+    const epA = extractMobileEpisodeNumber(a)
+    const epB = extractMobileEpisodeNumber(b)
+    if (epA !== null && epB !== null && epA !== epB) return epA - epB
+    const byTitle = mobileTitleCollator.compare(a.title || '', b.title || '')
+    if (byTitle !== 0) return byTitle
+    if (a.ts !== b.ts) return a.ts - b.ts
+    return a.id.localeCompare(b.id)
+  }
+  if (a.ts !== b.ts) return a.ts - b.ts
+  const byTitle = mobileTitleCollator.compare(a.title || '', b.title || '')
+  if (byTitle !== 0) return byTitle
+  return a.id.localeCompare(b.id)
+}
+
+export interface EpisodeNeighbors<T> {
+  items: T[]
+  index: number
+  prev?: T
+  next?: T
+}
+
+export function remoteEpisodeContext(
+  notes: RemoteNoteSummary[],
+  current?: Pick<RemoteNoteSummary, 'id' | 'group_id'> | null,
+): EpisodeNeighbors<RemoteNoteSummary> {
+  if (!current) return { items: [], index: -1 }
+  const grouped = Boolean(current.group_id)
+  const items = notes
+    .filter(n => n.status === 'SUCCESS' && (grouped ? n.group_id === current.group_id : !n.group_id))
+    .slice()
+    .sort((a, b) =>
+      compareMobileCourseItems(
+        { id: a.id, title: a.title, video_id: a.video_id, ts: parseMobileTime(a.created_at || a.updated_at) },
+        { id: b.id, title: b.title, video_id: b.video_id, ts: parseMobileTime(b.created_at || b.updated_at) },
+        grouped,
+      ),
+    )
+  const index = items.findIndex(n => n.id === current.id)
+  if (index < 0 || items.length <= 1) return { items, index }
+  return {
+    items,
+    index,
+    prev: index > 0 ? items[index - 1] : undefined,
+    next: index + 1 < items.length ? items[index + 1] : undefined,
+  }
+}
+
+export function localEpisodeContext(
+  notes: Summary[],
+  current?: Pick<Summary, 'id' | 'topic'> | null,
+): EpisodeNeighbors<Summary> {
+  if (!current) return { items: [], index: -1 }
+  const topic = (current.topic || '').trim()
+  const grouped = Boolean(topic)
+  const items = notes
+    .filter(n => (grouped ? (n.topic || '').trim() === topic : !(n.topic || '').trim()))
+    .slice()
+    .sort((a, b) =>
+      compareMobileCourseItems(
+        { id: a.id, title: a.title, ts: parseMobileTime(a.updated) },
+        { id: b.id, title: b.title, ts: parseMobileTime(b.updated) },
+        grouped,
+      ),
+    )
+  const index = items.findIndex(n => n.id === current.id)
+  if (index < 0 || items.length <= 1) return { items, index }
+  return {
+    items,
+    index,
+    prev: index > 0 ? items[index - 1] : undefined,
+    next: index + 1 < items.length ? items[index + 1] : undefined,
+  }
+}
+
+export function rewriteCandidatesForScope(
+  notes: RemoteNoteSummary[],
+  scopeGroupId: string,
+): RemoteNoteSummary[] {
+  const ready = notes.filter(n => n.status === 'SUCCESS')
+  if (!scopeGroupId || scopeGroupId === 'all') {
+    return ready
+  }
+  if (scopeGroupId === 'ungrouped') {
+    return remoteEpisodeContext(ready, { id: '', group_id: null }).items
+  }
+  return remoteEpisodeContext(ready, { id: '', group_id: scopeGroupId }).items
+}

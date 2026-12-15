@@ -9,7 +9,7 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.1">下载 Windows 1.4.1</a> ·
-  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.1/Mozhou-Android-1.4.1.apk">下载 Android 1.4.1</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.2/Mozhou-Android-1.4.2.apk">下载 Android 1.4.2</a> ·
   <a href="docs/sample-note.md">看一篇示例</a> ·
   <a href="#笔记风格">笔记风格</a> ·
   <a href="#手机和平板">手机和平板</a> ·
@@ -87,7 +87,7 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 ## 笔记风格
 
-墨舟内置 **13 种风格**。在电脑端打开一篇笔记，点击「笔记版本」，选择新风格并点「生成新版本」。同一节课可以保留「墨舟课程笔记」「深度精读」和「极简速览卡片」。切换已保存的版本无需再次调用模型，笔记库中仍只占一条记录。[查看版本管理说明](docs/guide.md#整理同一份资料的不同版本)
+墨舟内置 **13 种风格**。在电脑端打开一篇笔记，点击「笔记版本」，选择新风格并点「生成新版本」；也可以在笔记库按整个专题文件夹或勾选范围「批量转风格」。同一节课可以保留「墨舟课程笔记」「深度精读」和「极简速览卡片」。切换已保存的版本无需再次调用模型，笔记库中仍只占一条记录。[查看版本管理说明](docs/guide.md#整理同一份资料的不同版本)
 
 | 想完成的事 | 可选风格 |
 | --- | --- |
@@ -100,16 +100,16 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 ## 整理好之后
 
-- **回到原文**　按专题或关键词找笔记，阅读代码块、公式和配图。视频笔记可以结合时间标记回看对应讲解。
+- **回到原文与连续阅读**　按专题或关键词找笔记，阅读代码块、公式和配图；读完当前一集可在文末直接点「下一篇」或从顶部选集目录跳转，自动按课程集数排序并跳过未完成任务。视频笔记可以结合时间标记回看对应讲解。
 - **带着问题复习**　从思维导图看全局，再围绕当前笔记提问。问答可检索相关段落、核对转写，长笔记支持按章节关键词定位或分段读取。
 - **保留自己的副本**　导出 Markdown、打印或保存为 PDF。使用 Obsidian 时，可以把正文、属性和配图一起写入本地仓库，也可以按专题批量导出。
 - **管理任务**　支持单条、跨页批量和整文件夹删除。电脑端删除任务会一起删除对应笔记、转写和任务缓存，操作无法撤销。请先核对确认框中的范围。[查看删除与备份说明](docs/guide.md#任务与备份)
 
 ## 手机和平板
 
-[**下载 Android 1.4.1 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.1/Mozhou-Android-1.4.1.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.1) · Android 8.0 及以上，手机和平板通用。
+[**下载 Android 1.4.2 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.2/Mozhou-Android-1.4.2.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.2) · Android 8.0 及以上，手机和平板通用。
 
-看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。平板横屏时可以在左侧切换笔记，右侧阅读正文。
+看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。阅读课程专题时，手机和平板支持顶部选集抽屉与文末「上一篇 / 下一篇」连续跳转，连接电脑时还能按专题文件夹一键批量转风格。平板横屏时可以在左侧切换笔记，右侧阅读正文。
 
 **在手机上切换笔记版本**　首页和笔记库会标出多版本笔记。打开一篇笔记，在标题下方点选「墨舟课程笔记」或「深度精读」等已保存的风格。正文、思维导图和单篇导出会跟着切换。离线保存后也能切换，整个过程不会调用模型或改变电脑当前版本。
 

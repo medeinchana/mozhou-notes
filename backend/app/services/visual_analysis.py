@@ -44,8 +44,8 @@ MAX_FRAMES = 40
 SHEETS_PER_BATCH = 2
 MAX_DETAIL_FRAMES = 8
 # 多个笔记任务共用，避免每个任务各自启动一组解码器和视觉请求。
-_SCOUT_SLOTS = threading.BoundedSemaphore(2)
-_VISION_SLOTS = threading.BoundedSemaphore(4)
+_SCOUT_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("MOZHOU_SCOUT_SLOTS", "2"))))
+_VISION_SLOTS = threading.BoundedSemaphore(max(1, int(os.getenv("MOZHOU_VISION_SLOTS", "4"))))
 
 JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 BEARER_RE = re.compile(r"(?i)(Bearer\s+)[^\s\"',;]+")
@@ -333,6 +333,12 @@ def _render(
 # 通用 JSON 解析与数据 URL 工具
 # ---------------------------------------------------------------------------
 
+def _image_ref(path: Path, model: str = "", *, prefer_local: bool = False) -> str:
+    if prefer_local and path.is_file():
+        return str(path.resolve())
+    return _data_url(path, model)
+
+
 def _data_url(path: Path, model: str = "") -> str:
     if model == LONGCAT_DEFAULT_MODEL:
         # LongCat 的单图上限是 5,242,880 像素。只缩放超限图，不改本地原帧。
@@ -582,17 +588,18 @@ def _parse_sheet_notes(
     return parsed
 
 
-def _read_sheet_batch(batch, model_name, make_client, build_prompt):
+def _read_sheet_batch(batch, model_name, make_client, build_prompt, *, cli_kind: Optional[str] = None):
     frames = [frame for sheet in batch for frame in sheet["frames"]]
     content = [{"type": "text", "text": build_prompt(batch)}]
+    prefer_local = bool(cli_kind)
     for sheet in batch:
-        content.append({"type": "image_url", "image_url": {"url": _data_url(Path(sheet["path"]), model_name), "detail": "high"}})
+        content.append({"type": "image_url", "image_url": {"url": _image_ref(Path(sheet["path"]), model_name, prefer_local=prefer_local), "detail": "high"}})
     try:
         reply = _call_vision_chat(make_client(), model_name, content)
         return _parse_sheet_notes(reply, frames, frames, model_name)
     except _TruncatedVisionReply:
         if len(batch) > 1:
-            return [n for sheet in batch for n in _read_sheet_batch([sheet], model_name, make_client, build_prompt)]
+            return [n for sheet in batch for n in _read_sheet_batch([sheet], model_name, make_client, build_prompt, cli_kind=cli_kind)]
 
     # 单张拼图仍超长时只裁出原拼图的有效格，不额外上传原片。每格最多再读一次。
     notes = []
@@ -647,13 +654,15 @@ def _keyframe_progress(directory: Path, message: str) -> None:
 
 
 def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], directory: Path,
-                    model_name: str, make_client: Any, *, targets=None) -> List[Dict[str, Any]]:
+                    model_name: str, make_client: Any, *, targets=None, cli_kind: Optional[str] = None) -> List[Dict[str, Any]]:
     budget = targets is not None
     frames = targets[:visual_ocr.MAX_REVIEW_REQUESTS * 2] if budget else _detail_frames(scout["frames"], notes)
     stats = scout["stats"]
     stats.update(detail_requested=len(frames), detail_reviewed=0)
     if not frames:
         return notes
+
+    prefer_local = bool(cli_kind) and not budget
 
     # 复核只接受本批次的原始编号，不能用另一版本的输出覆盖当前代码。
     def _review_batch(batch):
@@ -673,7 +682,7 @@ def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], director
             for frame in batch:
                 content.append({
                     "type": "image_url",
-                    "image_url": {"url": _data_url(Path(frame["path"]), model_name), "detail": "high"},
+                    "image_url": {"url": _image_ref(Path(frame["path"]), model_name, prefer_local=prefer_local), "detail": "high"},
                 })
             if budget:
                 # 每批只发一次，跳过兼容性重试、SDK 重试及超长拆分。
@@ -690,14 +699,16 @@ def _review_details(scout: Dict[str, Any], notes: List[Dict[str, Any]], director
             logger.warning("原帧复核未完成，保留初读并标记待核对（%s）", type(exc).__name__)
             return {}
 
-    # 两批并行，统一在调用线程合并结果、写进度，避免慢批次阻塞进度或覆盖新状态。
-    batches = [frames[i:i + 2] for i in range(0, len(frames), 2)]
+    # CLI Agent 上下文充裕但单次进程冷启动成本高，合并为每批 4 帧单轮并发复核；普通 API 保持每批 2 帧。
+    review_step = 4 if (cli_kind and not budget) else 2
+    batches = [frames[i:i + review_step] for i in range(0, len(frames), review_step)]
     if budget:
         stats["review_requests"] = len(batches)
     reviewed = {}
     processed = 0
     _keyframe_progress(directory, f"正在核对高清画面（已处理 0/{len(frames)} 帧）")
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    review_workers = max(1, min(len(batches), 3 if cli_kind else 2))
+    with ThreadPoolExecutor(max_workers=review_workers) as pool:
         pending = {pool.submit(_review_batch, batch): len(batch) for batch in batches}
         for future in as_completed(pending):
             reviewed.update(future.result())
@@ -735,7 +746,7 @@ def _run_keyframes_mode(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     with _SCOUT_SLOTS:
         scout = visual_scout.scout_video(
-            video, directory, workers=4, course_detail=course_detail, segments=segments,
+            video, directory, workers=6, course_detail=course_detail, segments=segments,
             make_sheets=endpoint.get("keyframe_strategy") != "budget",
         )
     # 仅复用完全相同的帧和视觉服务。观察记录使用相对路径，正文仍按本次任务重新排版。
@@ -781,7 +792,7 @@ def _read_frames(scout, directory, endpoint, course_detail):
 
     model_name = endpoint["model_name"]
     cli_kind = resolve_cli_kind(endpoint)
-    batch_size = SHEETS_PER_BATCH if course_detail else (4 if cli_kind else 3)
+    batch_size = (4 if cli_kind else SHEETS_PER_BATCH) if course_detail else (5 if cli_kind else 3)
     batches = [sheets[offset : offset + batch_size] for offset in range(0, len(sheets), batch_size)]
 
     def _make_client():
@@ -811,14 +822,14 @@ def _read_frames(scout, directory, endpoint, course_detail):
 
     def _analyze_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         nonlocal completed_sheets
-        batch_notes = _read_sheet_batch(batch, model_name, _make_client, _build_contact_sheet_prompt)
+        batch_notes = _read_sheet_batch(batch, model_name, _make_client, _build_contact_sheet_prompt, cli_kind=cli_kind)
         with progress_lock:
             completed_sheets += len(batch)
             _keyframe_progress(directory, f"正在识别关键画面拼图（已完成 {completed_sheets}/{len(sheets)} 张）")
         return batch_notes
 
     all_notes: List[Dict[str, Any]] = []
-    workers = min(len(batches), 2 if cli_kind else 3)
+    workers = min(len(batches), 3)
     if workers <= 1:
         for batch in batches:
             all_notes.extend(_analyze_batch(batch))
@@ -828,7 +839,7 @@ def _read_frames(scout, directory, endpoint, course_detail):
             for fut in futures:
                 all_notes.extend(fut.result())
 
-    all_notes = _review_details(scout, all_notes, directory, model_name, _make_client)
+    all_notes = _review_details(scout, all_notes, directory, model_name, _make_client, cli_kind=cli_kind)
     if not any(n.get(k) for n in all_notes for k in ("screen_text", "visible_facts", "actions", "shot_notes")):
         raise ValueError("视觉模型未提取出任何有效的画面观察记录。")
     all_notes.sort(key=lambda n: (n["timestamp_ms"], n["frame_id"]))
@@ -1130,7 +1141,7 @@ def run_reserved_gallery(
         all_frames = scout["frames"]
 
         cli_kind = resolve_cli_kind(endpoint)
-        batch_size = 3 if cli_kind else 2
+        batch_size = 4 if cli_kind else 2
         batches = [sheets[offset : offset + batch_size] for offset in range(0, len(sheets), batch_size)]
 
         def _make_client():
@@ -1144,11 +1155,12 @@ def run_reserved_gallery(
             )
 
         all_notes: List[Dict[str, Any]] = []
-        workers = min(len(batches), 2 if cli_kind else 3)
+        workers = min(len(batches), 3)
 
         def _analyze_batch(batch: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             return _read_sheet_batch(batch, active_model, _make_client,
-                                     lambda group: _build_gallery_sheet_prompt(group, caption=caption))
+                                     lambda group: _build_gallery_sheet_prompt(group, caption=caption),
+                                     cli_kind=cli_kind)
 
         if workers <= 1:
             for b in batches:
@@ -1159,7 +1171,7 @@ def run_reserved_gallery(
                 for fut in futures:
                     all_notes.extend(fut.result())
 
-        all_notes = _review_details(scout, all_notes, directory, active_model, _make_client)
+        all_notes = _review_details(scout, all_notes, directory, active_model, _make_client, cli_kind=cli_kind)
         all_notes.sort(key=lambda n: (n["timestamp_ms"], n["frame_id"]))
         _write_jsonl(directory / "visual_notes.jsonl", all_notes)
         markdown = _render_gallery_markdown(all_notes, directory, task_id, model_name=active_model)

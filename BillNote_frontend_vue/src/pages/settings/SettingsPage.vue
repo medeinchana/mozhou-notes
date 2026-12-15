@@ -831,7 +831,7 @@ async function removeModel(model: ApiModel) {
                 <img src="/brand/mozhou.svg" alt="" class="w-16 shrink-0 rounded-[18px] shadow-sm sm:w-20" />
                 <div>
                   <h3 class="font-serif !text-[26px] leading-none font-bold tracking-[0.04em] text-ink sm:!text-[36px]">墨舟笔记</h3>
-                  <p class="mt-2.5 font-mono text-[14px] text-muted">Windows 1.4.1 · Android 1.4.0</p>
+                  <p class="mt-2.5 font-mono text-[14px] text-muted">Windows 1.4.2 · Android 1.4.2</p>
                 </div>
               </div>
 

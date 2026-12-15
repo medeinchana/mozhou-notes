@@ -20,17 +20,30 @@ import {
   Search,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-vue-next'
 import { canDeleteTask, useLibraryStore, type NoteSummary } from '@/stores/library'
 import { topicCoverStyle } from '@/utils/topicCover'
 import {
   api,
+  type ApiCustomNoteStyle,
+  type ApiNoteStyleOption,
   type ApiObsidianExportResult,
   type ApiObsidianStatus,
+  type ApiRewriteBatchStatus,
   type ApiVisualConfig,
   type VisualBatchItem,
 } from '@/services/api'
+import { FALLBACK_BUILTIN_NOTE_STYLES } from '@/utils/noteStyles'
+import {
+  formatModelSelectionKey,
+  loadUsableModelGroups,
+  namedModelGroups,
+  parseModelSelectionKey,
+  resolveDefaultModel,
+  type ModelOptionGroup,
+} from '@/utils/modelPicker'
 import { openObsidianUri } from '@/utils/obsidian'
 import { currentTheme } from '@/design/themes'
 import PaginationBar from '@/components/common/PaginationBar.vue'
@@ -229,10 +242,298 @@ async function openBatchModal() {
   }
 }
 
+// 批量转风格弹窗与后台进度状态
+const rewriteDialog = ref<HTMLDialogElement>()
+const rewriteModalOpen = ref(false)
+const rewriteTargetScope = ref<string>('all') // group.id | 'ungrouped' | 'all'
+const rewriteSelectedIds = ref<string[]>([])
+const rewriteStyle = ref<string>('exam_sprint')
+const rewriteIncludeVisual = ref(true)
+const rewriteForceRegenerate = ref(false)
+const rewriteBuiltinStyles = ref<ApiNoteStyleOption[]>([...FALLBACK_BUILTIN_NOTE_STYLES])
+const rewriteCustomStyles = ref<ApiCustomNoteStyle[]>([])
+const rewriteStylesLoaded = ref(false)
+const rewriteModelGroups = ref<ModelOptionGroup[]>([])
+const rewriteModelsLoading = ref(false)
+const rewriteModelKey = ref('')
+const rewriteModalError = ref('')
+const submittingRewriteBatch = ref(false)
+const rewriteBatchDismissed = ref(false)
+const rewriteBatch = ref<ApiRewriteBatchStatus>({
+  style: '',
+  style_label: '',
+  group_id: null,
+  group_name: '',
+  items: [],
+})
+let rewriteBatchVersion = 0
+
+const activeRewriteBatch = computed(() =>
+  rewriteBatch.value.items.some(item => item.status === 'queued' || item.status === 'running'),
+)
+const rewriteBatchLabels: Record<string, string> = {
+  queued: '排队中',
+  running: '转换中',
+  done: '已完成',
+  failed: '失败',
+  skipped: '已跳过',
+}
+
+const allRewriteStyleOptions = computed<ApiNoteStyleOption[]>(() => [
+  ...rewriteBuiltinStyles.value,
+  ...rewriteCustomStyles.value,
+])
+
+const selectedRewriteStyleInfo = computed(() => {
+  const found = allRewriteStyleOptions.value.find(item => item.value === rewriteStyle.value)
+  return {
+    label: (found?.label || rewriteStyle.value).replace('（推荐）', ''),
+    description: found?.description || '',
+  }
+})
+
+const displayRewriteModelGroups = computed(() => {
+  const named = namedModelGroups(rewriteModelGroups.value)
+  return named.length ? named : rewriteModelGroups.value
+})
+
+const rewriteFolderOptions = computed(() => {
+  const groups = library.sortedGroups.map(g => {
+    const allInGroup = library.notesOfGroup(g.id)
+    const doneCount = allInGroup.filter(n => n.status === 'done').length
+    return {
+      id: g.id,
+      name: g.name,
+      doneCount,
+      totalCount: allInGroup.length,
+      pendingCount: Math.max(0, allInGroup.length - doneCount),
+    }
+  })
+  const ungroupedDone = library.ungrouped.filter(n => n.status === 'done').length
+  const allDone = library.notes.filter(n => n.status === 'done').length
+  return {
+    groups,
+    ungrouped: {
+      id: 'ungrouped',
+      name: '未分组单条笔记',
+      doneCount: ungroupedDone,
+      totalCount: library.ungrouped.length,
+      pendingCount: Math.max(0, library.ungrouped.length - ungroupedDone),
+    },
+    all: {
+      id: 'all',
+      name: '全部笔记',
+      doneCount: allDone,
+      totalCount: library.notes.length,
+      pendingCount: Math.max(0, library.notes.length - allDone),
+    },
+  }
+})
+
+const rewriteScopeNotes = computed<NoteSummary[]>(() => {
+  const scope = rewriteTargetScope.value
+  let list: NoteSummary[]
+  if (scope === 'all') {
+    list = [...library.notes]
+  } else if (scope === 'ungrouped') {
+    list = [...library.ungrouped]
+  } else {
+    list = [...library.notesOfGroup(scope)]
+  }
+  return list
+})
+
+const rewriteScopeCompletedNotes = computed<NoteSummary[]>(() =>
+  rewriteScopeNotes.value
+    .filter(n => n.status === 'done')
+    .slice(0, visualBatchLimit.value),
+)
+
+const rewriteScopeUnfinishedCount = computed(() =>
+  Math.max(0, rewriteScopeNotes.value.filter(n => n.status !== 'done').length),
+)
+
+const allRewriteScopeSelected = computed(
+  () =>
+    rewriteScopeCompletedNotes.value.length > 0 &&
+    rewriteScopeCompletedNotes.value.every(n => rewriteSelectedIds.value.includes(n.id)),
+)
+
+function selectRewriteScope(scopeId: string) {
+  rewriteTargetScope.value = scopeId
+  rewriteSelectedIds.value = rewriteScopeCompletedNotes.value.map(n => n.id)
+  rewriteModalError.value = ''
+}
+
+function toggleSelectAllRewriteScope() {
+  if (allRewriteScopeSelected.value) {
+    rewriteSelectedIds.value = []
+  } else {
+    rewriteSelectedIds.value = rewriteScopeCompletedNotes.value.map(n => n.id)
+  }
+}
+
+async function loadRewriteBatchMeta() {
+  if (!rewriteStylesLoaded.value) {
+    try {
+      const data = await api.getNoteStyles()
+      if (Array.isArray(data.builtin) && data.builtin.length) {
+        rewriteBuiltinStyles.value = data.builtin
+      }
+      rewriteCustomStyles.value = Array.isArray(data.custom) ? data.custom : []
+      if (
+        data.default_style &&
+        !allRewriteStyleOptions.value.some(item => item.value === rewriteStyle.value)
+      ) {
+        rewriteStyle.value = data.default_style
+      }
+      rewriteStylesLoaded.value = true
+    } catch {
+      // 保留内置风格兜底
+    }
+  }
+  if (!rewriteModelGroups.value.length && !rewriteModelsLoading.value) {
+    rewriteModelsLoading.value = true
+    try {
+      const groups = await loadUsableModelGroups()
+      rewriteModelGroups.value = groups
+      const displayGroups = namedModelGroups(groups)
+      const pool = displayGroups.length ? displayGroups : groups
+      const hasCurrent = pool.some(g => g.models.some(m => m.value === rewriteModelKey.value))
+      if (!hasCurrent) {
+        const resolved = await resolveDefaultModel(groups).catch(() => null)
+        const candidate = resolved
+          ? formatModelSelectionKey(resolved.provider.id, resolved.modelName)
+          : ''
+        rewriteModelKey.value =
+          candidate && pool.some(g => g.models.some(m => m.value === candidate))
+            ? candidate
+            : (pool[0]?.models[0]?.value ?? '')
+      }
+    } catch {
+      // 保留后端默认模型兜底
+    } finally {
+      rewriteModelsLoading.value = false
+    }
+  }
+}
+
+async function openRewriteBatchModal(presetGroupId?: string) {
+  rewriteModalError.value = ''
+  let initialScope = 'all'
+  if (presetGroupId) {
+    initialScope = presetGroupId
+  } else if (inTopic.value && currentGroup.value?.id) {
+    initialScope = currentGroup.value.id
+  } else if (statusFilter.value === 'standalone') {
+    initialScope = 'ungrouped'
+  }
+  selectRewriteScope(initialScope)
+  rewriteModalOpen.value = true
+  void loadRewriteBatchMeta()
+  await nextTick()
+  rewriteDialog.value?.showModal()
+}
+
+function selectAllRewriteScope() {
+  rewriteSelectedIds.value = rewriteScopeCompletedNotes.value.map(n => n.id)
+}
+
+function invertRewriteScope() {
+  const current = new Set(rewriteSelectedIds.value)
+  rewriteSelectedIds.value = rewriteScopeCompletedNotes.value
+    .filter(n => !current.has(n.id))
+    .map(n => n.id)
+}
+
+function clearRewriteScope() {
+  rewriteSelectedIds.value = []
+}
+
+async function refreshRewriteBatch() {
+  if (submittingRewriteBatch.value) return
+  const wasActive = activeRewriteBatch.value
+  const version = rewriteBatchVersion
+  try {
+    const state = await api.getRewriteBatch()
+    if (version === rewriteBatchVersion) {
+      rewriteBatch.value = state
+      if (state.items.some(it => it.status === 'queued' || it.status === 'running')) {
+        rewriteBatchDismissed.value = false
+      }
+      if (wasActive && !state.items.some(it => it.status === 'queued' || it.status === 'running')) {
+        void library.load()
+      }
+    }
+  } catch {
+    // 轮询偶发失败静默忽略
+  }
+}
+
+async function submitRewriteBatch(overrideIds?: string[]) {
+  const ids = overrideIds ?? rewriteSelectedIds.value
+  if (!ids.length || submittingRewriteBatch.value || activeRewriteBatch.value) return
+  if (!rewriteStyle.value.trim()) {
+    rewriteModalError.value = '请选择目标笔记风格'
+    return
+  }
+  rewriteBatchVersion++
+  submittingRewriteBatch.value = true
+  rewriteModalError.value = ''
+  try {
+    const parsedModel = parseModelSelectionKey(rewriteModelKey.value)
+    const isFullFolder =
+      !overrideIds &&
+      rewriteTargetScope.value !== 'all' &&
+      allRewriteScopeSelected.value
+    const res = await api.startRewriteBatch({
+      style: rewriteStyle.value,
+      group_id: isFullFolder || rewriteTargetScope.value !== 'all' ? rewriteTargetScope.value : null,
+      // 当整夹全选且为具体文件夹时直接按文件夹提交，自动包含该文件夹全部已完成篇目并记录文件夹名
+      ...(isFullFolder ? {} : { note_ids: ids }),
+      ...(parsedModel ? { provider_id: parsedModel.providerId, model_name: parsedModel.modelName } : {}),
+      include_visual: rewriteIncludeVisual.value,
+      force_regenerate: rewriteForceRegenerate.value,
+    })
+    rewriteBatch.value = res
+    rewriteBatchDismissed.value = false
+    rewriteDialog.value?.close()
+    if (!res.items.some(it => it.status === 'queued' || it.status === 'running')) {
+      void library.load()
+    }
+  } catch (cause) {
+    rewriteModalError.value = cause instanceof Error ? cause.message : String(cause)
+  } finally {
+    submittingRewriteBatch.value = false
+  }
+}
+
+function retryFailedRewriteBatch() {
+  const failedIds = rewriteBatch.value.items.filter(it => it.status === 'failed').map(it => it.id)
+  if (!failedIds.length) return
+  if (rewriteBatch.value.style) {
+    rewriteStyle.value = rewriteBatch.value.style
+  }
+  void submitRewriteBatch(failedIds)
+}
+
+async function cancelQueuedRewriteBatch() {
+  try {
+    const res = await api.cancelRewriteBatch()
+    rewriteBatch.value = res
+  } catch {
+    // 忽略取消异常
+  }
+}
+
 onMounted(() => {
   void library.load()
   void refreshBatch()
-  timer = window.setInterval(() => { if (activeBatch.value) void refreshBatch() }, 3000)
+  void refreshRewriteBatch()
+  timer = window.setInterval(() => {
+    if (activeBatch.value) void refreshBatch()
+    if (activeRewriteBatch.value) void refreshRewriteBatch()
+  }, 2500)
 })
 onUnmounted(() => window.clearInterval(timer))
 
@@ -431,6 +732,18 @@ function statusLabel(status: NoteSummary['status']): string {
           <button
             type="button"
             class="collection-action"
+            aria-label="批量转风格"
+            title="按整个专题文件夹或多选笔记批量转换笔记风格"
+            aria-haspopup="dialog"
+            @click="openRewriteBatchModal()"
+          >
+            <Wand2 :size="14.5" class="text-accent" />
+            <span>批量转风格</span>
+          </button>
+
+          <button
+            type="button"
+            class="collection-action"
             aria-label="批量配图"
             title="批量配图"
             aria-haspopup="dialog"
@@ -555,6 +868,72 @@ function statusLabel(status: NoteSummary['status']): string {
         <button type="button" class="text-muted hover:text-ink" aria-label="关闭提示" @click="obsidianBanner = null">
           <X :size="13.5" />
         </button>
+      </section>
+
+      <!-- 后台正在执行或刚完成的批量转风格进度条 -->
+      <section
+        v-if="rewriteBatch.items.length && !rewriteBatchDismissed"
+        class="mt-4 rounded-xl border border-line bg-surface p-3.5 text-xs space-y-2"
+      >
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <p role="status" class="flex flex-wrap items-center gap-1.5 font-medium text-ink-2">
+            <LoaderCircle v-if="activeRewriteBatch" :size="13.5" class="animate-spin text-accent" />
+            <Wand2 v-else :size="13.5" class="text-accent" />
+            <span>
+              批量转风格<template v-if="rewriteBatch.group_name">（{{ rewriteBatch.group_name }}）</template>
+              → <strong class="text-accent">{{ rewriteBatch.style_label || rewriteBatch.style }}</strong>：
+              {{ rewriteBatch.items.filter(item => item.status !== 'queued' && item.status !== 'running').length }} / {{ rewriteBatch.items.length }} 已处理
+            </span>
+          </p>
+          <div class="flex items-center gap-3">
+            <button
+              v-if="rewriteBatch.items.some(item => item.status === 'queued')"
+              type="button"
+              class="font-medium text-muted hover:text-red-600 hover:underline"
+              @click="cancelQueuedRewriteBatch"
+            >
+              取消排队项
+            </button>
+            <button
+              v-if="!activeRewriteBatch && rewriteBatch.items.some(item => item.status === 'failed')"
+              type="button"
+              class="font-medium text-accent hover:underline disabled:opacity-50"
+              :disabled="submittingRewriteBatch"
+              @click="retryFailedRewriteBatch"
+            >
+              重试失败项
+            </button>
+            <button
+              v-if="!activeRewriteBatch"
+              type="button"
+              class="text-muted hover:text-ink"
+              aria-label="关闭转风格进度条"
+              @click="rewriteBatchDismissed = true"
+            >
+              <X :size="14" />
+            </button>
+          </div>
+        </div>
+        <ul class="flex max-h-[132px] flex-wrap gap-2 overflow-y-auto">
+          <li
+            v-for="item in rewriteBatch.items"
+            :key="item.id"
+            class="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-paper px-2.5 py-1 wrap-anywhere"
+            :title="item.message || ''"
+          >
+            <RouterLink
+              v-if="item.status === 'done'"
+              :to="{ path: '/notes/' + item.id }"
+              class="font-medium text-accent underline"
+            >
+              {{ item.title }}
+            </RouterLink>
+            <span v-else class="text-ink-2">{{ item.title }}</span>
+            <span class="shrink-0 text-muted">
+              · {{ item.status === 'done' && item.reused ? '已秒切' : (rewriteBatchLabels[item.status] || item.status) }}
+            </span>
+          </li>
+        </ul>
       </section>
 
       <!-- 后台正在执行或刚完成的批量配图进度条 -->
@@ -707,6 +1086,17 @@ function statusLabel(status: NoteSummary['status']): string {
                 >
                   <ChevronDown v-if="isFolderOpen(group.id)" :size="17" />
                   <ChevronRight v-else :size="17" />
+                </button>
+                <button
+                  type="button"
+                  :disabled="activeRewriteBatch"
+                  class="inline-flex h-9 min-w-9 items-center justify-center gap-1.5 rounded-lg text-[12.5px] font-medium text-ink-2 transition-colors hover:border-accent hover:text-accent disabled:opacity-50 sm:border sm:border-line sm:bg-surface sm:px-3"
+                  title="将本文件夹内已完成笔记批量转换为指定风格（保留原版本）"
+                  :aria-label="`将文件夹 ${group.name} 批量转风格`"
+                  @click="openRewriteBatchModal(group.id)"
+                >
+                  <Wand2 :size="14" class="text-accent" />
+                  <span class="max-sm:hidden">转风格</span>
                 </button>
                 <button
                   type="button"
@@ -1136,6 +1526,269 @@ function statusLabel(status: NoteSummary['status']): string {
                 <LoaderCircle v-if="obsidianSyncing" :size="14" class="animate-spin" />
                 <BookOpen v-else :size="14" />
                 <span>{{ obsidianSyncing ? '正在导入…' : '立即导入本机 Obsidian' }}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </dialog>
+
+      <!-- 按整个文件夹 / 多篇笔记 批量转风格弹窗 -->
+      <dialog
+        ref="rewriteDialog"
+        aria-labelledby="batch-rewrite-title"
+        class="m-auto w-[min(680px,calc(100vw-24px))] rounded-2xl border border-line bg-surface p-0 text-ink shadow-2xl backdrop:bg-black/45"
+        @click.self="rewriteDialog?.close()"
+        @close="rewriteModalOpen = false"
+      >
+        <div v-if="rewriteModalOpen" class="flex max-h-[88dvh] flex-col">
+          <div class="flex items-start justify-between gap-3 border-b border-line-soft px-5 py-4 sm:px-6">
+            <div>
+              <h2 id="batch-rewrite-title" class="font-serif text-[20px] font-bold text-ink">
+                批量转换笔记风格
+              </h2>
+              <p class="mt-1 text-xs text-muted">
+                支持按整个专题文件夹一键转换；复用本地转写与画面识别缓存，保留原有风格版本不丢失。
+              </p>
+            </div>
+            <button
+              type="button"
+              class="grid size-8 place-items-center rounded-lg text-muted hover:bg-surface-2 hover:text-ink"
+              aria-label="关闭弹窗"
+              @click="rewriteDialog?.close()"
+            >
+              <X :size="16" />
+            </button>
+          </div>
+
+          <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4 sm:px-6">
+            <!-- 1. 选择文件夹范围（直观胶囊一键切换全部或指定文件夹） -->
+            <div>
+              <label for="batch-rewrite-folder" class="mb-1.5 block text-xs font-semibold text-ink-2">
+                1. 选择范围（点击文件夹即自动全选该文件夹内已完成笔记）
+              </label>
+              <div class="mb-2 flex flex-wrap gap-1.5">
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                  :class="
+                    rewriteTargetScope === 'all'
+                      ? 'border-accent bg-accent text-white'
+                      : 'border-line bg-paper text-ink-2 hover:border-accent hover:text-accent'
+                  "
+                  @click="selectRewriteScope('all')"
+                >
+                  <span>全部笔记</span>
+                  <span class="opacity-80">({{ rewriteFolderOptions.all.doneCount }})</span>
+                </button>
+                <button
+                  v-for="g in rewriteFolderOptions.groups"
+                  :key="g.id"
+                  type="button"
+                  class="inline-flex max-w-[220px] items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                  :class="
+                    rewriteTargetScope === g.id
+                      ? 'border-accent bg-accent text-white'
+                      : 'border-line bg-paper text-ink-2 hover:border-accent hover:text-accent'
+                  "
+                  :title="`${g.name}（已完成 ${g.doneCount} / 共 ${g.totalCount} 篇）`"
+                  @click="selectRewriteScope(g.id)"
+                >
+                  <span class="truncate">📁 {{ g.name }}</span>
+                  <span class="shrink-0 opacity-80">({{ g.doneCount }})</span>
+                </button>
+                <button
+                  v-if="rewriteFolderOptions.ungrouped.totalCount > 0"
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors"
+                  :class="
+                    rewriteTargetScope === 'ungrouped'
+                      ? 'border-accent bg-accent text-white'
+                      : 'border-line bg-paper text-ink-2 hover:border-accent hover:text-accent'
+                  "
+                  @click="selectRewriteScope('ungrouped')"
+                >
+                  <span>未分组</span>
+                  <span class="opacity-80">({{ rewriteFolderOptions.ungrouped.doneCount }})</span>
+                </button>
+              </div>
+              <p v-if="rewriteScopeUnfinishedCount > 0" class="mt-1 text-[11.5px] text-muted">
+                注：当前范围内另有 {{ rewriteScopeUnfinishedCount }} 篇正在后台生成中，本次将自动跳过，仅转换已完成的笔记。
+              </p>
+            </div>
+
+            <!-- 2. 选择目标笔记风格 -->
+            <div>
+              <span class="mb-1.5 block text-xs font-semibold text-ink-2">2. 选择目标笔记风格</span>
+              <div class="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <button
+                  v-for="st in allRewriteStyleOptions"
+                  :key="st.value"
+                  type="button"
+                  class="flex flex-col items-start rounded-xl border px-3 py-2 text-left transition-colors"
+                  :class="
+                    rewriteStyle === st.value
+                      ? 'border-accent bg-accent-soft/65 text-ink'
+                      : 'border-line bg-paper/60 text-ink-2 hover:border-accent/60 hover:bg-surface-2/50'
+                  "
+                  @click="rewriteStyle = st.value"
+                >
+                  <span class="line-clamp-1 text-[13px] font-semibold">
+                    {{ (st.label || st.value).replace('（推荐）', '') }}
+                  </span>
+                  <span v-if="!st.builtin" class="mt-0.5 text-[10.5px] text-accent">自定义风格</span>
+                </button>
+              </div>
+              <p v-if="selectedRewriteStyleInfo.description" class="mt-2 rounded-lg bg-paper/80 px-3 py-2 text-xs text-muted">
+                <strong class="text-ink-2">{{ selectedRewriteStyleInfo.label }}：</strong>{{ selectedRewriteStyleInfo.description }}
+              </p>
+            </div>
+
+            <!-- 3. 改写模型与高级选项 -->
+            <div class="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label for="batch-rewrite-model" class="mb-1.5 block text-xs font-semibold text-ink-2">
+                  3. 改写模型
+                </label>
+                <select
+                  id="batch-rewrite-model"
+                  v-model="rewriteModelKey"
+                  :disabled="rewriteModelsLoading"
+                  class="h-9 w-full rounded-lg border border-line bg-paper px-2.5 text-[13px] text-ink outline-none focus:border-accent disabled:opacity-60"
+                >
+                  <option v-if="!displayRewriteModelGroups.length" value="">
+                    {{ rewriteModelsLoading ? '正在加载可用模型…' : '沿用每篇笔记原生成模型' }}
+                  </option>
+                  <optgroup
+                    v-for="grp in displayRewriteModelGroups"
+                    :key="grp.provider.id"
+                    :label="grp.provider.name"
+                  >
+                    <option v-for="m in grp.models" :key="m.value" :value="m.value">
+                      {{ m.label }} ({{ m.providerName }})
+                    </option>
+                  </optgroup>
+                </select>
+              </div>
+
+              <div class="flex flex-col justify-end gap-1.5 text-xs text-ink-2">
+                <label class="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    v-model="rewriteIncludeVisual"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                  />
+                  <span>保留关键帧配图与画面细节</span>
+                </label>
+                <label class="inline-flex cursor-pointer items-center gap-2">
+                  <input
+                    v-model="rewriteForceRegenerate"
+                    type="checkbox"
+                    class="h-3.5 w-3.5 accent-[var(--color-accent)]"
+                  />
+                  <span>已有同风格版本时重新生成覆盖</span>
+                </label>
+              </div>
+            </div>
+
+            <!-- 4. 文件夹内笔记勾选列表（带常驻全选复选框表头 + 全选/反选/清空按钮） -->
+            <div>
+              <div class="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span class="font-semibold text-ink-2">
+                  4. 勾选笔记（已选 {{ rewriteSelectedIds.length }} / {{ rewriteScopeCompletedNotes.length }} 篇，单次上限 {{ visualBatchLimit }} 篇）
+                </span>
+                <div v-if="rewriteScopeCompletedNotes.length" class="flex items-center gap-3">
+                  <button
+                    type="button"
+                    class="font-medium text-accent hover:underline disabled:opacity-45"
+                    :disabled="allRewriteScopeSelected"
+                    @click="selectAllRewriteScope"
+                  >
+                    全选 ({{ rewriteScopeCompletedNotes.length }})
+                  </button>
+                  <button
+                    type="button"
+                    class="font-medium text-ink-2 hover:text-accent hover:underline"
+                    @click="invertRewriteScope"
+                  >
+                    反选
+                  </button>
+                  <button
+                    type="button"
+                    class="font-medium text-muted hover:text-ink hover:underline disabled:opacity-45"
+                    :disabled="!rewriteSelectedIds.length"
+                    @click="clearRewriteScope"
+                  >
+                    清空
+                  </button>
+                </div>
+              </div>
+
+              <div v-if="rewriteScopeCompletedNotes.length" class="max-h-[min(30dvh,230px)] overflow-y-auto rounded-xl border border-line">
+                <label class="sticky top-0 z-10 flex cursor-pointer items-center gap-3 border-b border-line bg-paper px-3.5 py-2 text-xs font-semibold text-ink-2 select-none">
+                  <input
+                    type="checkbox"
+                    :checked="allRewriteScopeSelected"
+                    :indeterminate="rewriteSelectedIds.length > 0 && !allRewriteScopeSelected"
+                    aria-label="全选当前范围笔记"
+                    class="h-4 w-4 shrink-0 accent-[var(--color-accent)]"
+                    @change="toggleSelectAllRewriteScope"
+                  />
+                  <span class="flex-1">全选当前列表全部已完成笔记</span>
+                  <span class="text-[11px] font-normal text-muted">所属文件夹 / 版本</span>
+                </label>
+                <ul class="divide-y divide-line-soft">
+                  <li v-for="cand in rewriteScopeCompletedNotes" :key="cand.id">
+                    <label
+                      class="flex cursor-pointer items-center gap-3 px-3.5 py-2 text-[13px] transition-colors"
+                      :class="rewriteSelectedIds.includes(cand.id) ? 'bg-accent-soft/55' : 'hover:bg-surface-2/60'"
+                    >
+                      <input
+                        v-model="rewriteSelectedIds"
+                        :value="cand.id"
+                        type="checkbox"
+                        class="h-4 w-4 shrink-0 accent-[var(--color-accent)]"
+                      />
+                      <span class="min-w-0 flex-1 truncate font-medium text-ink" :title="cand.title">{{ cand.title }}</span>
+                      <span v-if="rewriteTargetScope === 'all'" class="max-w-[140px] shrink-0 truncate text-[11.5px] text-muted">
+                        {{ cand.groupId ? library.groupName(cand.groupId) : '未分组' }}
+                      </span>
+                      <span v-if="cand.versionCount > 1" class="shrink-0 rounded bg-accent-soft px-1.5 py-0.5 text-[11px] font-medium text-accent">
+                        {{ cand.versionCount }} 个版本
+                      </span>
+                    </label>
+                  </li>
+                </ul>
+              </div>
+              <p v-else class="rounded-xl border border-dashed border-line py-6 text-center text-xs text-muted">
+                该文件夹内暂时没有已生成完成的笔记，等后台生成完即可一键整夹转风格。
+              </p>
+            </div>
+
+            <p v-if="rewriteModalError" role="alert" class="text-xs text-red-600">{{ rewriteModalError }}</p>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 border-t border-line-soft bg-paper/60 px-5 py-3.5 sm:px-6">
+            <span class="text-[13px] text-ink-2">
+              已选 <strong class="font-bold text-accent tabular-nums">{{ rewriteSelectedIds.length }}</strong> 篇
+              <span class="text-xs text-muted">→ {{ selectedRewriteStyleInfo.label }}</span>
+            </span>
+            <div class="flex items-center gap-2.5">
+              <button
+                type="button"
+                class="h-9 rounded-lg border border-line bg-surface px-3.5 text-[13px] font-medium text-ink-2 hover:bg-surface-2"
+                @click="rewriteDialog?.close()"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                :disabled="!rewriteSelectedIds.length || activeRewriteBatch || submittingRewriteBatch"
+                class="inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-semibold text-white hover:bg-accent-hover disabled:opacity-50"
+                @click="submitRewriteBatch()"
+              >
+                <LoaderCircle v-if="submittingRewriteBatch" :size="14" class="animate-spin" />
+                <Wand2 v-else :size="14" />
+                <span>{{ submittingRewriteBatch ? '正在提交…' : activeRewriteBatch ? '有批次正在转换…' : '开始批量转风格' }}</span>
               </button>
             </div>
           </div>

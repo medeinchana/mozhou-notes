@@ -10,6 +10,34 @@ export interface VisualBatchItem {
   mode?: VisualMode
 }
 
+export interface RewriteBatchItem {
+  id: string
+  title: string
+  status: 'queued' | 'running' | 'done' | 'failed' | 'skipped'
+  style?: string
+  reused?: boolean
+  message?: string
+}
+
+export interface ApiRewriteBatchStatus {
+  style: string
+  style_label: string
+  group_id: string | null
+  group_name: string
+  items: RewriteBatchItem[]
+}
+
+export interface ApiStartRewriteBatchRequest {
+  style: string
+  group_id?: string | null
+  note_ids?: string[]
+  provider_id?: string
+  model_name?: string
+  include_visual?: boolean
+  force_regenerate?: boolean
+  concurrency?: number
+}
+
 interface ApiResponse<T> {
   code: number
   msg: string
@@ -709,6 +737,16 @@ export const api = {
     request<ApiRewriteNoteResponse>(`/notes/${encodeURIComponent(id)}/rewrite`, {
       method: 'POST',
       body: JSON.stringify(payload),
+    }),
+  getRewriteBatch: () => request<ApiRewriteBatchStatus>('/notes/batch-rewrite'),
+  startRewriteBatch: (payload: ApiStartRewriteBatchRequest) =>
+    request<ApiRewriteBatchStatus>('/notes/batch-rewrite', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  cancelRewriteBatch: () =>
+    request<ApiRewriteBatchStatus & { cancelled: number }>('/notes/batch-rewrite', {
+      method: 'DELETE',
     }),
   prepareNote: (payload: ApiPrepareNoteRequest) =>
     request<ApiPrepareNoteResponse>('/notes/prepare', {

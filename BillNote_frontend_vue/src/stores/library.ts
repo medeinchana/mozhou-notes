@@ -5,6 +5,7 @@ import { platformDisplayLabel } from '@/utils/videoSource'
 
 export interface NoteSummary {
   id: string
+  videoId?: string
   title: string
   sourceTitle?: string
   author: string
@@ -106,6 +107,7 @@ function toSummary(note: ApiNote): NoteSummary {
   const updatedTs = parseTimestamp(note.updated_at) || createdTs
   return {
     id: note.id,
+    videoId: note.video_id || '',
     title: cleanNoteTitle(note.title),
     sourceTitle: note.title,
     author: label,
@@ -146,6 +148,27 @@ export function sortNotes(notes: NoteSummary[]): NoteSummary[] {
 }
 
 const titleOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+/** 提取课程分集序号（优先 video_id 的 _pN -> 原始标题中的 pN -> 标题起始数字序号），确保跨篇章如【入门篇】9 与【强化篇】13 仍严格按集数升序。 */
+export function extractEpisodeNumber(note: Pick<NoteSummary, 'videoId' | 'sourceTitle' | 'title'>): number | null {
+  const vidMatch = /(?:^|_)p0*(\d+)$/i.exec((note.videoId || '').trim())
+  if (vidMatch) return Number(vidMatch[1])
+  const raw = `${note.sourceTitle || ''} ${note.title || ''}`
+  const pMatch = /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(raw)
+  if (pMatch) return Number(pMatch[1])
+  const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(note.title || '')
+  if (leadMatch) return Number(leadMatch[1])
+  return null
+}
+
+export function compareCourseSequence(a: NoteSummary, b: NoteSummary): number {
+  const epA = extractEpisodeNumber(a)
+  const epB = extractEpisodeNumber(b)
+  if (epA !== null && epB !== null && epA !== epB) return epA - epB
+  const byTitle = titleOrder.compare(a.title, b.title)
+  if (byTitle !== 0) return byTitle
+  return (a.createdAtTs || 0) - (b.createdAtTs || 0)
+}
 
 /** 专题文件夹内排序：合集分 P 按自然序号升序，否则最新在前。 */
 export function sortFolderNotes(notes: NoteSummary[]): NoteSummary[] {

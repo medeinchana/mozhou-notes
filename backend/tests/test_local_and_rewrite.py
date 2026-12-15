@@ -656,3 +656,138 @@ def test_rewrite_fallback_prefers_deepseek_flash_and_rejects_missing_transcript(
     assert res["markdown"].startswith("> 来源链接：/uploads/abc_local.mp4")
     assert "## 极简版笔记" in res["markdown"]
     assert captured[0].extras is not None and "算法复杂度对比表" in captured[0].extras
+
+
+def test_batch_rewrite_by_group_folder_and_note_ids(tmp_path, monkeypatch):
+    note_dir = tmp_path / "note_results"
+    note_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(note_service, "NOTE_OUTPUT_DIR", note_dir)
+    monkeypatch.setattr(library_router.library_dao, "NOTE_OUTPUT_DIR", note_dir)
+    monkeypatch.setenv("SHIZHI_DATA_ROOT", str(tmp_path / "shizhi_root"))
+    monkeypatch.setenv("NOTE_STYLES_CONFIG_PATH", str(tmp_path / "note_styles.json"))
+
+    # 重置模块级批次状态，确保测试隔离
+    library_router._rewrite_batch[:] = []
+    library_router._rewrite_batch_meta.update(style="", style_label="", group_id=None, group_name="")
+
+    group_id = "grp_pcb_course"
+    tasks_db = {
+        "ep-1": {"id": "ep-1", "title": "P1 原理图基础", "status": "SUCCESS", "group_id": group_id, "version_count": 1},
+        "ep-2": {"id": "ep-2", "title": "P2 PCB模块化布局", "status": "SUCCESS", "group_id": group_id, "version_count": 1},
+        "ep-3": {"id": "ep-3", "title": "P3 正在识别中的分集", "status": "VISUAL_ANALYZING", "group_id": group_id, "version_count": 1},
+    }
+    for tid in ("ep-1", "ep-2"):
+        (note_dir / f"{tid}.json").write_text(
+            json.dumps({
+                "markdown": f"> 来源链接：https://www.bilibili.com/video/BV1test?p={tid[-1]}\n\n## 原始课程笔记 {tid}",
+                "style": "skill",
+                "transcript": {"segments": [{"start": 0.0, "end": 4.0, "text": f"{tid} 讲解铺铜与过孔参数。"}]},
+                "audio_meta": {"title": tasks_db[tid]["title"]},
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+    monkeypatch.setattr(
+        library_router.library_dao,
+        "list_groups",
+        lambda: [{"id": group_id, "name": "嘉立创EDA大师篇", "order": 1, "count": 3}],
+    )
+    monkeypatch.setattr(
+        library_router.library_dao,
+        "list_notes",
+        lambda q=None, grp=None, status=None, page=1, page_size=50: (
+            # 模拟真实 list_notes 按 created_at DESC 返回
+            [tasks_db["ep-3"], tasks_db["ep-2"], tasks_db["ep-1"]] if grp == group_id and page == 1 else [],
+            3 if grp == group_id else 0,
+        ),
+    )
+    monkeypatch.setattr(
+        library_router.library_dao,
+        "get_note_metadata",
+        lambda tid: tasks_db.get(tid),
+    )
+    monkeypatch.setattr(
+        library_router.library_dao,
+        "get_batch_metadata",
+        lambda ids: {i: tasks_db[i] for i in ids if i in tasks_db},
+    )
+    monkeypatch.setattr(
+        library_router.library_dao,
+        "set_version_count",
+        lambda tid, cnt: tasks_db[tid].__setitem__("version_count", cnt),
+    )
+    monkeypatch.setattr("app.services.vector_store.refresh_index", lambda tid: None)
+
+    llm_calls = []
+
+    class StubBatchGPT:
+        def summarize(self, source):
+            llm_calls.append((source.title, source.style))
+            return f"## [{source.style}] {source.title}\n\n改写后的核心要点。"
+
+    monkeypatch.setattr(
+        note_service.NoteGenerator,
+        "_get_gpt",
+        lambda self, model_name, provider_id: StubBatchGPT(),
+    )
+
+    app = FastAPI()
+    app.include_router(library_router.router, prefix="/api")
+    client = TestClient(app)
+
+    # 1) 非法校验：未知文件夹 404，未知风格 400
+    assert client.post("/api/notes/batch-rewrite", json={"style": "academic", "group_id": "no-such-folder"}).json()["code"] == 404
+    assert client.post("/api/notes/batch-rewrite", json={"style": "invalid_xyz_style", "group_id": group_id}).json()["code"] == 400
+
+    # 2) 按整个文件夹批量转为 academic：ep-1/ep-2 成功生成新版本，未完成的 ep-3 自动 skipped
+    r1 = client.post(
+        "/api/notes/batch-rewrite",
+        json={"style": "academic", "group_id": group_id, "provider_id": "agy", "model_name": "gemini-4-neon-medium"},
+    ).json()
+    assert r1["code"] == 0, r1
+
+    st1 = client.get("/api/notes/batch-rewrite").json()["data"]
+    assert st1["group_id"] == group_id
+    assert st1["group_name"] == "嘉立创EDA大师篇"
+    assert st1["style"] == "academic"
+    by_id = {it["id"]: it for it in st1["items"]}
+    # 顺序已翻转为正序 ep-1 -> ep-2 -> ep-3
+    assert [it["id"] for it in st1["items"]] == ["ep-1", "ep-2", "ep-3"]
+    assert by_id["ep-1"]["status"] == "done" and by_id["ep-1"]["reused"] is False
+    assert by_id["ep-2"]["status"] == "done" and by_id["ep-2"]["reused"] is False
+    assert by_id["ep-3"]["status"] == "skipped"
+    assert len(llm_calls) == 2
+    assert tasks_db["ep-1"]["version_count"] == 2 and tasks_db["ep-2"]["version_count"] == 2
+
+    # 3) 整夹切回已有风格 skill（force_regenerate=False）：0 次大模型调用，全部秒切复用！
+    llm_calls.clear()
+    r2 = client.post("/api/notes/batch-rewrite", json={"style": "skill", "group_id": group_id}).json()
+    assert r2["code"] == 0, r2
+    st2 = client.get("/api/notes/batch-rewrite").json()["data"]
+    assert all(it["reused"] is True for it in st2["items"] if it["status"] == "done")
+    assert llm_calls == []
+    ep1_saved = json.loads((note_dir / "ep-1.json").read_text(encoding="utf-8"))
+    assert ep1_saved["style"] == "skill"
+
+    # 4) 指定 note_ids + force_regenerate=True：强制重调大模型覆盖已有 academic 版本，版本总数仍为 2
+    r3 = client.post(
+        "/api/notes/batch-rewrite",
+        json={"style": "academic", "note_ids": ["ep-1"], "force_regenerate": True, "provider_id": "agy", "model_name": "gemini-4-neon-medium"},
+    ).json()
+    assert r3["code"] == 0, r3
+    st3 = client.get("/api/notes/batch-rewrite").json()["data"]
+    assert len(st3["items"]) == 1 and st3["items"][0]["status"] == "done" and st3["items"][0]["reused"] is False
+    assert len(llm_calls) == 1
+    assert tasks_db["ep-1"]["version_count"] == 2
+
+    # 5) 批量转换进行中时拒绝重复提交（409）、拒绝删除正在转换的笔记（409），并支持取消 queued 项
+    library_router._rewrite_batch[:] = [
+        {"id": "ep-1", "title": "P1", "status": "running", "style": "academic"},
+        {"id": "ep-2", "title": "P2", "status": "queued", "style": "academic"},
+    ]
+    assert client.post("/api/notes/batch-rewrite", json={"style": "skill", "note_ids": ["ep-1"]}).json()["code"] == 409
+    assert client.delete("/api/notes/ep-1").json()["code"] == 409
+    cancel_resp = client.delete("/api/notes/batch-rewrite").json()
+    assert cancel_resp["code"] == 0 and cancel_resp["data"]["cancelled"] == 1
+    assert library_router._rewrite_batch[1]["status"] == "skipped"
+    library_router._rewrite_batch[:] = []

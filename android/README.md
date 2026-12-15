@@ -1,6 +1,6 @@
-# 墨舟笔记 Android 1.4.1
+# 墨舟笔记 Android 1.4.2
 
-[下载 Android 1.4.1 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.1/Mozhou-Android-1.4.1.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.1)
+[下载 Android 1.4.2 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.2/Mozhou-Android-1.4.2.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.2)
 
 Android 8.0 及以上的手机和平板共用同一个安装包。电脑负责下载、转写、画面识别和生成，安卓设备负责投递、阅读与编辑。
 
@@ -8,7 +8,7 @@ Android 8.0 及以上的手机和平板共用同一个安装包。电脑负责�
 
 ## 连接与阅读
 
-首页和笔记库会标出多版本笔记。点开笔记，在标题下方直接点选已保存的风格。勾选标记表示正在阅读的版本，「电脑当前」标明电脑上选中的版本。预览其他版本时，正文、思维导图和单篇导出一起切换，不会调用模型，也不会改动电脑当前版本。
+首页和笔记库会标出多版本笔记。点开笔记，在标题下方直接点选已保存的风格；阅读专题课程时可通过标题上方的「选集」胶囊或正文底部的「上一篇 / 下一篇」卡片按课程集数连续阅读（自动跳过未完成任务并保持当前视图）。连接更新后的电脑工作台时，还可在手机「笔记库 → 电脑工作台」按专题文件夹或勾选范围批量转换笔记风格。勾选标记表示正在阅读的版本，「电脑当前」标明电脑上选中的版本。预览其他版本时，正文、思维导图和单篇导出一起切换，不会调用模型，也不会改动电脑当前版本。
 
 <p align="center"><img src="../docs/android-versions.png" width="310" alt="在手机上预览墨舟课程笔记，电脑仍选中深度精读"></p>
 

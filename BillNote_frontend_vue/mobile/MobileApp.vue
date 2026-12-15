@@ -78,7 +78,21 @@ import {
   type RemoteNoteDetail,
   type RemoteNoteSummary,
 } from './companion'
-import { deletable, deletionPlan, fetchLibrary, formatBytes, imageBudget, imageLimits, incomingNotes, pictureSize, syncAction } from './library'
+import {
+  deletable,
+  deletionPlan,
+  fetchLibrary,
+  formatBytes,
+  imageBudget,
+  imageLimits,
+  incomingNotes,
+  localEpisodeContext,
+  pictureSize,
+  remoteEpisodeContext,
+  rewriteCandidatesForScope,
+  syncAction,
+  type EpisodeNeighbors,
+} from './library'
 
 interface NativeApiEnvelope {
   id: string
@@ -222,9 +236,35 @@ const query = ref('')
 const topic = ref('')
 const documentPicker = ref<HTMLInputElement>()
 const scroll = ref<HTMLElement>()
-const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | ''>('')
+const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | 'episodes' | 'rewrite' | ''>('')
 const selecting = ref(false)
 const selected = ref(new Set<string>())
+
+interface MobileRewriteBatchItem {
+  id: string
+  title: string
+  status: 'queued' | 'running' | 'done' | 'skipped' | 'failed'
+  style?: string
+  reused?: boolean
+  message?: string
+}
+
+interface MobileRewriteBatchSnapshot {
+  style: string
+  style_label: string
+  group_id: string | null
+  group_name: string
+  items: MobileRewriteBatchItem[]
+}
+
+const rewriteScope = ref('all')
+const rewriteStyle = ref('skill')
+const rewriteForce = ref(false)
+const rewriteSelectedIds = ref(new Set<string>())
+const rewriteSubmitting = ref(false)
+const rewriteCancelling = ref(false)
+const rewriteSnapshot = shallowRef<MobileRewriteBatchSnapshot | null>(null)
+let rewritePollTimer: number | undefined
 const deletion = shallowRef<{
   rows: { id: string; title: string }[]
   plan?: ReturnType<typeof deletionPlan>
@@ -630,11 +670,13 @@ async function syncPcWorkspace(silent = false, reconcile = true, poll = false) {
         const key = 'mozhou-received-' + ping.workspace
         if (localStorage.getItem(key) === null) localStorage.setItem(key, JSON.stringify([...incomingNotes(notes, null).seen]))
       }
+      const wasDisconnected = !pcConnected.value
       if (!pcConnected.value && !current.value && !editing.value && !selecting.value && !prompt.value) {
         librarySource.value = 'pc'
       }
       pcConnected.value = true
       if (ping.default_style && !shareStyle.value) shareStyle.value = ping.default_style
+      if (wasDisconnected) void pollRewriteStatus(true)
     }
 
   } catch (cause) {
@@ -788,28 +830,37 @@ async function submitShareToPc() {
 }
 
 
-async function openRemoteNote(summary: RemoteNoteSummary) {
+async function openRemoteNote(summary: RemoteNoteSummary, preserveTab = false) {
   const upStatus = (summary.status || '').toUpperCase()
   if (upStatus !== 'SUCCESS' && upStatus !== 'PREPARED') {
     go(2)
     notify(`该任务当前状态：${remoteStatusLabel(summary.status)}`)
     return
   }
+  const prevTab = readerTab.value
   loadingRemoteNote.value = true
   try {
     const detail = await getRemoteNote(summary.id, summary.status === 'SUCCESS')
     current.value = undefined
     remoteCurrent.value = detail
-    readerTab.value = 'body'
+    if (
+      preserveTab &&
+      (prevTab === 'mindmap' || (prevTab === 'organized' && Boolean(detail.transcript?.segments?.length)))
+    ) {
+      readerTab.value = prevTab
+    } else {
+      readerTab.value = 'body'
+    }
     collapsedBranches.value = {}
     chatHistory.value = []
     chatQuestion.value = ''
     chatAsking.value = false
+    lightboxSrc.value = ''
     top()
   } catch (cause) {
     const cached = cachedByRemoteId.value.get(summary.id)
     if (cached) {
-      await show(cached.id)
+      await show(cached.id, preserveTab)
       notify('电脑暂不可达，已自动打开本机离线缓存版')
     } else {
       error(cause)
@@ -1206,13 +1257,23 @@ function remoteStatusLabel(raw?: string | null): string {
   return '排队中'
 }
 
-async function show(id: string) {
+async function show(id: string, preserveTab = false) {
+  const prevTab = readerTab.value
   try {
     remoteCurrent.value = undefined
     current.value = await read(id)
     if (receiveNew.value && !current.value.versions?.length) void refreshVersions(true)
-    readerTab.value = 'body'
+    if (
+      preserveTab &&
+      (prevTab === 'mindmap' ||
+        (prevTab === 'organized' && Boolean(current.value.segments?.length || current.value.media?.text)))
+    ) {
+      readerTab.value = prevTab
+    } else {
+      readerTab.value = 'body'
+    }
     collapsedBranches.value = {}
+    lightboxSrc.value = ''
     top()
   } catch (e) {
     error(e)
@@ -1272,7 +1333,39 @@ const tablet = window.matchMedia('(min-width: 940px)')
 const wide = ref(tablet.matches)
 function resizeReader() { wide.value = tablet.matches }
 
+const episodeContext = computed<EpisodeNeighbors<RemoteNoteSummary | Summary>>(() => {
+  if (remoteCurrent.value) {
+    return remoteEpisodeContext(pcNotes.value, remoteCurrent.value)
+  }
+  if (current.value) {
+    return localEpisodeContext(catalog.value, current.value)
+  }
+  return { items: [], index: -1, prev: undefined, next: undefined }
+})
+
+const episodeScopeLabel = computed(() => {
+  if (remoteCurrent.value) return pcGroupName(remoteCurrent.value.group_id) || '单条视频'
+  if (current.value) return current.value.topic || '未分组'
+  return '当前专题'
+})
+
+async function jumpToEpisode(target?: RemoteNoteSummary | Summary) {
+  if (!target || loadingRemoteNote.value) return
+  if (prompt.value === 'episodes') prompt.value = ''
+  if ('status' in target) {
+    await openRemoteNote(target, true)
+  } else {
+    await show(target.id, true)
+  }
+}
+
 const nearby = computed(() => {
+  if (episodeContext.value.items.length > 1 && episodeContext.value.index >= 0) {
+    const rows = episodeContext.value.items
+    const index = episodeContext.value.index
+    const start = Math.min(Math.max(0, index - 10), Math.max(0, rows.length - pageSize))
+    return rows.slice(start, start + pageSize)
+  }
   const remote = remoteCurrent.value
   const local = current.value
   const rows = remote ? filteredPcNotes.value : visibleLocal.value
@@ -1296,6 +1389,156 @@ function turnPage(delta: number) {
 const visibleIds = computed(() => (onPc.value ? filteredPcNotes.value.filter(deletable) : visibleLocal.value).map(n => n.id))
 const allSelected = computed(() => visibleIds.value.length > 0 && visibleIds.value.every(id => selected.value.has(id)))
 const activeFolder = computed(() => activeTopics.value.find(group => group.name === topic.value))
+
+const completedPcNotes = computed(() => pcNotes.value.filter(n => n.status === 'SUCCESS'))
+const ungroupedCompletedCount = computed(() => completedPcNotes.value.filter(n => !n.group_id).length)
+const pcGroupCompletedCount = computed(() => {
+  const counts = new Map<string, number>()
+  for (const n of completedPcNotes.value) {
+    if (n.group_id) counts.set(n.group_id, (counts.get(n.group_id) || 0) + 1)
+  }
+  return counts
+})
+const selectedCompletedPcIds = computed(() =>
+  filteredPcNotes.value.filter(n => selected.value.has(n.id) && n.status === 'SUCCESS').map(n => n.id),
+)
+const rewriteCandidates = computed(() => rewriteCandidatesForScope(pcNotes.value, rewriteScope.value))
+const rewriteAllSelected = computed(
+  () => rewriteCandidates.value.length > 0 && rewriteCandidates.value.every(n => rewriteSelectedIds.value.has(n.id)),
+)
+const rewriteSelectedCount = computed(
+  () => rewriteCandidates.value.filter(n => rewriteSelectedIds.value.has(n.id)).length,
+)
+const rewriteActiveCount = computed(
+  () => (rewriteSnapshot.value?.items || []).filter(i => i.status === 'queued' || i.status === 'running').length,
+)
+const rewriteQueuedCount = computed(
+  () => (rewriteSnapshot.value?.items || []).filter(i => i.status === 'queued').length,
+)
+const rewriteFinishedCount = computed(
+  () => (rewriteSnapshot.value?.items || []).filter(i => i.status === 'done' || i.status === 'skipped' || i.status === 'failed').length,
+)
+
+function selectRewriteScope(scopeId: string) {
+  rewriteScope.value = scopeId
+  const candidates = rewriteCandidatesForScope(pcNotes.value, scopeId)
+  rewriteSelectedIds.value = new Set(candidates.map(n => n.id))
+}
+
+function toggleRewriteNote(id: string) {
+  if (rewriteSelectedIds.value.has(id)) rewriteSelectedIds.value.delete(id)
+  else rewriteSelectedIds.value.add(id)
+}
+
+function rewriteSelectAll() {
+  for (const n of rewriteCandidates.value) rewriteSelectedIds.value.add(n.id)
+}
+
+function rewriteInvertSelection() {
+  for (const n of rewriteCandidates.value) {
+    if (rewriteSelectedIds.value.has(n.id)) rewriteSelectedIds.value.delete(n.id)
+    else rewriteSelectedIds.value.add(n.id)
+  }
+}
+
+function rewriteClearSelection() {
+  for (const n of rewriteCandidates.value) rewriteSelectedIds.value.delete(n.id)
+}
+
+function openRewriteSheet(fromSelection = false) {
+  if (!pcConnected.value) {
+    prompt.value = 'pair'
+    return
+  }
+  const preferredStyle = pcInfo.value?.default_style || 'skill'
+  if (styles.some(s => s.value === preferredStyle)) rewriteStyle.value = preferredStyle
+  rewriteForce.value = false
+
+  const defaultScope = activeFolder.value
+    ? activeFolder.value.id
+    : topic.value === '__standalone__'
+      ? 'ungrouped'
+      : 'all'
+
+  if (fromSelection && selectedCompletedPcIds.value.length) {
+    rewriteScope.value = defaultScope
+    rewriteSelectedIds.value = new Set(selectedCompletedPcIds.value)
+  } else {
+    selectRewriteScope(defaultScope)
+  }
+  prompt.value = 'rewrite'
+}
+
+async function pollRewriteStatus(silent = true) {
+  window.clearTimeout(rewritePollTimer)
+  if (!pcConnected.value) return
+  const wasActive = rewriteActiveCount.value > 0
+  try {
+    const snap = await pcApi<MobileRewriteBatchSnapshot>('GET', '/api/notes/batch-rewrite')
+    rewriteSnapshot.value = snap?.items?.length ? snap : null
+    const stillActive = (snap?.items || []).some(i => i.status === 'queued' || i.status === 'running')
+    if (stillActive) {
+      rewritePollTimer = window.setTimeout(() => {
+        void pollRewriteStatus(true)
+      }, 2500)
+    } else if (wasActive && snap?.items?.length) {
+      const done = snap.items.filter(i => i.status === 'done').length
+      const failed = snap.items.filter(i => i.status === 'failed').length
+      await syncPcWorkspace(true)
+      if (remoteCurrent.value && snap.items.some(i => i.id === remoteCurrent.value?.id && i.status === 'done')) {
+        void refreshVersions(true)
+      }
+      notify(`批量转「${snap.style_label || snap.style}」完成：成功 ${done} 篇` + (failed ? `，失败 ${failed} 篇` : ''))
+    }
+  } catch (cause) {
+    if (!silent) error(cause)
+  }
+}
+
+async function submitBatchRewrite() {
+  if (rewriteSubmitting.value || !pcConnected.value) return
+  const ids = rewriteCandidates.value.filter(n => rewriteSelectedIds.value.has(n.id)).map(n => n.id)
+  if (!ids.length) {
+    notify('请至少勾选一篇已完成的笔记')
+    return
+  }
+  rewriteSubmitting.value = true
+  try {
+    const snap = await pcApi<MobileRewriteBatchSnapshot>('POST', '/api/notes/batch-rewrite', {
+      style: rewriteStyle.value,
+      group_id: rewriteScope.value,
+      note_ids: ids,
+      include_visual: true,
+      force_regenerate: rewriteForce.value,
+      provider_id: pcInfo.value?.default_provider_id || undefined,
+      model_name: pcInfo.value?.default_model_name || undefined,
+    })
+    rewriteSnapshot.value = snap
+    prompt.value = ''
+    if (selecting.value) exitSelection()
+    notify(`已开始批量转换 ${ids.length} 篇笔记`)
+    void pollRewriteStatus(true)
+  } catch (cause) {
+    error(cause)
+  } finally {
+    rewriteSubmitting.value = false
+  }
+}
+
+async function cancelBatchRewrite() {
+  if (rewriteCancelling.value || !pcConnected.value) return
+  rewriteCancelling.value = true
+  try {
+    const snap = await pcApi<MobileRewriteBatchSnapshot & { cancelled?: number }>('DELETE', '/api/notes/batch-rewrite')
+    rewriteSnapshot.value = snap?.items?.length ? snap : null
+    notify(`已取消 ${snap?.cancelled ?? 0} 篇排队中的转换任务`)
+    void pollRewriteStatus(true)
+  } catch (cause) {
+    error(cause)
+  } finally {
+    rewriteCancelling.value = false
+  }
+}
 
 function exitSelection() {
   selecting.value = false
@@ -1644,6 +1887,7 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', checkSync)
   window.removeEventListener('online', checkSync)
   window.clearInterval(pollTimer)
+  window.clearTimeout(rewritePollTimer)
   window.clearTimeout(toastTimer)
 })
 </script>
@@ -1745,6 +1989,18 @@ onBeforeUnmount(() => {
                 {{ current.topic || '未分组' }} · {{ current.source }}
               </template>
             </small>
+            <div v-if="episodeContext.items.length > 1 && episodeContext.index >= 0" class="ep-top-row">
+              <button
+                type="button"
+                class="ep-pill"
+                aria-label="打开选集目录"
+                @click="prompt = 'episodes'"
+              >
+                <ListChecks />
+                <span>第 {{ episodeContext.index + 1 }} / {{ episodeContext.items.length }} 篇 · 选集</span>
+                <ChevronDown />
+              </button>
+            </div>
             <h1>{{ activeTitle }}</h1>
             <small v-if="remoteCurrent">
               {{ remoteCurrent.duration ? duration(remoteCurrent.duration) : '' }}
@@ -1941,12 +2197,46 @@ onBeforeUnmount(() => {
               </button>
             </div>
           </div>
+
+          <!-- 底部连续阅读上一篇 / 下一篇双卡（对齐桌面端阅读流，自动跳过未完成任务并保持当前视图） -->
+          <nav
+            v-if="readerTab !== 'chat' && episodeContext.items.length > 1 && episodeContext.index >= 0"
+            class="ep-nav-footer"
+            aria-label="连续分集导航"
+          >
+            <div class="ep-nav-meta">
+              <span>{{ episodeScopeLabel }} · 第 {{ episodeContext.index + 1 }} / {{ episodeContext.items.length }} 篇</span>
+              <button type="button" @click="prompt = 'episodes'">
+                <ListChecks />选集目录
+              </button>
+            </div>
+            <div class="ep-nav-cards">
+              <button
+                type="button"
+                class="ep-nav-card paper"
+                :disabled="!episodeContext.prev || loadingRemoteNote"
+                @click="jumpToEpisode(episodeContext.prev)"
+              >
+                <small><ArrowLeft />上一篇</small>
+                <strong>{{ episodeContext.prev ? episodeContext.prev.title : '已是第一篇' }}</strong>
+              </button>
+              <button
+                type="button"
+                class="ep-nav-card paper is-next"
+                :disabled="!episodeContext.next || loadingRemoteNote"
+                @click="jumpToEpisode(episodeContext.next)"
+              >
+                <small>下一篇<ArrowRight /></small>
+                <strong>{{ episodeContext.next ? episodeContext.next.title : '已是最后一篇' }}</strong>
+              </button>
+            </div>
+          </nav>
         </section>
 
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.1</small>
+            <small>墨舟笔记 · 1.4.2</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2266,19 +2556,46 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
+            <div v-if="onPc && rewriteSnapshot && rewriteActiveCount > 0" class="active-queue-banner mb-2.5">
+              <LoaderCircle class="spin" />
+              <span>
+                正在批量转「{{ rewriteSnapshot.style_label || rewriteSnapshot.style }}」：{{ rewriteFinishedCount }} / {{ rewriteSnapshot.items.length }} 篇
+              </span>
+              <button
+                v-if="rewriteQueuedCount > 0"
+                type="button"
+                class="mini-paste"
+                :disabled="rewriteCancelling"
+                @click="cancelBatchRewrite"
+              >
+                取消排队
+              </button>
+            </div>
+
             <div v-if="selecting" class="batch-bar paper">
               <button :disabled="!visibleIds.length" @click="toggleIds(visibleIds, !allSelected)">
                 <SquareCheck v-if="allSelected" /><Square v-else />
                 {{ allSelected ? '取消全选' : '全选当前' }}
               </button>
-              <button class="erase" :disabled="!selected.size" @click="previewDelete(selected)">
+              <button
+                v-if="onPc"
+                type="button"
+                :disabled="!selectedCompletedPcIds.length"
+                @click="openRewriteSheet(true)"
+              >
+                <Sparkles />转风格 ({{ selectedCompletedPcIds.length }})
+              </button>
+              <button v-if="!onPc || !secureLink" class="erase" :disabled="!selected.size" @click="previewDelete(selected)">
                 <Trash2 />删除 ({{ selected.size }})
               </button>
               <button @click="exitSelection">退出</button>
             </div>
-            <div v-else-if="(!onPc || !secureLink) && (visibleIds.length || activeFolder)" class="batch-bar">
-              <button :disabled="!visibleIds.length" @click="selecting = true"><ListChecks />批量删除</button>
-              <button v-if="activeFolder && !query.trim()" class="erase" @click="deleteTopic">
+            <div v-else-if="(onPc && completedPcNotes.length) || ((!onPc || !secureLink) && (visibleIds.length || activeFolder))" class="batch-bar">
+              <button v-if="onPc && completedPcNotes.length" type="button" @click="openRewriteSheet(false)">
+                <Sparkles />{{ activeFolder && !query.trim() ? '本专题转风格' : '批量转风格' }}
+              </button>
+              <button v-if="!onPc || !secureLink" :disabled="!visibleIds.length" @click="selecting = true"><ListChecks />批量删除</button>
+              <button v-if="(!onPc || !secureLink) && activeFolder && !query.trim()" class="erase" @click="deleteTopic">
                 <Trash2 />删除整个专题
               </button>
             </div>
@@ -2367,6 +2684,21 @@ onBeforeUnmount(() => {
 
 
             <template v-if="pcConnected">
+              <div v-if="rewriteSnapshot && rewriteActiveCount > 0" class="active-queue-banner mb-3">
+                <LoaderCircle class="spin" />
+                <span>
+                  正在批量转「{{ rewriteSnapshot.style_label || rewriteSnapshot.style }}」：{{ rewriteFinishedCount }} / {{ rewriteSnapshot.items.length }} 篇
+                </span>
+                <button
+                  v-if="rewriteQueuedCount > 0"
+                  type="button"
+                  class="mini-paste"
+                  :disabled="rewriteCancelling"
+                  @click="cancelBatchRewrite"
+                >
+                  取消排队
+                </button>
+              </div>
               <h2>
                 <ListChecks />电脑生成任务
                 <button v-if="pcNotes.length && !secureLink" @click="librarySource = 'pc'; go(1); selecting = true">批量删除</button>
@@ -2505,6 +2837,115 @@ onBeforeUnmount(() => {
             <strong>此操作无法撤销。</strong>
             <button class="primary" :disabled="deleting" @click="back">取消</button>
             <button class="danger" :disabled="deleting" @click="remove">{{ deleting ? '正在删除…' : '确认删除' }}</button>
+          </template>
+          <template v-else-if="prompt === 'episodes'">
+            <h2><LibraryBig />{{ episodeScopeLabel }}（共 {{ episodeContext.items.length }} 篇）</h2>
+            <p>按课程顺序自动跳过未完成项，点击任意分集即可无缝切换阅读。</p>
+            <div class="ep-sheet-list">
+              <button
+                v-for="(item, idx) in episodeContext.items"
+                :key="item.id"
+                type="button"
+                class="ep-sheet-item"
+                :aria-current="(remoteCurrent || current)?.id === item.id"
+                :disabled="loadingRemoteNote"
+                @click="jumpToEpisode(item)"
+              >
+                <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
+                <span class="ep-title">{{ item.title }}</span>
+                <Check v-if="(remoteCurrent || current)?.id === item.id" />
+              </button>
+            </div>
+          </template>
+          <template v-else-if="prompt === 'rewrite'">
+            <h2><Sparkles />批量转换笔记风格</h2>
+            <p>按专题文件夹或勾选范围批量新增风格版本，保留原有笔记版本不丢失。</p>
+            <div class="filters !pb-2">
+              <button
+                type="button"
+                :class="{ active: rewriteScope === 'all' }"
+                @click="selectRewriteScope('all')"
+              >
+                全部已完成 ({{ completedPcNotes.length }})
+              </button>
+              <button
+                v-if="ungroupedCompletedCount > 0"
+                type="button"
+                :class="{ active: rewriteScope === 'ungrouped' }"
+                @click="selectRewriteScope('ungrouped')"
+              >
+                最新单条 ({{ ungroupedCompletedCount }})
+              </button>
+              <button
+                v-for="g in pcTopics"
+                :key="g.id"
+                type="button"
+                :class="{ active: rewriteScope === g.id }"
+                @click="selectRewriteScope(g.id)"
+              >
+                📁 {{ g.name }} ({{ pcGroupCompletedCount.get(g.id) || 0 }})
+              </button>
+            </div>
+
+            <label class="rewrite-field-label">
+              目标笔记风格
+              <select v-model="rewriteStyle" aria-label="目标笔记风格">
+                <option v-for="s in styles" :key="s.value" :value="s.value">{{ s.label }}</option>
+              </select>
+            </label>
+
+            <label class="check-line">
+              <input v-model="rewriteForce" type="checkbox" />
+              已有同风格版本时重新生成（不勾选则直接复用切换）
+            </label>
+
+            <div class="rewrite-toolbar">
+              <button
+                type="button"
+                class="rewrite-check-toggle"
+                :disabled="!rewriteCandidates.length"
+                @click="rewriteAllSelected ? rewriteClearSelection() : rewriteSelectAll()"
+              >
+                <SquareCheck v-if="rewriteAllSelected" />
+                <Square v-else />
+                <span>已选 {{ rewriteSelectedCount }} / {{ rewriteCandidates.length }} 篇</span>
+              </button>
+              <div class="rewrite-quick-btns">
+                <button type="button" :disabled="!rewriteCandidates.length || rewriteAllSelected" @click="rewriteSelectAll">全选</button>
+                <button type="button" :disabled="!rewriteCandidates.length" @click="rewriteInvertSelection">反选</button>
+                <button type="button" :disabled="!rewriteSelectedCount" @click="rewriteClearSelection">清空</button>
+              </div>
+            </div>
+
+            <div v-if="!rewriteCandidates.length" class="paper p-3 text-[13px] text-muted">
+              当前文件夹暂无已生成完成的笔记。
+            </div>
+            <div v-else class="rewrite-sheet-list">
+              <button
+                v-for="(item, idx) in rewriteCandidates"
+                :key="item.id"
+                type="button"
+                class="rewrite-sheet-item"
+                :aria-pressed="rewriteSelectedIds.has(item.id)"
+                @click="toggleRewriteNote(item.id)"
+              >
+                <SquareCheck v-if="rewriteSelectedIds.has(item.id)" />
+                <Square v-else />
+                <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
+                <span class="ep-title">{{ item.title }}</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="primary"
+              :disabled="rewriteSubmitting || !rewriteSelectedCount"
+              @click="submitBatchRewrite"
+            >
+              <LoaderCircle v-if="rewriteSubmitting" class="spin" />
+              <Sparkles v-else />
+              <span>{{ rewriteSubmitting ? '正在提交到电脑…' : `开始转换 ${rewriteSelectedCount} 篇笔记` }}</span>
+            </button>
           </template>
           <template v-else>
             <h2>放弃未保存的修改？</h2>

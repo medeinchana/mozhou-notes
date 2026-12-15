@@ -208,7 +208,7 @@ class RemoteLink:
                 return 403, b""
             body = self._accept(request["name"])
         else:
-            if request.get("method") == "POST":
+            if request.get("method") in ("POST", "DELETE"):
                 # 仅在写操作前持久化短期防重放标记。轮询和阅读不写文件。
                 writes = {k: v for k, v in self.config.get("writes", {}).items() if v >= now}
                 digest = b64(hashlib.sha256(uid.encode() + packet[:12]).digest())

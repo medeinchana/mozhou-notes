@@ -3,9 +3,11 @@ import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, 
 import { useRoute, useRouter } from 'vue-router'
 import {
   ArrowLeft,
+  ArrowRight,
   ArrowUpRight,
   BookOpen,
   CalendarDays,
+  ChevronLeft,
   ChevronRight,
   Expand,
   FileText,
@@ -55,7 +57,7 @@ import {
 } from '@/services/api'
 import VisualModePicker from '@/components/note/VisualModePicker.vue'
 import { openObsidianUri } from '@/utils/obsidian'
-import { useLibraryStore } from '@/stores/library'
+import { compareCourseSequence, useLibraryStore, type NoteSummary } from '@/stores/library'
 import { cleanNoteTitle } from '@/utils/note'
 import {
   copyTextToClipboard,
@@ -297,6 +299,105 @@ const duration = computed(() => {
 })
 const createdAt = computed(() => formatDate(note.value?.created_at || null))
 const groupName = computed(() => library.groupName(note.value?.group_id ?? null))
+const episodeMenu = ref<HTMLDetailsElement | null>(null)
+const episodeListEl = ref<HTMLElement | null>(null)
+let preserveReadingFlowOnce = false
+
+/**
+ * 连续阅读可读序列（仅包含已生成完成的笔记，自动跳过生成中/失败项）：
+ * - 专题文件夹内：按课程分集集数自然序升序（P1 → P2 → P3）
+ * - 未分组单条笔记：按创建时间先后升序（createdAtTs 升序）
+ */
+const completedSiblingNotes = computed<NoteSummary[]>(() => {
+  const current = note.value
+  if (!current || current.id === 'demo') return []
+  const targetGroupId = current.group_id ?? null
+  const pool = library.notes.filter(
+    item => (item.groupId ?? null) === targetGroupId && item.status === 'done',
+  )
+  // 若当前阅读的笔记刚在后台生成完成、store 尚未包含或状态未刷新，合并入列以保证精确定位
+  if (isCompletedNote.value && !pool.some(item => item.id === current.id)) {
+    const createdTs = current.created_at ? (Date.parse(current.created_at) || 0) : 0
+    pool.push({
+      id: current.id,
+      videoId: current.video_id || '',
+      title: cleanNoteTitle(current.title || ''),
+      sourceTitle: current.title || '',
+      author: platformLabel.value,
+      platform: (current.platform || '').toLowerCase(),
+      platformLabel: platformLabel.value,
+      coverUrl: current.cover_url || null,
+      duration: duration.value,
+      durationSeconds: Number(current.duration || 0),
+      style: current.style || '',
+      versionCount: current.version_count ?? 1,
+      status: 'done',
+      createdAt: createdAt.value,
+      relativeDate: '',
+      createdAtTs: createdTs,
+      updatedAtTs: createdTs,
+      groupId: targetGroupId,
+    })
+  }
+  if (targetGroupId) {
+    return [...pool].sort(compareCourseSequence)
+  }
+  return [...pool].sort((a, b) => {
+    const diff = (a.createdAtTs || 0) - (b.createdAtTs || 0)
+    if (diff !== 0) return diff
+    return a.title.localeCompare(b.title, 'zh-CN', { numeric: true })
+  })
+})
+
+const currentSiblingIndex = computed(() => {
+  const curId = note.value?.id
+  if (!curId) return -1
+  return completedSiblingNotes.value.findIndex(item => item.id === curId)
+})
+
+const prevSiblingNote = computed<NoteSummary | null>(() =>
+  currentSiblingIndex.value > 0 ? completedSiblingNotes.value[currentSiblingIndex.value - 1] : null,
+)
+
+const nextSiblingNote = computed<NoteSummary | null>(() =>
+  currentSiblingIndex.value >= 0 && currentSiblingIndex.value + 1 < completedSiblingNotes.value.length
+    ? completedSiblingNotes.value[currentSiblingIndex.value + 1]
+    : null,
+)
+
+const folderLibraryRoute = computed(() =>
+  note.value?.group_id
+    ? { path: '/library', query: { group: note.value.group_id } }
+    : { path: '/library' },
+)
+
+function navigateToSiblingNote(targetId: string) {
+  if (!targetId || targetId === note.value?.id) {
+    if (episodeMenu.value) episodeMenu.value.open = false
+    return
+  }
+  if (episodeMenu.value) episodeMenu.value.open = false
+  preserveReadingFlowOnce = true
+  const tabSuffix =
+    activeTab.value === 'note'
+      ? ''
+      : activeTab.value === 'illustrated'
+        ? '/illustrated'
+        : `/${activeTab.value}`
+  void router.push(`/notes/${encodeURIComponent(targetId)}${tabSuffix}`)
+}
+
+function onEpisodeMenuToggle(event: Event) {
+  const details = event.currentTarget as HTMLDetailsElement | null
+  if (!details?.open) return
+  void nextTick(() => {
+    const container = episodeListEl.value
+    const activeItem = container?.querySelector<HTMLElement>('[data-current-episode="true"]')
+    if (container && activeItem) {
+      container.scrollTop = Math.max(0, activeItem.offsetTop - container.clientHeight / 2 + activeItem.offsetHeight / 2)
+    }
+  })
+}
 
 const reading = computed(() =>
   (activeTab.value === 'note' && !!plainMarkdown.value) ||
@@ -977,9 +1078,17 @@ function jumpToSource(source: ApiChatSource) {
 }
 
 async function loadNote() {
+  const keepFlow = preserveReadingFlowOnce
+  preserveReadingFlowOnce = false
+  const previousTab = activeTab.value
+  const previousFocused = focused.value
+
   scrollToTop(true)
-  focused.value = false
+  if (!keepFlow) {
+    focused.value = false
+  }
   outlineOpen.value = false
+  if (episodeMenu.value) episodeMenu.value.open = false
   loading.value = true
   error.value = ''
   rewriteOpen.value = false
@@ -996,16 +1105,31 @@ async function loadNote() {
   visualResults.value = {}
   visualRunningMessage.value = ''
   clearVisualPoll()
+  // 边跑边看时静默刷新笔记库列表，确保刚生成完的下一集立即出现在可读导航里
+  if (library.loaded && !library.loading) {
+    void library.load()
+  }
   try {
     note.value = await api.getNote(String(route.params.id))
     if (versions.value.some(v => v.style && !builtinStyles.value.some(item => item.value === v.style))) {
       void loadRewriteMeta()
     }
     route.meta.crumb = `笔记库 / ${note.value.title}`
-    if (!route.params.tab) {
-      activeTab.value = /!\[[^\]]*\]\(\s*\/media\/vision\//i.test(note.value.markdown || '')
-        ? 'illustrated'
-        : 'note'
+    const hasVisionImgs = /!\[[^\]]*\]\(\s*\/media\/vision\//i.test(note.value.markdown || '')
+    if (keepFlow) {
+      // 保持连续阅读心流：保留之前的标签页，若之前在图文页但新笔记无配图则平滑回退到文字笔记
+      if (previousTab === 'illustrated' && !hasVisionImgs) {
+        activeTab.value = 'note'
+      } else {
+        activeTab.value = previousTab
+      }
+      if (previousFocused && reading.value) {
+        focused.value = true
+      }
+    } else if (!route.params.tab) {
+      activeTab.value = hasVisionImgs ? 'illustrated' : 'note'
+    } else if (activeTab.value === 'illustrated' && !hasVisionImgs) {
+      activeTab.value = 'note'
     }
     if (note.value.id && note.value.id !== 'demo') {
       if ((note.value.status || '').toUpperCase() === 'PREPARED') {
@@ -1126,7 +1250,68 @@ watch(activeTab, tab => {
               <ArrowLeft :size="16" /> 笔记库
             </RouterLink>
             <ChevronRight :size="13" aria-hidden="true" />
-            <span class="reader-folder"><Folder :size="14" /><span class="truncate">{{ groupName }}</span></span>
+            <details
+              v-if="completedSiblingNotes.length > 0"
+              ref="episodeMenu"
+              name="reader-tools"
+              class="reader-menu reader-episode-menu min-w-0"
+              @toggle="onEpisodeMenuToggle"
+            >
+              <summary
+                class="reader-episode-trigger"
+                :title="`点击展开「${groupName}」可读分集选单`"
+                :aria-label="`${groupName} 分集选单`"
+              >
+                <Folder :size="14" class="text-accent" />
+                <span class="truncate">{{ groupName }}</span>
+                <span v-if="currentSiblingIndex >= 0" class="reader-episode-pill tabular-nums">
+                  {{ currentSiblingIndex + 1 }} / {{ completedSiblingNotes.length }}
+                </span>
+                <ChevronDown :size="13" />
+              </summary>
+              <div
+                class="reader-episode-dropdown"
+                aria-label="可读分集选单"
+              >
+                <div class="flex items-center justify-between gap-2 border-b border-line-soft px-3.5 py-2.5">
+                  <span class="truncate text-xs font-semibold text-ink">
+                    {{ note?.group_id ? groupName : '未分组笔记' }}（可读 {{ completedSiblingNotes.length }} 篇）
+                  </span>
+                  <RouterLink
+                    :to="folderLibraryRoute"
+                    class="shrink-0 text-[11.5px] font-medium text-accent hover:underline"
+                    @click="episodeMenu && (episodeMenu.open = false)"
+                  >
+                    返回列表 →
+                  </RouterLink>
+                </div>
+                <ul ref="episodeListEl" class="max-h-[320px] divide-y divide-line-soft overflow-y-auto py-1">
+                  <li v-for="(ep, idx) in completedSiblingNotes" :key="ep.id">
+                    <button
+                      type="button"
+                      :data-current-episode="ep.id === note?.id ? 'true' : undefined"
+                      class="flex w-full items-center gap-2.5 px-3.5 py-2 text-left text-[12.5px] transition-colors"
+                      :class="
+                        ep.id === note?.id
+                          ? 'bg-accent-soft/75 font-semibold text-accent'
+                          : 'text-ink-2 hover:bg-surface-2/65 hover:text-ink'
+                      "
+                      @click="navigateToSiblingNote(ep.id)"
+                    >
+                      <span class="w-5 shrink-0 font-mono text-[11px] opacity-75 tabular-nums">
+                        {{ String(idx + 1).padStart(2, '0') }}
+                      </span>
+                      <span class="min-w-0 flex-1 truncate" :title="ep.title">{{ ep.title }}</span>
+                      <Check v-if="ep.id === note?.id" :size="13.5" class="shrink-0 text-accent" />
+                      <span v-else-if="ep.duration && ep.duration !== '--:--'" class="shrink-0 font-mono text-[11px] text-faint tabular-nums">
+                        {{ ep.duration }}
+                      </span>
+                    </button>
+                  </li>
+                </ul>
+              </div>
+            </details>
+            <span v-else class="reader-folder"><Folder :size="14" /><span class="truncate">{{ groupName }}</span></span>
           </nav>
           <div class="note-actions reader-actions">
             <button
@@ -2016,6 +2201,70 @@ watch(activeTab, tab => {
               <div v-else>
                 <ChatPanelAsync :task-id="String(note?.id || '')" @cite="jumpToSource" />
               </div>
+
+              <!-- 文末连续阅读导航（上一篇 / 下一篇双卡片） -->
+              <nav
+                v-if="
+                  !isPrepared &&
+                  ['note', 'illustrated', 'organized'].includes(activeTab) &&
+                  completedSiblingNotes.length > 1 &&
+                  currentSiblingIndex >= 0
+                "
+                class="reader-episode-footer"
+                aria-label="上下篇笔记切换"
+              >
+                <div class="reader-episode-footer-meta">
+                  <span class="inline-flex min-w-0 items-center gap-1.5 truncate">
+                    <Folder :size="13.5" class="shrink-0 text-accent" />
+                    <span class="truncate">{{ note?.group_id ? groupName : '未分组笔记' }}</span>
+                    <span class="shrink-0 text-faint">·</span>
+                    <span class="shrink-0 tabular-nums">第 {{ currentSiblingIndex + 1 }} / {{ completedSiblingNotes.length }} 篇</span>
+                  </span>
+                  <RouterLink :to="folderLibraryRoute" class="shrink-0 font-medium text-accent hover:underline">
+                    返回{{ note?.group_id ? '专题' : '列表' }}
+                  </RouterLink>
+                </div>
+
+                <div class="reader-episode-cards">
+                  <button
+                    v-if="prevSiblingNote"
+                    type="button"
+                    class="reader-episode-card is-prev"
+                    :title="prevSiblingNote.title"
+                    @click="navigateToSiblingNote(prevSiblingNote.id)"
+                  >
+                    <span class="reader-episode-card-kicker">
+                      <ChevronLeft :size="14" /> 上一篇（第 {{ currentSiblingIndex }} 篇）
+                    </span>
+                    <span class="reader-episode-card-title">{{ prevSiblingNote.title }}</span>
+                  </button>
+                  <div v-else class="reader-episode-card is-empty" aria-disabled="true">
+                    <span class="reader-episode-card-kicker">上一篇</span>
+                    <span class="reader-episode-card-empty">当前已是第一篇</span>
+                  </div>
+
+                  <button
+                    v-if="nextSiblingNote"
+                    type="button"
+                    class="reader-episode-card is-next"
+                    :title="nextSiblingNote.title"
+                    @click="navigateToSiblingNote(nextSiblingNote.id)"
+                  >
+                    <span class="reader-episode-card-kicker justify-end">
+                      下一篇（第 {{ currentSiblingIndex + 2 }} 篇） <ArrowRight :size="14" />
+                    </span>
+                    <span class="reader-episode-card-title text-right">{{ nextSiblingNote.title }}</span>
+                  </button>
+                  <RouterLink
+                    v-else
+                    :to="folderLibraryRoute"
+                    class="reader-episode-card is-empty items-end text-right hover:border-accent/50"
+                  >
+                    <span class="reader-episode-card-kicker justify-end">已是最后一篇可读笔记</span>
+                    <span class="reader-episode-card-empty text-accent">返回{{ note?.group_id ? '专题书架' : '笔记库' }} →</span>
+                  </RouterLink>
+                </div>
+              </nav>
             </div>
           </div>
         </div>

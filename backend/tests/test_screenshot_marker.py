@@ -1,42 +1,25 @@
-import importlib.util
-import pathlib
-import unittest
+"""墨舟笔记 `screenshot_marker` 截图时间标记解析与代码块跳过单测。"""
+from __future__ import annotations
+
+from app.utils.screenshot_marker import extract_screenshot_timestamps
 
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "app" / "utils" / "screenshot_marker.py"
-spec = importlib.util.spec_from_file_location("screenshot_marker", MODULE_PATH)
-if spec is None or spec.loader is None:
-    raise ImportError("screenshot_marker module spec not found")
-screenshot_marker = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(screenshot_marker)
-extract_screenshot_timestamps = screenshot_marker.extract_screenshot_timestamps
+def test_extract_ignores_fenced_code_and_invalid_sixty_second_clock() -> None:
+    doc = "```py\nScreenshot-00:01\n```\nScreenshot-[01:05:12] Screenshot-01:60"
+    assert extract_screenshot_timestamps(doc) == [("Screenshot-[01:05:12]", 3912)]
 
 
-class TestScreenshotMarker(unittest.TestCase):
-    def test_hours_and_code_in_classroom_notes(self):
-        text = "```py\nScreenshot-00:01\n```\nScreenshot-[01:05:12] Screenshot-01:60"
-        self.assertEqual(extract_screenshot_timestamps(text), [("Screenshot-[01:05:12]", 3912)])
-
-    def test_long_course_timestamp(self):
-        self.assertEqual(extract_screenshot_timestamps("*Screenshot-[105:06]"), [("*Screenshot-[105:06]", 6306)])
-
-    def test_extract_accepts_star_bracket_format(self):
-        markdown = "A\n*Screenshot-[01:02]\nB"
-        matches = extract_screenshot_timestamps(markdown)
-        self.assertEqual(matches, [("*Screenshot-[01:02]", 62)])
-
-    def test_extract_accepts_legacy_formats(self):
-        markdown = "*Screenshot-03:04 and Screenshot-[05:06]"
-        matches = extract_screenshot_timestamps(markdown)
-        self.assertEqual(
-            matches,
-            [
-                ("*Screenshot-03:04", 184),
-                ("Screenshot-[05:06]", 306),
-            ],
-        )
+def test_extract_supports_cumulative_minutes_over_one_hour() -> None:
+    assert extract_screenshot_timestamps("*Screenshot-[105:06]") == [("*Screenshot-[105:06]", 6306)]
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_extract_supports_starred_bracket_syntax() -> None:
+    assert extract_screenshot_timestamps("A\n*Screenshot-[01:02]\nB") == [("*Screenshot-[01:02]", 62)]
+
+
+def test_extract_supports_inline_legacy_marker_variants() -> None:
+    doc = "*Screenshot-03:04 and Screenshot-[05:06]"
+    assert extract_screenshot_timestamps(doc) == [
+        ("*Screenshot-03:04", 184),
+        ("Screenshot-[05:06]", 306),
+    ]

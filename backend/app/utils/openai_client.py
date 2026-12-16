@@ -1,51 +1,54 @@
-"""统一构造 OpenAI 兼容客户端：注入全局代理 + 校验 api_key。
+"""墨舟笔记 OpenAI 兼容 SDK 客户端统一构造器（凭证前置校验与代理注入）。"""
+from __future__ import annotations
 
-为什么要这一层：
-  - 代理：openai SDK 默认只认进程级 HTTP_PROXY 环境变量，桌面端用户在 UI 里
-    填的代理需要显式塞进 httpx.Client 才生效。
-  - api_key 校验：空 key 会让 httpx 拼出非法 header `Bearer `，抛出
-    `httpx.LocalProtocolError: Illegal header value b'Bearer '` 这种天书报错。
-    在入口挡掉，给用户「xxx 的 API Key 未配置」这种能看懂的提示。
-"""
-from typing import TYPE_CHECKING, Optional
-
-if TYPE_CHECKING:
-    from openai import OpenAI
+from typing import TYPE_CHECKING, Any
 
 from app.services.proxy_config_manager import ProxyConfigManager
 from app.utils.logger import get_logger
 
+if TYPE_CHECKING:
+    from openai import OpenAI
+
 logger = get_logger(__name__)
+
+_DEFAULT_PROXY_TIMEOUT = 600.0
 
 
 def build_openai_client(
-    api_key: Optional[str],
-    base_url: Optional[str],
+    api_key: str | None,
+    base_url: str | None,
     *,
     key_label: str = "API Key",
-    timeout: Optional[float] = None,
-    max_retries: Optional[int] = None,
-) -> "OpenAI":
-    """构造 OpenAI 客户端。api_key 为空直接抛清晰错误；代理已配置则注入。
-
-    key_label 用于错误提示，例如 "Groq 的 API Key" / "OpenAI 供应商的 API Key"。
-    """
-    if not api_key or not str(api_key).strip():
+    timeout: float | None = None,
+    max_retries: int | None = None,
+) -> OpenAI:
+    """构造注入了全局代理并完成非空凭证检查的 `OpenAI` 客户端。"""
+    cleaned_key = str(api_key or "").strip()
+    if not cleaned_key:
         raise ValueError(f"{key_label} 未配置，请先在「设置」里填写后再使用")
 
     from openai import OpenAI
 
-    kwargs = {"api_key": str(api_key).strip(), "base_url": base_url}
+    client_opts: dict[str, Any] = {
+        "api_key": cleaned_key,
+        "base_url": base_url,
+    }
     if timeout is not None:
-        kwargs["timeout"] = timeout
+        client_opts["timeout"] = timeout
     if max_retries is not None:
-        kwargs["max_retries"] = max_retries
+        client_opts["max_retries"] = max_retries
 
     proxy_url = ProxyConfigManager().get_proxy_url()
     if proxy_url:
-        # 延迟 import httpx：仅在确实要走代理时才需要
         import httpx
-        kwargs["http_client"] = httpx.Client(proxy=proxy_url, timeout=timeout or 600.0)
-        logger.info("OpenAI 客户端已启用代理")
 
-    return OpenAI(**kwargs)
+        client_opts["http_client"] = httpx.Client(
+            proxy=proxy_url,
+            timeout=timeout if timeout is not None else _DEFAULT_PROXY_TIMEOUT,
+        )
+        logger.info("OpenAI 兼容客户端已挂载全局代理")
+
+    return OpenAI(**client_opts)
+
+
+__all__ = ["build_openai_client"]

@@ -1,20 +1,23 @@
+"""大模型总结输入载荷模型。"""
+
 from dataclasses import dataclass
-from typing import List, Union, Optional
+from typing import Any
 
 from app.models.transcriber_model import TranscriptSegment
 
 
 @dataclass
 class GPTSource:
-    segment: Union[List[TranscriptSegment], List]
-    title: str
-    tags:str
-    screenshot: Optional[bool] = False
-    link: Optional[bool] = False
-    style: Optional[str] = None
-    extras: Optional[str] = None
-    _format: Optional[list] = None
-    video_img_urls:  Optional[list] = None
-    checkpoint_key: Optional[str] = None
-    visual_only: bool = False
+    """封装送往 LLM 总结器的字幕分段、风格、视觉图片与断点续跑标识。"""
 
+    segment: list[TranscriptSegment] | list[Any]
+    title: str
+    tags: str | list[str]
+    screenshot: bool | None = False
+    link: bool | None = False
+    style: str | None = None
+    extras: str | None = None
+    _format: list[str] | None = None
+    video_img_urls: list[str] | None = None
+    checkpoint_key: str | None = None
+    visual_only: bool = False

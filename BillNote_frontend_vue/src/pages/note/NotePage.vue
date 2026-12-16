@@ -58,7 +58,16 @@ import {
 import VisualModePicker from '@/components/note/VisualModePicker.vue'
 import { openObsidianUri } from '@/utils/obsidian'
 import { compareCourseSequence, useLibraryStore, type NoteSummary } from '@/stores/library'
-import { cleanNoteTitle } from '@/utils/note'
+import {
+  cleanNoteTitle,
+  formatClockOffset,
+  formatIsoDate,
+  formatMediaDuration,
+  groupTranscriptParagraphs,
+  resolveOriginalSourceUrl,
+  sanitizeExportFilename,
+  triggerBlobDownload,
+} from '@/utils/note'
 import {
   copyTextToClipboard,
   createMarkdownRenderer,
@@ -79,7 +88,6 @@ import { applyArticleFontSize, articleFontSize } from '@/design/themes'
 import ReadingOutline from '@/components/note/ReadingOutline.vue'
 import { useReadingPosition } from './useReadingPosition'
 import './reader.css'
-import { mockNote } from '@/mock/note'
 import RetryTaskForm from '@/components/note/RetryTaskForm.vue'
 import PlatformBadge from '@/components/common/PlatformBadge.vue'
 
@@ -295,9 +303,9 @@ const duration = computed(() => {
   if (isImagePostNote.value && !rawDur) {
     return galleryImageCount.value > 0 ? `${galleryImageCount.value} 张原图` : '图文笔记'
   }
-  return formatDuration(rawDur)
+  return formatMediaDuration(rawDur)
 })
-const createdAt = computed(() => formatDate(note.value?.created_at || null))
+const createdAt = computed(() => formatIsoDate(note.value?.created_at))
 const groupName = computed(() => library.groupName(note.value?.group_id ?? null))
 const episodeMenu = ref<HTMLDetailsElement | null>(null)
 const episodeListEl = ref<HTMLElement | null>(null)
@@ -310,7 +318,7 @@ let preserveReadingFlowOnce = false
  */
 const completedSiblingNotes = computed<NoteSummary[]>(() => {
   const current = note.value
-  if (!current || current.id === 'demo') return []
+  if (!current || !current.id) return []
   const targetGroupId = current.group_id ?? null
   const pool = library.notes.filter(
     item => (item.groupId ?? null) === targetGroupId && item.status === 'done',
@@ -488,100 +496,23 @@ function toggleFocus() {
 }
 
 const segments = computed<ApiTranscriptSegment[]>(() => note.value?.transcript?.segments || [])
-
-const organized = computed(() => {
-  if (isImagePostNote.value) {
-    return segments.value
-      .map(seg => ({ start: seg.start, end: seg.end, text: (seg.text || '').trim() }))
-      .filter(seg => Boolean(seg.text))
-  }
-  const groups: Array<{ start: number; end: number; text: string }> = []
-  let buffer: string[] = []
-  let start = 0
-  let end = 0
-  let chars = 0
-  let last = ''
-
-  const flush = () => {
-    if (!buffer.length) return
-    groups.push({ start, end, text: buffer.join('') })
-    buffer = []
-    chars = 0
-  }
-
-  for (const segment of segments.value) {
-    const text = cleanFiller(segment.text)
-    if (!text || text === last) continue
-    last = text
-    if (!buffer.length) start = segment.start
-    buffer.push(text)
-    end = segment.end
-    chars += text.length
-    if (chars >= 180 || buffer.length >= 5) flush()
-  }
-  flush()
-  return groups
-})
-
-function cleanFiller(text: string): string {
-  return text
-    .replace(
-      /(嗯+|啊+|呃+|额+|哎+|哎呀|那个|那么|这个|就是说|然后呢|对吧|是吧|这个这个|就是就是|其实|反正|怎么说呢|你知道吧)/g,
-      '',
-    )
-    .replace(/[，,]\s*[，,]+/g, '，')
-    .replace(/^[，。！？、；：\s]+/, '')
-    .replace(/[ \t]{2,}/g, ' ')
-    .trim()
-}
-
-function formatDuration(seconds: number): string {
-  if (!seconds) return '--:--'
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`
-}
-
-function formatTime(seconds: number): string {
-  const m = Math.floor(seconds / 60)
-  const s = Math.floor(seconds % 60)
-  return `${m}:${String(s).padStart(2, '0')}`
-}
-
-function formatDate(value: string | null): string {
-  if (!value) return ''
-  const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? value : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-}
+const organized = computed(() => groupTranscriptParagraphs(segments.value, isImagePostNote.value))
+const formatTime = formatClockOffset
 
 function openOriginal() {
-  const directSource = (note.value?.audio_meta?.raw_info as { source_url?: string } | undefined)?.source_url?.trim()
-  if (directSource && /^https?:\/\//i.test(directSource)) {
-    window.open(directSource, '_blank', 'noopener')
-    return
-  }
-  const rawId = note.value?.video_id?.trim() || ''
-  const platform = note.value?.platform
-  if (rawId.startsWith('/uploads/') || rawId.startsWith('/media/')) {
-    window.open(rawId, '_blank', 'noopener')
-    return
-  }
-  if (platform === 'local') {
+  const rawSourceUrl = (note.value?.audio_meta?.raw_info as { source_url?: string } | undefined)?.source_url
+  const resolved = resolveOriginalSourceUrl({
+    rawSourceUrl,
+    videoId: note.value?.video_id,
+    platform: note.value?.platform,
+    isImagePost: isImagePostNote.value,
+  })
+  if (!resolved) return
+  if (resolved === 'local-media') {
     router.push('/media')
     return
   }
-  if (!rawId) return
-  if (/^https?:\/\//i.test(rawId)) {
-    window.open(rawId, '_blank', 'noopener')
-    return
-  }
-  const id = rawId.split('_')[0]
-  if (platform === 'douyin') window.open(`https://www.douyin.com/${isImagePostNote.value ? 'note' : 'video'}/${id}`, '_blank', 'noopener')
-  else if (platform === 'xiaohongshu') window.open(`https://www.xiaohongshu.com/explore/${id}`, '_blank', 'noopener')
-  else if (platform === 'youtube') window.open(`https://www.youtube.com/watch?v=${id}`, '_blank', 'noopener')
-  else if (platform === 'kuaishou') window.open(`https://www.kuaishou.com/short-video/${id}`, '_blank', 'noopener')
-  else if (platform === 'bilibili') window.open(`https://www.bilibili.com/video/${id}`, '_blank', 'noopener')
+  window.open(resolved, '_blank', 'noopener')
 }
 
 async function copyFullMarkdown() {
@@ -640,7 +571,7 @@ async function loadRewriteMeta() {
       rewriteModelsLoading.value = false
     }
   }
-  if (noteId && noteId !== 'demo') {
+  if (noteId) {
     void checkVisualAnalysisExists(noteId)
   }
 }
@@ -963,23 +894,8 @@ function deleteVersion() {
   void changeVersion(() => api.deleteNoteVersion(item.id, version, revision), '已删除所选版本。')
 }
 
-function downloadFile(blob: Blob, filename: string) {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  link.remove()
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-}
-
 async function importToObsidian(withMindmap = false) {
   if (!note.value || !markdown.value || obsidianBusy.value || exporting.value) return
-  if (note.value.id === 'demo') {
-    exportError.value = '示例笔记仅供预览，请打开真实生成的笔记后再导入 Obsidian。'
-    return
-  }
   const { id, revision } = note.value
   obsidianBusy.value = true
   exportError.value = ''
@@ -1012,16 +928,12 @@ async function importToObsidian(withMindmap = false) {
 
 async function exportObsidianBundleZip() {
   if (!note.value || !markdown.value || exporting.value || obsidianBusy.value) return
-  if (note.value.id === 'demo') {
-    exportError.value = '示例笔记仅供预览，请打开真实笔记后再打包。'
-    return
-  }
   exporting.value = true
   exportError.value = ''
   if (exportMenu.value) exportMenu.value.open = false
   try {
     const { blob, filename } = await api.downloadObsidianBundle({ note_id: note.value.id, revision: note.value.revision })
-    downloadFile(blob, filename)
+    triggerBlobDownload(blob, filename)
   } catch (cause) {
     exportError.value = cause instanceof Error ? cause.message : '打包 Obsidian 便携包失败，请重试。'
   } finally {
@@ -1034,29 +946,29 @@ async function exportNote(format: 'markdown' | 'mindmap' | 'mindmap-png' | 'bund
   const content = markdown.value
   const titleText = displayTitle.value
   const suffix = versions.value.length > 1 || (note.value?.active_version_id && note.value.active_version_id !== 'original')
-    ? '-' + versionLabel(note.value?.style).replace(/[\\/:*?"<>|]/g, '_') : ''
-  const filename = (titleText.replace(/[\\/:*?"<>|]/g, '_').slice(0, 110) || '学习笔记') + suffix
+    ? '-' + sanitizeExportFilename(versionLabel(note.value?.style), '') : ''
+  const filename = sanitizeExportFilename(titleText).slice(0, 110) + suffix
   exporting.value = true
   exportError.value = ''
   if (exportMenu.value) exportMenu.value.open = false
   try {
     if (format === 'markdown') {
-      downloadFile(new Blob([content], { type: 'text/markdown;charset=utf-8' }), `${filename}.md`)
+      triggerBlobDownload(new Blob([content], { type: 'text/markdown;charset=utf-8' }), `${filename}.md`)
       return
     }
     const { exportMindmapPng, exportMindmapSvg } = await import('@/utils/mindmapExport')
     if (format === 'mindmap-png') {
       const pngBlob = await exportMindmapPng(content, { title: titleText })
-      downloadFile(pngBlob, `${filename}-思维导图.png`)
+      triggerBlobDownload(pngBlob, `${filename}-思维导图.png`)
       return
     }
     const svg = await exportMindmapSvg(content, { title: titleText })
     if (format === 'mindmap') {
-      downloadFile(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${filename}-思维导图.svg`)
+      triggerBlobDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `${filename}-思维导图.svg`)
     } else {
       const { zipSync, strToU8 } = await import('fflate')
       const zip = zipSync({ [`${filename}.md`]: strToU8(content), [`${filename}-思维导图.svg`]: strToU8(svg) })
-      downloadFile(new Blob([new Uint8Array(zip).buffer], { type: 'application/zip' }), `${filename}-笔记与思维导图.zip`)
+      triggerBlobDownload(new Blob([new Uint8Array(zip).buffer], { type: 'application/zip' }), `${filename}-笔记与思维导图.zip`)
     }
   } catch (cause) {
     exportError.value = cause instanceof Error ? cause.message : '导出失败，请重试。'
@@ -1129,7 +1041,13 @@ async function loadNote() {
     void library.load()
   }
   try {
-    note.value = await api.getNote(String(route.params.id))
+    const targetTaskId = String(route.params.id || '').trim()
+    if (!targetTaskId) {
+      note.value = null
+      error.value = '未指定笔记 ID，请从笔记库重新打开。'
+      return
+    }
+    note.value = await api.getNote(targetTaskId)
     if (versions.value.some(v => v.style && !builtinStyles.value.some(item => item.value === v.style))) {
       void loadRewriteMeta()
     }
@@ -1150,7 +1068,7 @@ async function loadNote() {
     } else if (activeTab.value === 'illustrated' && !hasVisionImgs) {
       activeTab.value = 'note'
     }
-    if (note.value.id && note.value.id !== 'demo') {
+    if (note.value.id) {
       if ((note.value.status || '').toUpperCase() === 'PREPARED') {
         void loadPreparedManifest(note.value.id)
       } else {
@@ -1158,24 +1076,8 @@ async function loadNote() {
       }
     }
   } catch (e) {
-    if (String(route.params.id) === 'demo') {
-      note.value = {
-        id: 'demo',
-        video_id: 'BV1xx411c7mD',
-        platform: 'bilibili',
-        title: mockNote.title,
-        duration: 2538,
-        cover_url: null,
-        group_id: null,
-        status: 'SUCCESS',
-        created_at: null,
-        updated_at: null,
-        markdown: mockNote.markdown,
-        transcript: { segments: [] },
-      }
-    } else {
-      error.value = e instanceof Error ? e.message : String(e)
-    }
+    note.value = null
+    error.value = e instanceof Error ? e.message : String(e)
   } finally {
     loading.value = false
   }
@@ -1204,8 +1106,13 @@ watch(() => isPrepared.value && note.value?.id, (id, _, onCleanup) => {
   onCleanup(() => window.clearInterval(timer))
 })
 
-const showVisualPicker = computed(() => activeTab.value === 'illustrated' && isCompletedNote.value &&
-  note.value?.id !== 'demo' && (!hasEmbeddedVisionImages.value || illustrateToolsOpen.value))
+const showVisualPicker = computed(
+  () =>
+    activeTab.value === 'illustrated' &&
+    isCompletedNote.value &&
+    Boolean(note.value?.id) &&
+    (!hasEmbeddedVisionImages.value || illustrateToolsOpen.value),
+)
 watch(showVisualPicker, async visible => {
   if (!visible) return
   visualConfig.value = await api.getVisualConfig().catch(() => null)
@@ -1435,7 +1342,7 @@ watch(activeTab, tab => {
                 <MoreHorizontal :size="15" />
               </summary>
               <div class="absolute right-0 top-10 z-30 w-[180px] rounded-xl border border-line bg-surface p-1.5 shadow-lg">
-                <template v-if="activeTab === 'illustrated' && isCompletedNote && note?.id !== 'demo'">
+                <template v-if="activeTab === 'illustrated' && isCompletedNote && note?.id">
                   <div class="reader-pref-label mx-2 mt-1">图文工具</div>
                   <button type="button" class="reader-pref-action" @click="showIllustrationTools(false)">
                     <RefreshCw :size="14" />{{ illustrateToolsOpen ? '收起重配面板' : '重配图文' }}
@@ -1846,7 +1753,7 @@ watch(activeTab, tab => {
                         或者改用后台自动模型直接生成笔记 ›
                       </summary>
                       <RetryTaskForm
-                        v-if="note && note.id !== 'demo'"
+                        v-if="note?.id"
                         :task-id="note.id"
                         @queued="library.load(); router.push(`/tasks/${note.id}`)"
                       />
@@ -2111,7 +2018,7 @@ watch(activeTab, tab => {
                           <button
                             type="button"
                             class="mt-5 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-white disabled:opacity-55"
-                            :disabled="illustratingAuto || illustratingPrepare || !illustrateReady || mergingLegacyVisual || Boolean(visualRunningMessage) || !isCompletedNote || note?.id === 'demo'"
+                            :disabled="illustratingAuto || illustratingPrepare || !illustrateReady || mergingLegacyVisual || Boolean(visualRunningMessage) || !isCompletedNote || !note?.id"
                             @click="runAutoIllustrate"
                           >
                             <LoaderCircle v-if="illustratingAuto" :size="13.5" class="animate-spin" />
@@ -2134,7 +2041,7 @@ watch(activeTab, tab => {
                           <button
                             type="button"
                             class="mt-5 inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-lg border border-accent/40 bg-accent-soft px-4 text-[13px] font-medium text-accent hover:border-accent disabled:opacity-55"
-                            :disabled="illustratingAuto || illustratingPrepare || note?.id === 'demo'"
+                            :disabled="illustratingAuto || illustratingPrepare || !note?.id"
                             @click="runPrepareIllustrateHandoff"
                           >
                             <LoaderCircle v-if="illustratingPrepare" :size="13.5" class="animate-spin" />

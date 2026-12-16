@@ -1,74 +1,76 @@
-"""
-Patch yt-dlp's Bilibili extractor to inject the dm_img_* / web_location
-risk-control parameters required by Bilibili's wbi/playurl gateway.
+"""墨舟笔记 B 站 `wbi/playurl` 接口风控指纹参数补丁。
 
-Background
-----------
-Around 2026-06 Bilibili's ``x/player/wbi/playurl`` gateway began rejecting
-requests that omit the browser fingerprint params
-``dm_img_list`` / ``dm_img_str`` / ``dm_cover_img_str`` / ``dm_img_inter`` +
-``web_location`` with **HTTP 412**. Current yt-dlp (incl. the latest release)
-does not send these for the playurl endpoint, so any video whose web page does
-*not* inline ``playinfo`` — forcing yt-dlp onto the API path — fails with 412.
-Refreshing cookies does not help; the params themselves are missing.
-
-We inject dummy-but-well-formed values *before* wbi signing. The value shapes
-deliberately mirror yt-dlp's own usage of the same fields for the
-``x/space/wbi/arc/search`` endpoint (``BiliBiliSpaceIE``), which is the only
-place upstream currently sends them.
+针对 B 站播放网关对缺失 `dm_img_*` / `web_location` 参数返回 HTTP 412 的限制，
+在 `yt-dlp` 执行 WBI 签名前幂等注入合规浏览器视口参数，且调用方显式传入的查询参数始终优先。
 """
+from __future__ import annotations
+
 import base64
+import functools
 import logging
-import random
+import secrets
 import string
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
+_SENTINEL_ATTR = "_mozhou_bili_dm_patched"
+_WEB_LOCATION_CODE = 1550101
+_DM_INTER_PAYLOAD = '{"ds":[],"wh":[6093,6631,31],"of":[430,760,380]}'
+_ALPHABET = string.ascii_letters + string.digits + " -_."
 
-def build_dm_img_params() -> dict:
-    """Return dummy ``dm_img_*`` / ``web_location`` params the gateway expects."""
+
+def _encode_gl_fingerprint(min_len: int, max_len: int) -> str:
+    span = max_len - min_len + 1
+    length = min_len + (secrets.randbelow(span) if span > 1 else 0)
+    sample = "".join(_ALPHABET[b % len(_ALPHABET)] for b in secrets.token_bytes(length))
+    encoded = base64.b64encode(sample.encode("ascii")).decode("ascii")
+    return encoded[:-2] if len(encoded) > 2 else encoded
+
+
+def build_dm_img_params() -> dict[str, int | str]:
+    """生成符合 B 站 Web 播放器 WBI 校验特征的 `dm_img_*` 与 `web_location` 字典。"""
     return {
-        'web_location': 1550101,
-        'dm_img_list': '[]',
-        'dm_img_str': base64.b64encode(
-            ''.join(random.choices(string.printable, k=random.randint(16, 64))).encode()
-        )[:-2].decode(),
-        'dm_cover_img_str': base64.b64encode(
-            ''.join(random.choices(string.printable, k=random.randint(32, 128))).encode()
-        )[:-2].decode(),
-        'dm_img_inter': '{"ds":[],"wh":[6093,6631,31],"of":[430,760,380]}',
+        "web_location": _WEB_LOCATION_CODE,
+        "dm_img_list": "[]",
+        "dm_img_str": _encode_gl_fingerprint(16, 64),
+        "dm_cover_img_str": _encode_gl_fingerprint(32, 128),
+        "dm_img_inter": _DM_INTER_PAYLOAD,
     }
 
 
 def apply_bilibili_dm_img_patch() -> bool:
-    """
-    Monkey-patch ``BilibiliBaseIE._download_playinfo`` to inject dm_img params.
-
-    Idempotent and defensive: returns ``True`` if the patch is in place (whether
-    applied now or previously), ``False`` if yt-dlp's internals could not be
-    patched (logged, never raised — the caller stays functional).
-    """
+    """幂等包装 `BilibiliBaseIE._download_playinfo`，在 WBI 签名前补齐 `dm_img_*` 参数。"""
     try:
         from yt_dlp.extractor.bilibili import BilibiliBaseIE
-    except Exception as e:  # yt-dlp missing or module layout changed upstream
-        logger.warning("Bilibili dm_img patch skipped, cannot import extractor: %s", e)
+    except Exception as exc:
+        logger.warning("跳过 B 站 playurl 风控补丁（无法导入 yt_dlp 提取器）: %s", exc)
         return False
 
-    original = BilibiliBaseIE._download_playinfo
-    if getattr(original, '_bili_dm_patched', False):
+    target_fn = getattr(BilibiliBaseIE, "_download_playinfo", None)
+    if target_fn is None:
+        logger.warning("跳过 B 站 playurl 风控补丁（未找到 _download_playinfo）")
+        return False
+
+    if getattr(target_fn, _SENTINEL_ATTR, False):
         return True
 
-    def _patched_download_playinfo(self, bvid, cid, headers=None, query=None, **kwargs):
-        # dm_* are merged into the query that the original method signs via
-        # _sign_wbi; caller-supplied query params (e.g. try_look/qn) take
-        # precedence over the injected dummies.
-        # **kwargs stays open on purpose: yt-dlp keeps adding parameters to
-        # _download_playinfo (2026.x added `fatal`), and a wrapper that pins the
-        # signature turns every such addition into a TypeError at download time.
-        merged_query = {**build_dm_img_params(), **(query or {})}
-        return original(self, bvid, cid, headers=headers, query=merged_query, **kwargs)
+    @functools.wraps(target_fn)
+    def _playinfo_with_dm_fingerprint(
+        self: Any,
+        bvid: str,
+        cid: Any,
+        headers: dict[str, str] | None = None,
+        query: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        enriched_query = {**build_dm_img_params(), **(query or {})}
+        return target_fn(self, bvid, cid, headers=headers, query=enriched_query, **kwargs)
 
-    _patched_download_playinfo._bili_dm_patched = True
-    BilibiliBaseIE._download_playinfo = _patched_download_playinfo
-    logger.info("Applied Bilibili wbi/playurl dm_img patch to yt-dlp BilibiliBaseIE")
+    setattr(_playinfo_with_dm_fingerprint, _SENTINEL_ATTR, True)
+    BilibiliBaseIE._download_playinfo = _playinfo_with_dm_fingerprint
+    logger.info("已启用 B 站 wbi/playurl 风控指纹补丁")
     return True
+
+
+__all__ = ["apply_bilibili_dm_img_patch", "build_dm_img_params"]

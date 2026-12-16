@@ -14,11 +14,9 @@ import {
   Clock3,
   History,
   Download,
-  FileAudio,
   FileDown,
   Folder,
   FolderOpen,
-  ImagePlus,
   Images,
   LibraryBig,
   Link2,
@@ -29,7 +27,6 @@ import {
   Plus,
   Scissors,
   Settings2,
-  Sparkles,
   Upload,
   X,
 } from 'lucide-vue-next'
@@ -43,6 +40,7 @@ import {
   type ApiVisualConfig,
 } from '@/services/api'
 import '@/design/workspace.css'
+import { formatClockOffset, sanitizeExportFilename, triggerBlobDownload } from '@/utils/note'
 import { getVideoSource } from '@/utils/videoSource'
 import {
   DEFAULT_NOTE_FORMATS,
@@ -89,15 +87,6 @@ watch(topicSearch, () => { topicPage.value = 1 })
 watch(topicPages, pages => { topicPage.value = Math.min(topicPage.value, pages) })
 watch(visibleGroups, groups => {
   if (!groups.some(group => group.id === expandedFolderId.value)) expandedFolderId.value = null
-})
-
-const timeGreeting = computed(() => {
-  const hour = new Date().getHours()
-  if (hour < 6) return '夜深了'
-  if (hour < 12) return '早上好'
-  if (hour < 14) return '中午好'
-  if (hour < 18) return '下午好'
-  return '晚上好'
 })
 
 const noteFilters = computed(() => [
@@ -148,41 +137,11 @@ const LOCAL_AUDIO_EXTS = ['.mp3', '.m4a', '.wav', '.flac', '.aac', '.ogg']
 const LOCAL_IMAGE_EXTS = ['.jpg', '.jpeg', '.png', '.webp']
 const LOCAL_MEDIA_EXTS = ['.mp4', '.mkv', '.mov', '.webm', '.flv', ...LOCAL_AUDIO_EXTS, ...LOCAL_IMAGE_EXTS]
 const configLoading = ref(true)
-const transcriberLabel = ref('正在读取')
-const transcriberReady = ref<boolean | null>(null)
-const transcriberGpuBadge = ref('')
-const transcriberCuda = ref(false)
-
-function shortGpuName(raw?: string | null): string {
-  return (raw || '').replace(/^NVIDIA\s+GeForce\s+/i, '').trim()
-}
-
-async function loadTranscriberStatus() {
-  try {
-    const config = await api.getTranscriberConfig()
-    const engine = config.available_types.find(item => item.value === config.transcriber_type)?.label ?? config.transcriber_type
-    transcriberLabel.value = engine
-    if (config.transcriber_type === 'funasr') {
-      transcriberReady.value = Boolean(config.funasr_ready)
-      transcriberCuda.value = Boolean(config.cuda_available)
-      const gpu = shortGpuName(config.gpu_name)
-      transcriberGpuBadge.value = config.cuda_available ? (gpu ? `${gpu} CUDA` : 'CUDA 加速') : 'CPU 模式'
-    } else {
-      transcriberReady.value = !config.credential_errors?.[config.transcriber_type]
-      transcriberCuda.value = false
-      transcriberGpuBadge.value = ''
-    }
-  } catch {
-    transcriberReady.value = null
-    transcriberCuda.value = false
-    transcriberGpuBadge.value = ''
-    transcriberLabel.value = '暂时无法读取，请检查设置'
-  }
-}
 
 async function pasteLink() {
   try {
-    url.value = (await navigator.clipboard.readText()).trim()
+    const clipText = (await navigator.clipboard.readText()).trim()
+    url.value = clipText
     urlInput.value?.focus()
   } catch {
     submitted.value = '无法读取剪贴板，请在输入框按 Ctrl + V 粘贴。'
@@ -190,7 +149,8 @@ async function pasteLink() {
   }
 }
 
-const url = ref(new URLSearchParams(window.location.search).get('url') || '')
+const initialUrlQuery = new URLSearchParams(window.location.search).get('url')?.trim() || ''
+const url = ref(initialUrlQuery)
 const section = ref('')
 const submitted = ref('')
 const submitSuccess = ref('')
@@ -199,12 +159,18 @@ const newGroupName = ref('')
 const newGroupError = ref('')
 const editingGroupId = ref('')
 const editingGroupName = ref('')
+
 const models = ref<ModelOptionItem[]>([])
 const selectedModelKey = ref('')
-const selectedOption = computed(() => models.value.find(model => model.value === selectedModelKey.value))
-const canSubmit = computed(() => Boolean(videoSource.value && selectedOption.value) && !submitting.value && !configLoading.value)
-const primaryActionLabel = computed(() => submitting.value ? '提交中…' : '生成笔记')
+const selectedOption = computed(() => models.value.find(item => item.value === selectedModelKey.value))
 const configError = ref('')
+const videoSource = computed(() => getVideoSource(url.value))
+const isBilibili = computed(() => videoSource.value?.platform === 'bilibili')
+const canSubmit = computed(
+  () => Boolean(videoSource.value && selectedOption.value) && !submitting.value && !configLoading.value,
+)
+const primaryActionLabel = computed(() => (submitting.value ? '提交中…' : '生成笔记'))
+
 const collection = ref<ApiCollection | null>(null)
 const collectionLoading = ref(false)
 const collectionError = ref('')
@@ -213,30 +179,38 @@ const rangeStart = ref(1)
 const rangeEnd = ref(1)
 const batchGroupId = ref('')
 const batchGroupName = computed(() => {
-  const title = collection.value?.title.trim() || '课程合集'
-  return Array.from(title).slice(0, library.taskLimits.group_name).join('').trim()
+  const rawTitle = collection.value?.title.trim() || '课程合集'
+  return Array.from(rawTitle).slice(0, library.taskLimits.group_name).join('').trim()
 })
-const matchingGroup = computed(() => library.groups.find(group => group.name === batchGroupName.value))
+const matchingGroup = computed(() =>
+  library.groups.find(group => group.name === batchGroupName.value),
+)
 const selectedGroupId = ref('')
 const groupChoices = computed(() => [
   { value: '', label: '未分组', count: library.ungrouped.length },
   ...library.sortedGroups.map(group => ({
-    value: group.id, label: group.name, count: library.notesOfGroup(group.id).length, group,
+    value: group.id,
+    label: group.name,
+    count: library.notesOfGroup(group.id).length,
+    group,
   })),
 ])
 
-// 画面识别：默认关闭（日常极速语音转笔记优先）
 const imageRecognition = ref(false)
 const visualConfig = ref<ApiVisualConfig | null>(null)
-const keyframesReady = computed(() => Boolean(visualConfig.value?.mode_ready?.keyframes ?? visualConfig.value?.ready))
+const keyframesReady = computed(() =>
+  Boolean(visualConfig.value?.mode_ready?.keyframes ?? visualConfig.value?.ready),
+)
 const currentVisualModeMissing = computed(
   () => visualConfig.value?.mode_missing?.keyframes ?? visualConfig.value?.missing ?? [],
 )
-const visualModelLabel = computed(() => formatModelDisplayLabel(
-  visualConfig.value?.provider_id || '', visualConfig.value?.model || visualConfig.value?.model_name || '未配置',
-))
+const visualModelLabel = computed(() =>
+  formatModelDisplayLabel(
+    visualConfig.value?.provider_id || '',
+    visualConfig.value?.model || visualConfig.value?.model_name || '未配置',
+  ),
+)
 
-// 独立仅下载视频 / 音频任务
 const downloadingMedia = ref(false)
 const downloadJobs = ref<ApiMediaDownloadJob[]>([])
 const downloadError = ref('')
@@ -248,16 +222,19 @@ const recentDownloadJobs = computed(() => downloadJobs.value.slice(0, 5))
 
 const selectedConcurrency = ref<number>()
 const batchConcurrency = computed({
-  get: () => Math.min(selectedConcurrency.value ?? library.taskLimits.default_concurrency, library.taskLimits.concurrency),
-  set: (value: number) => { selectedConcurrency.value = value },
+  get: () =>
+    Math.min(
+      selectedConcurrency.value ?? library.taskLimits.default_concurrency,
+      library.taskLimits.concurrency,
+    ),
+  set: (nextVal: number) => {
+    selectedConcurrency.value = nextVal
+  },
 })
 const batchBusy = ref(false)
 const batchProgress = ref('')
 let collectionTimer: number | undefined
 let downloadTimer: number | undefined
-
-const videoSource = computed(() => getVideoSource(url.value))
-const isBilibili = computed(() => videoSource.value?.platform === 'bilibili')
 let refreshTimer: number | undefined
 
 function normalizeSection(raw: string): string {
@@ -268,10 +245,21 @@ function normalizeSection(raw: string): string {
     .replace(/\s*-\s*/g, '-')
 }
 
-watch(selectedModelKey, value => {
-  if (!configLoading.value && value) {
-    saveModelChoice(value)
+function resetCollectionInspector() {
+  if (collectionTimer) {
+    window.clearTimeout(collectionTimer)
+    collectionTimer = undefined
   }
+  collection.value = null
+  batchGroupId.value = ''
+  batchProgress.value = ''
+  collectionLoading.value = false
+  selectedCollectionIds.value = []
+  collectionError.value = ''
+}
+
+watch(selectedModelKey, key => {
+  if (!configLoading.value && key) saveModelChoice(key)
 })
 
 async function loadDownloadJobs() {
@@ -279,30 +267,30 @@ async function loadDownloadJobs() {
     const jobs = await api.listMediaDownloads()
     downloadJobs.value = Array.isArray(jobs) ? jobs : []
   } catch {
-    // 静默忽略未启动或短暂网络错误
+    // 网络瞬断时保持上次快照
   }
 }
 
-watch(() => library.groups.map(group => group.id), ids => {
-  if (selectedGroupId.value && !ids.includes(selectedGroupId.value)) selectedGroupId.value = ''
-})
+watch(
+  () => library.groups.map(group => group.id),
+  validIds => {
+    if (selectedGroupId.value && !validIds.includes(selectedGroupId.value)) {
+      selectedGroupId.value = ''
+    }
+  },
+)
 
-watch(url, value => {
+watch(url, nextUrl => {
   submitted.value = ''
   downloadError.value = ''
-  if (value.trim()) {
+  if (nextUrl.trim()) {
     submitSuccess.value = ''
     downloadNotice.value = ''
   }
-  if (collectionTimer) window.clearTimeout(collectionTimer)
-  collection.value = null
-  batchGroupId.value = ''
-  batchProgress.value = ''
-  collectionLoading.value = false
-  selectedCollectionIds.value = []
-  collectionError.value = ''
-  if (getVideoSource(value)?.platform !== 'bilibili') return
-  collectionTimer = window.setTimeout(loadCollection, 700)
+  resetCollectionInspector()
+  if (getVideoSource(nextUrl)?.platform === 'bilibili') {
+    collectionTimer = window.setTimeout(loadCollection, 650)
+  }
 })
 
 function refreshVisibleWorkspace() {
@@ -311,41 +299,47 @@ function refreshVisibleWorkspace() {
   if (hasActiveDownload.value) void loadDownloadJobs()
 }
 
+function fallbackVisualConfig(): ApiVisualConfig {
+  const unavailableMsg = ['暂时无法读取识别配置']
+  return {
+    ready: false,
+    missing: unavailableMsg,
+    mode_ready: { keyframes: false, 'agent-clips': false },
+    mode_missing: { keyframes: unavailableMsg, 'agent-clips': unavailableMsg },
+    provider_id: '',
+    model_name: '',
+    model: '',
+    longcat_configured: false,
+    longcat_source: 'none',
+    max_frames: 40,
+    engine: 'builtin-scout',
+  }
+}
+
 onMounted(() => {
-  api
+  void api
     .getVisualConfig()
-    .then(value => {
-      visualConfig.value = value
+    .then(cfg => {
+      visualConfig.value = cfg
     })
     .catch(() => {
-      visualConfig.value = {
-        ready: false,
-        missing: ['暂时无法读取识别配置'],
-        mode_ready: { keyframes: false, 'agent-clips': false },
-        mode_missing: { keyframes: ['暂时无法读取识别配置'], 'agent-clips': ['暂时无法读取识别配置'] },
-        provider_id: '',
-        model_name: '',
-        model: '',
-        longcat_configured: false,
-        longcat_source: 'none',
-        max_frames: 40,
-        engine: 'builtin-scout',
-      }
+      visualConfig.value = fallbackVisualConfig()
     })
   void library.load()
   void loadModelConfig()
   void loadNoteStyles()
-  void loadTranscriberStatus()
   void loadDownloadJobs()
   if (isBilibili.value) void loadCollection()
+
   document.addEventListener('visibilitychange', refreshVisibleWorkspace)
-  let idleTicks = 0
+  let idlePollCycles = 0
   refreshTimer = window.setInterval(() => {
     if (document.hidden) return
-    if (!activeCount.value && !library.error && ++idleTicks < 6) return
-    idleTicks = 0
+    if (!activeCount.value && !library.error && ++idlePollCycles < 6) return
+    idlePollCycles = 0
     void library.load()
   }, 5000)
+
   downloadTimer = window.setInterval(() => {
     if (!document.hidden && hasActiveDownload.value) void loadDownloadJobs()
   }, 3000)
@@ -447,33 +441,39 @@ const previewCookieLink = computed<{ to: string; text: string } | null>(() => {
 })
 
 async function loadCollection() {
-  if (!isBilibili.value) return
-  const requestedUrl = url.value
+  const source = videoSource.value
+  if (!source || source.platform !== 'bilibili') return
+  const snapshotUrl = url.value
   collectionLoading.value = true
   collectionError.value = ''
   try {
-    const data = await api.getCollection(videoSource.value!.url)
-    if (requestedUrl !== url.value) return
-    collection.value = data
+    const manifest = await api.getCollection(source.url)
+    if (snapshotUrl !== url.value) return
+    collection.value = manifest
     rangeStart.value = 1
-    rangeEnd.value = data.total
-  } catch (error) {
-    if (requestedUrl !== url.value) return
-    collectionError.value = error instanceof Error ? error.message : String(error)
+    rangeEnd.value = manifest.total
+  } catch (err) {
+    if (snapshotUrl !== url.value) return
+    collectionError.value = err instanceof Error ? err.message : String(err)
   } finally {
-    if (requestedUrl === url.value) collectionLoading.value = false
+    if (snapshotUrl === url.value) collectionLoading.value = false
   }
 }
 
-function toggleCollectionItem(id: string) {
-  selectedCollectionIds.value = selectedCollectionIds.value.includes(id)
-    ? selectedCollectionIds.value.filter(item => item !== id)
-    : [...selectedCollectionIds.value, id]
+function toggleCollectionItem(videoId: string) {
+  const idx = selectedCollectionIds.value.indexOf(videoId)
+  if (idx >= 0) {
+    selectedCollectionIds.value.splice(idx, 1)
+  } else {
+    selectedCollectionIds.value.push(videoId)
+  }
 }
 
 function selectUngenerated() {
   if (!collection.value) return
-  selectedCollectionIds.value = collection.value.items.filter(item => !item.generated).map(item => item.video_id)
+  selectedCollectionIds.value = collection.value.items
+    .filter(ep => !ep.generated)
+    .map(ep => ep.video_id)
 }
 
 function clearCollectionSelection() {
@@ -481,15 +481,16 @@ function clearCollectionSelection() {
 }
 
 function applyCollectionRange() {
-  if (!collection.value) return
-  const start = Math.max(1, Math.min(rangeStart.value, collection.value.total))
-  const end = Math.max(start, Math.min(rangeEnd.value, collection.value.total))
-  rangeStart.value = start
-  rangeEnd.value = end
-  selectedCollectionIds.value = collection.value.items
-    .slice(start - 1, end)
-    .filter(item => !item.generated)
-    .map(item => item.video_id)
+  const current = collection.value
+  if (!current) return
+  const lo = Math.max(1, Math.min(rangeStart.value || 1, current.total))
+  const hi = Math.max(lo, Math.min(rangeEnd.value || current.total, current.total))
+  rangeStart.value = lo
+  rangeEnd.value = hi
+  selectedCollectionIds.value = current.items
+    .slice(lo - 1, hi)
+    .filter(ep => !ep.generated)
+    .map(ep => ep.video_id)
 }
 
 function submissionIssue(model: ModelOptionItem | undefined, withImages: boolean) {
@@ -804,9 +805,9 @@ function downloadStatusLabel(status: string): string {
 }
 
 async function createGroup() {
-  const group = await library.createGroup(newGroupName.value)
-  if (!group) {
-    newGroupError.value = newGroupName.value.trim() ? '分组创建失败（可能重名）' : '请输入分组名'
+  const created = await library.createGroup(newGroupName.value)
+  if (!created) {
+    newGroupError.value = newGroupName.value.trim() ? '专题创建失败（名称可能已存在）' : '请输入专题名称'
     return
   }
   newGroupName.value = ''
@@ -814,12 +815,15 @@ async function createGroup() {
   newGroupOpen.value = false
   topicSearch.value = ''
   await nextTick()
-  topicPage.value = Math.floor(library.sortedGroups.findIndex(item => item.id === group.id) / 4) + 1
-  await toggleFolderCard(group.id)
+  const pos = library.sortedGroups.findIndex(item => item.id === created.id)
+  topicPage.value = Math.max(1, Math.floor(pos / 4) + 1)
+  await toggleFolderCard(created.id)
 }
 
 function openNote(note: NoteSummary) {
-  router.push(note.status === 'done' || note.status === 'prepared' ? `/notes/${note.id}` : `/tasks/${note.id}`)
+  const targetPath =
+    note.status === 'done' || note.status === 'prepared' ? `/notes/${note.id}` : `/tasks/${note.id}`
+  void router.push(targetPath)
 }
 
 function startRename(group: { id: string; name: string }) {
@@ -828,12 +832,11 @@ function startRename(group: { id: string; name: string }) {
 }
 
 async function commitRename() {
-  if (!editingGroupId.value) return
-  const id = editingGroupId.value
-  const name = editingGroupName.value
-  editingGroupId.value = ''
-  editingGroupName.value = ''
-  await library.renameGroup(id, name)
+  const targetId = editingGroupId.value
+  if (!targetId) return
+  const nextName = editingGroupName.value
+  cancelRename()
+  await library.renameGroup(targetId, nextName)
 }
 
 function cancelRename() {
@@ -841,35 +844,13 @@ function cancelRename() {
   editingGroupName.value = ''
 }
 
-async function downloadGroup(groupId: string | null, name: string) {
+async function downloadGroup(groupId: string | null, folderName: string) {
   try {
-    const blob = await api.exportGroup(groupId ?? 'ungrouped')
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = `${name.replace(/[\\/:*?"<>|]/g, '_')}-笔记.zip`
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    URL.revokeObjectURL(url)
-  } catch (error) {
-    submitted.value = error instanceof Error ? error.message : String(error)
+    const zipBlob = await api.exportGroup(groupId ?? 'ungrouped')
+    triggerBlobDownload(zipBlob, `${sanitizeExportFilename(folderName, '专题')}-笔记.zip`)
+  } catch (err) {
+    submitted.value = err instanceof Error ? err.message : String(err)
   }
-}
-
-function statusBadgeClass(status: NoteSummary['status']) {
-  if (status === 'done') return 'text-success'
-  if (status === 'prepared') return 'rounded-full border border-accent/25 bg-accent-soft px-2 py-0.5 font-medium text-accent'
-  if (status === 'running') return 'text-accent'
-  if (status === 'failed') return 'text-red-500'
-  return 'text-faint'
-}
-
-function statusDotClass(status: NoteSummary['status']) {
-  if (status === 'done') return 'bg-success'
-  if (status === 'prepared' || status === 'running') return 'bg-accent'
-  if (status === 'failed') return 'bg-red-500'
-  return 'bg-faint'
 }
 </script>
 
@@ -1248,7 +1229,7 @@ function statusDotClass(status: NoteSummary['status']) {
               />
               <span class="w-5 font-mono text-[11px] text-faint">{{ item.page || '·' }}</span>
               <span class="min-w-0 flex-1 truncate text-[12.5px]">{{ item.title }}</span>
-              <span class="shrink-0 font-mono text-[11px] text-faint">{{ Math.floor(item.duration / 60) }}:{{ String(item.duration % 60).padStart(2, '0') }}</span>
+              <span class="shrink-0 font-mono text-[11px] text-faint">{{ formatClockOffset(item.duration) }}</span>
               <span v-if="item.generated" class="shrink-0 text-[11px] text-success">已添加</span>
             </label>
           </div>

@@ -163,7 +163,7 @@ def companion_ping(known: Optional[str] = None):
     return R.success(
         data={
             "app": "墨舟笔记",
-            "version": "1.4.5",
+            "version": "1.4.6",
             "workspace": workspace,
             "catalog_version": version,
             "note_count": total,

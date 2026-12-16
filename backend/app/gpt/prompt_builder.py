@@ -1,20 +1,26 @@
+"""笔记提示词组装与格式/风格解析器。"""
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from typing import Any
+
 from app.gpt.prompt import BASE_PROMPT
-from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, load_note_skill
+from app.gpt.style_prompts import BUILTIN_STYLE_CATALOG, load_note_skill  # noqa: F401
 from app.services.note_style_manager import NoteStyleConfigManager
 
-note_formats = [
+note_formats: list[dict[str, str]] = [
     {"label": "目录", "value": "toc"},
     {"label": "原片跳转", "value": "link"},
     {"label": "原片截图", "value": "screenshot"},
     {"label": "AI总结", "value": "summary"},
 ]
 
-note_styles = [
+note_styles: list[dict[str, str]] = [
     {"label": item["label"], "value": item["value"]}
     for item in BUILTIN_STYLE_CATALOG
 ]
 
-_FORMAT_ALIASES = {
+_FORMAT_ALIASES: dict[str, str] = {
     "toc": "toc",
     "目录": "toc",
     "link": "link",
@@ -27,94 +33,98 @@ _FORMAT_ALIASES = {
 }
 
 
-def _normalize_format_type(format_type) -> str:
-    if not isinstance(format_type, str):
-        return ""
-    key = format_type.strip().lower()
-    return _FORMAT_ALIASES.get(key, "")
-
-
-# 生成 BASE_PROMPT 函数
-def generate_base_prompt(title, segment_text, tags, _format=None, style=None, extras=None):
-    # 生成 Base Prompt 开头部分
-    prompt = BASE_PROMPT.format(
-        video_title=title,
-        segment_text=segment_text,
-        tags=tags,
+def get_toc_format() -> str:
+    return (
+        "\n9. **目录**: 在笔记开头自动生成一个基于 `##` 级标题的简洁 Markdown 目录；"
+        "目录项中不需要插入原片跳转标记。\n"
     )
 
-    # 添加用户选择的格式（支持英文规范值与历史中文别名，并自动去重）
-    if _format:
-        seen_formats: set[str] = set()
-        format_chunks: list[str] = []
-        for raw_fmt in _format:
-            canonical = _normalize_format_type(raw_fmt)
-            if not canonical or canonical in seen_formats:
-                continue
-            seen_formats.add(canonical)
-            chunk = get_format_function(canonical)
-            if chunk:
-                format_chunks.append(chunk)
-        if format_chunks:
-            prompt += "\n" + "\n".join(format_chunks)
 
-    # 根据用户选择的笔记风格添加描述（先查内置风格，再查用户自定义风格）
-    if style:
-        style_prompt = get_style_format(style)
-        if style_prompt:
-            prompt += "\n" + style_prompt
-
-    # 添加额外内容
-    if extras:
-        prompt += f"\n{extras}"
-    return prompt
+def get_link_format() -> str:
+    return (
+        "\n10. **原片跳转**: 为每个主要章节添加时间戳，使用格式 `*Content-[mm:ss]`。\n"
+        "重要：**始终**在章节标题后附加 `*Content-[mm:ss]` 标记，例如："
+        "`## AI 的发展史 *Content-[01:23]`。一定是标题在前、插入标记在后。\n"
+    )
 
 
-# 获取格式函数
-def get_format_function(format_type):
-    canonical = _normalize_format_type(format_type)
-    format_map = {
-        "toc": get_toc_format,
-        "link": get_link_format,
-        "screenshot": get_screenshot_format,
-        "summary": get_summary_format,
-    }
-    fn = format_map.get(canonical)
-    return fn() if fn else ""
+def get_screenshot_format() -> str:
+    return (
+        "\n11. **原片截图**: 你收到的截图一般是一个网格，网格的每张图片就是一个时间点，"
+        "左上角会包含时间 mm:ss 的格式。请你认真分析每个图片和对应的转写文案，"
+        "在最有助于理解的位置插入截图标记；请一定严格按照以下格式返回，否则系统无法解析：\n"
+        "- 格式：`*Screenshot-[mm:ss]`\n"
+    )
 
 
-# 风格描述的处理
-def get_style_format(style):
+def get_summary_format() -> str:
+    return (
+        "\n12. **AI总结**: 在笔记末尾加入简短高密度的 AI 生成总结，并且二级标题严格写作 "
+        "`## AI 总结`（3~5 句直击主旨与核心收获，禁止套话）。\n"
+    )
+
+
+_FORMAT_BUILDERS: dict[str, Callable[[], str]] = {
+    "toc": get_toc_format,
+    "link": get_link_format,
+    "screenshot": get_screenshot_format,
+    "summary": get_summary_format,
+}
+
+
+def _normalize_format_key(raw_format: Any) -> str:
+    if not isinstance(raw_format, str):
+        return ""
+    return _FORMAT_ALIASES.get(raw_format.strip().lower(), "")
+
+
+def get_format_function(format_type: Any) -> str:
+    canonical = _normalize_format_key(format_type)
+    builder = _FORMAT_BUILDERS.get(canonical)
+    return builder() if builder else ""
+
+
+def get_style_format(style: Any) -> str:
     if not isinstance(style, str):
         return ""
     cleaned = style.strip()
-    if not cleaned:
-        return ""
-    return NoteStyleConfigManager().resolve_style_prompt(cleaned)
+    return NoteStyleConfigManager().resolve_style_prompt(cleaned) if cleaned else ""
 
 
-# 格式化输出内容
-def get_toc_format():
-    return '''
-    9. **目录**: 在笔记开头自动生成一个基于 `##` 级标题的简洁 Markdown 目录；目录项中不需要插入原片跳转标记。
-    '''
+def generate_base_prompt(
+    title: Any,
+    segment_text: str,
+    tags: Any,
+    _format: Iterable[Any] | None = None,
+    style: str | None = None,
+    extras: str | None = None,
+) -> str:
+    """按基础提示词 + 去重格式项 + 选定风格 + 视觉/补充指令的顺序拼装完整请求文本。"""
+    sections: list[str] = [
+        BASE_PROMPT.format(
+            video_title=title,
+            segment_text=segment_text,
+            tags=tags,
+        )
+    ]
 
+    if _format:
+        seen: set[str] = set()
+        for item in _format:
+            canonical = _normalize_format_key(item)
+            if not canonical or canonical in seen:
+                continue
+            seen.add(canonical)
+            snippet = get_format_function(canonical)
+            if snippet:
+                sections.append(snippet)
 
-def get_link_format():
-    return '''
-    10. **原片跳转**: 为每个主要章节添加时间戳，使用格式 `*Content-[mm:ss]`。
-    重要：**始终**在章节标题后附加 `*Content-[mm:ss]` 标记，例如：`## AI 的发展史 *Content-[01:23]`。一定是标题在前、插入标记在后。
-    '''
+    if style:
+        style_rules = get_style_format(style)
+        if style_rules:
+            sections.append(style_rules)
 
+    if extras:
+        sections.append(str(extras))
 
-def get_screenshot_format():
-    return '''
-11. **原片截图**: 你收到的截图一般是一个网格，网格的每张图片就是一个时间点，左上角会包含时间 mm:ss 的格式。请你认真分析每个图片和对应的转写文案，在最有助于理解的位置插入截图标记；请一定严格按照以下格式返回，否则系统无法解析：
-- 格式：`*Screenshot-[mm:ss]`
-    '''
-
-
-def get_summary_format():
-    return '''
-    12. **AI总结**: 在笔记末尾加入简短高密度的 AI 生成总结，并且二级标题严格写作 `## AI 总结`（3~5 句直击主旨与核心收获，禁止套话）。
-    '''
+    return "\n".join(sections)

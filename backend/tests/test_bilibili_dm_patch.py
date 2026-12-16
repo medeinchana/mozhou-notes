@@ -1,122 +1,67 @@
-"""
-TDD coverage for the Bilibili wbi/playurl dm_img risk-control patch.
+"""墨舟笔记 B 站 `wbi/playurl` 风控指纹参数补丁单元测试。"""
+from __future__ import annotations
 
-Background: around 2026-06, Bilibili's `x/player/wbi/playurl` gateway began
-rejecting requests that omit the browser fingerprint params
-(dm_img_list / dm_img_str / dm_cover_img_str / dm_img_inter + web_location)
-with HTTP 412. yt-dlp (incl. latest) does not yet send these for playurl, so
-videos whose web page does not inline playinfo (forcing the API call) fail.
+import pytest
+from yt_dlp import YoutubeDL
+from yt_dlp.extractor.bilibili import BilibiliBaseIE
 
-These tests verify our yt-dlp monkey-patch injects those params *before* wbi
-signing, and that caller-supplied query params still win.
-"""
-import importlib.util
-import pathlib
-import unittest
+from app.downloaders import bilibili_dm_patch as dm_patch
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "app" / "downloaders" / "bilibili_dm_patch.py"
-spec = importlib.util.spec_from_file_location("bilibili_dm_patch", MODULE_PATH)
-if spec is None or spec.loader is None:
-    raise ImportError("bilibili_dm_patch module spec not found")
-bilibili_dm_patch = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(bilibili_dm_patch)
-
-REQUIRED_KEYS = {
-    "web_location",
-    "dm_img_list",
-    "dm_img_str",
-    "dm_cover_img_str",
-    "dm_img_inter",
-}
+EXPECTED_DM_FIELDS = frozenset(
+    {
+        "web_location",
+        "dm_img_list",
+        "dm_img_str",
+        "dm_cover_img_str",
+        "dm_img_inter",
+    }
+)
 
 
-class BuildDmImgParamsTest(unittest.TestCase):
-    def test_contains_all_required_risk_control_keys(self):
-        params = bilibili_dm_patch.build_dm_img_params()
-        self.assertTrue(REQUIRED_KEYS.issubset(params.keys()))
-
-    def test_web_location_is_expected_sentinel(self):
-        self.assertEqual(bilibili_dm_patch.build_dm_img_params()["web_location"], 1550101)
-
-
-class ApplyPatchTest(unittest.TestCase):
-    def setUp(self):
-        try:
-            import yt_dlp.extractor.bilibili  # noqa: F401
-        except Exception as exc:  # pragma: no cover - env without yt-dlp
-            self.skipTest(f"yt-dlp not importable: {exc}")
-
-    def test_patch_is_idempotent(self):
-        from yt_dlp.extractor.bilibili import BilibiliBaseIE
-
-        self.assertTrue(bilibili_dm_patch.apply_bilibili_dm_img_patch())
-        first = BilibiliBaseIE._download_playinfo
-        self.assertTrue(bilibili_dm_patch.apply_bilibili_dm_img_patch())
-        self.assertIs(BilibiliBaseIE._download_playinfo, first)
-
-    def test_dm_params_reach_wbi_signing_with_caller_query_preserved(self):
-        from yt_dlp import YoutubeDL
-        from yt_dlp.extractor.bilibili import BilibiliBaseIE
-
-        bilibili_dm_patch.apply_bilibili_dm_img_patch()
-
-        captured = {}
-
-        def fake_sign_wbi(params, video_id):
-            # Capture the exact params handed to wbi signing (just before the
-            # HTTP request). dm_* must already be present here, pre-signature.
-            captured.update(params)
-            return params
-
-        def fake_download_json(url, video_id, **kwargs):
-            # Avoid any network; the real playurl call would 412 without dm_*.
-            # yt-dlp >= 2026.x checks the envelope's `code` before returning
-            # `data`, so the fake has to look like a real playurl response.
-            return {"code": 0, "data": {"ok": True}}
-
-        ie = BilibiliBaseIE(YoutubeDL({"quiet": True}))
-        ie._sign_wbi = fake_sign_wbi
-        ie._download_json = fake_download_json
-
-        ie._download_playinfo("BV1X9L16oEgB", 4242, headers={}, query={"qn": 64})
-
-        self.assertTrue(
-            REQUIRED_KEYS.issubset(captured.keys()),
-            f"missing dm_* keys, got: {sorted(captured)}",
-        )
-        self.assertEqual(captured["web_location"], 1550101)
-        # caller-supplied query must survive the merge
-        self.assertEqual(captured["qn"], 64)
-        # the original method still builds its base params
-        self.assertEqual(captured["bvid"], "BV1X9L16oEgB")
-
-    def test_patch_forwards_unknown_kwargs_to_original(self):
-        """
-        yt-dlp's real call site passes kwargs the wrapper never declared —
-        `_real_extract` calls `_download_playinfo(..., fatal=False)` since
-        2026.x. A wrapper with a pinned signature raises TypeError there and
-        breaks every Bilibili download, so unknown kwargs must pass through.
-        """
-        from yt_dlp import YoutubeDL
-        from yt_dlp.extractor.bilibili import BilibiliBaseIE
-
-        bilibili_dm_patch.apply_bilibili_dm_img_patch()
-
-        seen = {}
-
-        def fake_download_json(url, video_id, **kwargs):
-            return {"code": 0, "data": {"ok": True}}
-
-        ie = BilibiliBaseIE(YoutubeDL({"quiet": True}))
-        ie._sign_wbi = lambda params, video_id: seen.update(params) or params
-        ie._download_json = fake_download_json
-
-        # Must not raise TypeError on a kwarg the wrapper does not name.
-        ie._download_playinfo("BV1X9L16oEgB", 4242, headers={}, query={}, fatal=False)
-
-        self.assertTrue(REQUIRED_KEYS.issubset(seen.keys()))
+def test_dm_img_params_provide_complete_fingerprint_schema() -> None:
+    generated = dm_patch.build_dm_img_params()
+    assert EXPECTED_DM_FIELDS.issubset(generated.keys())
+    assert generated["web_location"] == 1550101
+    assert generated["dm_img_list"] == "[]"
+    assert isinstance(generated["dm_img_str"], str) and len(generated["dm_img_str"]) > 0
+    assert isinstance(generated["dm_cover_img_str"], str) and len(generated["dm_cover_img_str"]) > 0
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_apply_patch_is_strictly_idempotent() -> None:
+    assert dm_patch.apply_bilibili_dm_img_patch() is True
+    wrapped_once = BilibiliBaseIE._download_playinfo
+    assert dm_patch.apply_bilibili_dm_img_patch() is True
+    assert BilibiliBaseIE._download_playinfo is wrapped_once
+
+
+def test_injected_params_enter_wbi_signing_without_clobbering_caller_query() -> None:
+    dm_patch.apply_bilibili_dm_img_patch()
+    signed_payload: dict[str, object] = {}
+
+    def _capture_wbi(params: dict[str, object], _video_id: str) -> dict[str, object]:
+        signed_payload.update(params)
+        return params
+
+    extractor = BilibiliBaseIE(YoutubeDL({"quiet": True}))
+    extractor._sign_wbi = _capture_wbi
+    extractor._download_json = lambda *_a, **_kw: {"code": 0, "data": {"ok": True}}
+
+    extractor._download_playinfo("BV1X9L16oEgB", 4242, headers={}, query={"qn": 64})
+
+    assert EXPECTED_DM_FIELDS.issubset(signed_payload.keys())
+    assert signed_payload["web_location"] == 1550101
+    assert signed_payload["qn"] == 64
+    assert signed_payload["bvid"] == "BV1X9L16oEgB"
+
+
+def test_patched_method_transparently_forwards_extra_yt_dlp_kwargs() -> None:
+    dm_patch.apply_bilibili_dm_img_patch()
+    captured: dict[str, object] = {}
+
+    extractor = BilibiliBaseIE(YoutubeDL({"quiet": True}))
+    extractor._sign_wbi = lambda params, _vid: captured.update(params) or params
+    extractor._download_json = lambda *_a, **_kw: {"code": 0, "data": {"ok": True}}
+
+    # yt-dlp >= 2026.x 会向 _download_playinfo 传入 fatal=False 等新增关键字参数
+    extractor._download_playinfo("BV1X9L16oEgB", 4242, headers={}, query={}, fatal=False)
+    assert EXPECTED_DM_FIELDS.issubset(captured.keys())

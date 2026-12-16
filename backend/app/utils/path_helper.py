@@ -1,56 +1,65 @@
+"""墨舟笔记跨平台运行时目录定位工具（支持开发态、PyInstaller 打包态与自定义数据根）。"""
+from __future__ import annotations
+
 import os
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../"))
+_BACKEND_DIR = Path(__file__).resolve().parents[2]
+PROJECT_ROOT: str = str(_BACKEND_DIR)
 
 
-def get_data_dir():
-    if os.getenv("SHIZHI_DATA_ROOT"):
-        base_dir = os.path.join(os.environ["SHIZHI_DATA_ROOT"], "data")
-    elif getattr(sys, 'frozen', False):
+def _configured_data_root() -> Path | None:
+    raw = (os.getenv("MOZHOU_DATA_ROOT") or os.getenv("SHIZHI_DATA_ROOT") or "").strip()
+    return Path(raw) if raw else None
 
-        base_dir = os.path.dirname(sys.executable)
-    else:
 
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data"))
+def _resolve_storage_base() -> Path:
+    custom = _configured_data_root()
+    if custom is not None:
+        return custom / "data"
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return _BACKEND_DIR / "data"
 
-    data_path = os.path.join(base_dir, "data")
-    os.makedirs(data_path, exist_ok=True)
-    return data_path
+
+def _resolve_frozen_models_base() -> Path:
+    user_roaming = Path(os.getenv("APPDATA") or Path.home())
+    mozhou_models = user_roaming / "Mozhou" / "models"
+    legacy_models = user_roaming / "BiliNote" / "models"
+    if not mozhou_models.exists() and legacy_models.exists():
+        return legacy_models
+    return mozhou_models
+
+
+def get_data_dir() -> str:
+    """返回媒体与业务数据存储目录（自动创建）。"""
+    target = _resolve_storage_base() / "data"
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
 
 def get_model_dir(subdir: str = "whisper") -> str:
-    # 判断是否为打包状态（PyInstaller）
-    if os.getenv("SHIZHI_DATA_ROOT"):
-        base_dir = os.path.join(os.environ["SHIZHI_DATA_ROOT"], "models")
-    elif getattr(sys, 'frozen', False):
-        # exe 执行，放在 APPDATA 或 ~/.cache 下
-        base_dir = os.path.join(os.getenv("APPDATA") or str(Path.home()), "BiliNote", "models")
+    """返回本地模型缓存目录（打包态优先使用 AppData/Mozhou，兼容已有旧目录）。"""
+    custom = _configured_data_root()
+    if custom is not None:
+        models_base = custom / "models"
+    elif getattr(sys, "frozen", False):
+        models_base = _resolve_frozen_models_base()
     else:
-        # 开发时，相对项目根目录
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../models"))
+        models_base = _BACKEND_DIR / "models"
 
-    path = os.path.join(base_dir, subdir)
-    os.makedirs(path, exist_ok=True)
-    return path
+    target = models_base / subdir if subdir else models_base
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
 
 def get_app_dir(subdir: str = "") -> str:
-    """
-    返回一个稳定的可写目录：
-    - 开发时：使用项目 data 目录
-    - 打包后：使用 exe 所在目录
-    """
-    if os.getenv("SHIZHI_DATA_ROOT"):
-        base_dir = os.path.join(os.environ["SHIZHI_DATA_ROOT"], "data")
-    elif getattr(sys, 'frozen', False):
-        # 打包后运行：使用 main.exe 所在目录
-        base_dir = os.path.dirname(sys.executable)
-    else:
-        # 开发模式：使用项目的 /data 目录
-        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "../../data"))
+    """返回应用级可写工作子目录（自动创建）。"""
+    base = _resolve_storage_base()
+    target = base / subdir if subdir else base
+    target.mkdir(parents=True, exist_ok=True)
+    return str(target)
 
-    full_path = os.path.join(base_dir, subdir)
-    os.makedirs(full_path, exist_ok=True)
-    return full_path
+
+__all__ = ["PROJECT_ROOT", "get_app_dir", "get_data_dir", "get_model_dir"]

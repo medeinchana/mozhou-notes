@@ -1,98 +1,139 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, type Component } from 'vue'
 import { useRoute } from 'vue-router'
-import { BookOpen, Clapperboard, ListChecks, Home, Pencil, Settings, ArrowUpRight } from 'lucide-vue-next'
+import {
+  ArrowUpRight,
+  BookOpen,
+  Clapperboard,
+  Home,
+  ListChecks,
+  Pencil,
+  Settings,
+} from 'lucide-vue-next'
 import { currentTheme } from '@/design/themes'
-import { useLibraryStore } from '@/stores/library'
 import { api } from '@/services/api'
+import { useLibraryStore } from '@/stores/library'
+
+interface RailMenuEntry {
+  to: string
+  label: string
+  icon: Component
+  badge: number
+  isActive: (currentPath: string) => boolean
+}
 
 const route = useRoute()
 const library = useLibraryStore()
 
-const engineText = ref('转写引擎')
-const engineReady = ref(true)
+const transcriberSummary = ref('转写引擎')
+const transcriberHealthy = ref(true)
 
-const activeTaskCount = computed(() =>
-  library.notes.filter(n => n.status === 'running' || n.status === 'pending').length,
-)
-const preparedCount = computed(() =>
-  library.notes.filter(n => n.status === 'prepared').length,
-)
+const badgeCounters = computed(() => {
+  let active = 0
+  let prepared = 0
+  for (const item of library.notes) {
+    if (item.status === 'running' || item.status === 'pending') active += 1
+    else if (item.status === 'prepared') prepared += 1
+  }
+  return { active, prepared }
+})
 
-const items = computed(() => [
-  { to: '/', label: '工作台', icon: Home, badge: 0, match: (path: string) => path === '/' },
+const navEntries = computed<RailMenuEntry[]>(() => [
+  {
+    to: '/',
+    label: '工作台',
+    icon: Home,
+    badge: 0,
+    isActive: path => path === '/',
+  },
   {
     to: '/library',
     label: '笔记库',
     icon: BookOpen,
-    badge: preparedCount.value,
-    match: (path: string) => path.startsWith('/library') || path.startsWith('/notes'),
+    badge: badgeCounters.value.prepared,
+    isActive: path => path.startsWith('/library') || path.startsWith('/notes'),
   },
-  { to: '/media', label: '视频库', icon: Clapperboard, badge: 0, match: (path: string) => path.startsWith('/media') },
+  {
+    to: '/media',
+    label: '视频库',
+    icon: Clapperboard,
+    badge: 0,
+    isActive: path => path.startsWith('/media'),
+  },
   {
     to: '/tasks',
     label: '任务进度',
     icon: ListChecks,
-    badge: activeTaskCount.value,
-    match: (path: string) => path.startsWith('/tasks'),
+    badge: badgeCounters.value.active,
+    isActive: path => path.startsWith('/tasks'),
   },
 ])
 
-async function refreshEngine() {
+function formatShortGpu(gpuName: string | null): string {
+  return (gpuName || '')
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/\s+Laptop\s+GPU$/i, '')
+    .trim()
+}
+
+async function syncTranscriberBadge(): Promise<void> {
   try {
     const cfg = await api.getTranscriberConfig()
     if (cfg.transcriber_type === 'funasr') {
-      engineReady.value = Boolean(cfg.funasr_ready)
-      const gpu = (cfg.gpu_name || '').replace(/^NVIDIA\s+GeForce\s+/i, '').replace(/\s+Laptop\s+GPU$/i, '').trim()
-      engineText.value = cfg.cuda_available && gpu ? `${gpu} · FunASR` : 'FunASR 本地引擎'
-    } else {
-      engineReady.value = !cfg.credential_errors?.[cfg.transcriber_type]
-      engineText.value = cfg.available_types.find(i => i.value === cfg.transcriber_type)?.label || cfg.transcriber_type
+      transcriberHealthy.value = Boolean(cfg.funasr_ready)
+      const shortGpu = formatShortGpu(cfg.gpu_name)
+      transcriberSummary.value =
+        cfg.cuda_available && shortGpu ? `${shortGpu} · FunASR` : 'FunASR 本地引擎'
+      return
     }
+    transcriberHealthy.value = !cfg.credential_errors?.[cfg.transcriber_type]
+    transcriberSummary.value =
+      cfg.available_types.find(opt => opt.value === cfg.transcriber_type)?.label ||
+      cfg.transcriber_type
   } catch {
-    engineReady.value = false
-    engineText.value = '状态未知'
+    transcriberHealthy.value = false
+    transcriberSummary.value = '状态未知'
   }
 }
+
 onMounted(() => {
-  void refreshEngine()
-  window.addEventListener('transcriber-changed', refreshEngine)
+  void syncTranscriberBadge()
+  window.addEventListener('transcriber-changed', syncTranscriberBadge)
 })
-onUnmounted(() => window.removeEventListener('transcriber-changed', refreshEngine))
+
+onBeforeUnmount(() => {
+  window.removeEventListener('transcriber-changed', syncTranscriberBadge)
+})
 </script>
 
 <template>
-  <aside class="study-sidebar">
+  <aside class="study-sidebar" aria-label="侧边导航栏">
     <RouterLink to="/" class="study-brand" aria-label="墨舟笔记首页">
       <span class="study-brand-icon" aria-hidden="true">
-        <Pencil v-if="currentTheme === 'shinchan'" :size="28" :stroke-width="1.7" />
-        <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v18H6.5A2.5 2.5 0 0 1 4 18.5v-13Z" />
-          <path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v18h5.5a2.5 2.5 0 0 0 2.5-2.5v-13Z" />
-          <path d="M15.5 8h1.5" />
-          <path d="M15.5 11.5h1.5" />
-        </svg>
+        <Pencil v-if="currentTheme === 'shinchan'" :size="26" :stroke-width="1.75" />
+        <img v-else src="/brand/mozhou.svg" alt="" width="22" height="22" />
       </span>
       <span class="sidebar-copy">
         <strong>墨舟笔记</strong>
-        <small v-if="currentTheme === 'shinchan'">把灵感记下来</small>
-        <small v-else>Video Knowledge Studio</small>
+        <small>{{ currentTheme === 'shinchan' ? '把灵感记下来' : 'Mozhou Knowledge Desk' }}</small>
       </span>
     </RouterLink>
 
-    <nav class="study-nav" aria-label="主导航">
+    <nav class="study-nav" aria-label="主功能区">
       <RouterLink
-        v-for="item in items"
-        :key="item.to"
-        :to="item.to"
-        :title="item.label"
+        v-for="entry in navEntries"
+        :key="entry.to"
+        :to="entry.to"
+        :title="entry.label"
         class="study-nav-link"
-        :class="{ active: item.match(route.path) }"
-        :aria-current="item.match(route.path) ? 'page' : undefined"
+        :class="{ active: entry.isActive(route.path) }"
+        :aria-current="entry.isActive(route.path) ? 'page' : undefined"
       >
-        <component :is="item.icon" :size="16" :stroke-width="1.85" />
-        <span class="sidebar-copy">{{ item.label }}</span>
-        <span v-if="item.badge > 0" class="nav-count-pill sidebar-copy">{{ item.badge }}</span>
+        <component :is="entry.icon" :size="16" :stroke-width="1.85" />
+        <span class="sidebar-copy">{{ entry.label }}</span>
+        <span v-if="entry.badge > 0" class="nav-count-pill sidebar-copy">
+          {{ entry.badge }}
+        </span>
       </RouterLink>
     </nav>
 
@@ -109,7 +150,9 @@ onUnmounted(() => window.removeEventListener('transcriber-changed', refreshEngin
           学一点，记一点。
           <span>每一次积累，都算数。</span>
         </p>
-        <RouterLink to="/library">翻翻我的笔记 <ArrowUpRight :size="13" /></RouterLink>
+        <RouterLink to="/library">
+          翻翻我的笔记 <ArrowUpRight :size="13" />
+        </RouterLink>
       </div>
 
       <RouterLink
@@ -118,8 +161,12 @@ onUnmounted(() => window.removeEventListener('transcriber-changed', refreshEngin
         class="sidebar-engine-pill sidebar-copy"
         title="查看本地转写引擎与硬件状态"
       >
-        <span class="sidebar-engine-dot" :class="{ 'is-warn': !engineReady }" aria-hidden="true" />
-        <span class="min-w-0 flex-1 truncate font-medium">{{ engineText }}</span>
+        <span
+          class="sidebar-engine-dot"
+          :class="{ 'is-warn': !transcriberHealthy }"
+          aria-hidden="true"
+        />
+        <span class="min-w-0 flex-1 truncate font-medium">{{ transcriberSummary }}</span>
       </RouterLink>
 
       <RouterLink

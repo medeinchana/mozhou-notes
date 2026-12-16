@@ -1,24 +1,23 @@
+"""墨舟笔记 FastAPI 应用工厂。"""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
 
-def create_app(lifespan) -> FastAPI:
-    # CLI、抽帧与提示词工具不需要启动整套 Web 路由和模型依赖。
+def create_app(lifespan: Any = None) -> FastAPI:
+    """按需装配核心 API 路由，避免 CLI 或独立工具导入时加载完整 Web 依赖。"""
     from fastapi import FastAPI
-    from .routers import note, provider, model, config, chat, library, media, collection
 
-    app = FastAPI(title="哔站拾课", lifespan=lifespan)
-    app.include_router(note.router, prefix="/api")
-    app.include_router(provider.router, prefix="/api")
-    app.include_router(model.router,prefix="/api")
-    app.include_router(config.router,  prefix="/api")
-    app.include_router(chat.router, prefix="/api")
-    app.include_router(library.router, prefix="/api")
-    app.include_router(media.router, prefix="/api")
-    app.include_router(collection.router, prefix="/api")
+    from .routers import chat, collection, config, library, media, model, note, provider
 
-    return app
+    application = FastAPI(
+        title="墨舟笔记 API",
+        version="1.4.6",
+        lifespan=lifespan,
+    )
+    for router_module in (note, provider, model, config, chat, library, media, collection):
+        application.include_router(router_module.router, prefix="/api")
+    return application

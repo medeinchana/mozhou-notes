@@ -1,5 +1,7 @@
-from sqlalchemy import Column, String, Integer, DateTime, func
-from sqlalchemy.orm import declarative_base
+"""LLM 模型供应商表 ORM 定义。"""
+from __future__ import annotations
+
+from sqlalchemy import Column, DateTime, Integer, String, func
 
 from app.db.engine import Base
 

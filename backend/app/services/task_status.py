@@ -1,84 +1,95 @@
-"""任务状态文件读写。
+"""任务运行状态与阶段进度日志原子落盘器（零重型模型依赖）。"""
+from __future__ import annotations
 
-独立于 NoteGenerator，避免为了写一个 PENDING 状态就加载转写器/模型。
-"""
-import os
-import threading
 from datetime import datetime
+import os
 from pathlib import Path
-from typing import Optional, Union
+import threading
+from typing import Any
 
 import orjson
 
 from app.enmus.task_status_enums import TaskStatus
 from app.utils.atomic_file import atomic_json
 
-_status_locks = [threading.Lock() for _ in range(32)]
+_TERMINAL_STATES = frozenset(
+    {TaskStatus.SUCCESS.value, TaskStatus.FAILED.value, TaskStatus.PREPARED.value}
+)
+_SHARDED_LOCKS = tuple(threading.Lock() for _ in range(32))
+_MAX_STATUS_LOGS = 200
 
 
-def _status_dir(output_dir: Optional[Union[str, Path]] = None) -> Path:
+def _resolve_output_dir(output_dir: str | Path | None = None) -> Path:
     return Path(output_dir or os.getenv("NOTE_OUTPUT_DIR", "note_results"))
 
 
 def update_status(
-    task_id: Optional[str],
-    status: Union[str, TaskStatus],
-    message: Optional[str] = None,
-    output_dir: Optional[Union[str, Path]] = None,
-    content_kind: Optional[str] = None,
+    task_id: str | None,
+    status: str | TaskStatus,
+    message: str | None = None,
+    output_dir: str | Path | None = None,
+    content_kind: str | None = None,
 ) -> None:
-    """原子写入 `{task_id}.status.json`，并保留真实阶段日志与内容形态（video/audio/gallery/article）。"""
+    """线程安全地追加阶段日志并原子刷新 `{task_id}.status.json`。"""
     if not task_id:
         return
 
-    base = _status_dir(output_dir)
-    status_value = status.value if isinstance(status, TaskStatus) else status
-    status_file = base / f"{task_id}.status.json"
-    # 同一任务的进度回调会并发到达，读取、追加日志、替换文件必须串行。
-    with _status_locks[hash(task_id) % len(_status_locks)]:
-        _write_status(status_file, status_value, message, content_kind)
+    status_value = status.value if isinstance(status, TaskStatus) else str(status)
+    status_file = _resolve_output_dir(output_dir) / f"{task_id}.status.json"
+    shard_lock = _SHARDED_LOCKS[hash(task_id) % len(_SHARDED_LOCKS)]
+    with shard_lock:
+        _persist_status_locked(status_file, status_value, message, content_kind)
 
 
-def _write_status(status_file: Path, status_value: str, message: Optional[str], content_kind: Optional[str]) -> None:
-    existing: dict = {}
+def _persist_status_locked(
+    status_file: Path,
+    status_value: str,
+    message: str | None,
+    content_kind: str | None,
+) -> None:
+    previous: dict[str, Any] = {}
     try:
-        data = orjson.loads(status_file.read_bytes())
-        if isinstance(data, dict):
-            existing = data
-    except (ValueError, OSError):
+        parsed = orjson.loads(status_file.read_bytes())
+        if isinstance(parsed, dict):
+            previous = parsed
+    except (OSError, ValueError):
         pass
 
-    resolved_kind = content_kind or existing.get("content_kind")
-    logs = [entry for entry in existing.get("logs") or [] if isinstance(entry, dict)]
-    entry = {
-        "time": datetime.now().strftime("%H:%M:%S"),
+    now = datetime.now()
+    resolved_kind = content_kind or previous.get("content_kind")
+    logs = [row for row in (previous.get("logs") or ()) if isinstance(row, dict)]
+
+    new_entry: dict[str, Any] = {
+        "time": now.strftime("%H:%M:%S"),
         "status": status_value,
         "message": message or "",
     }
     if resolved_kind:
-        entry["content_kind"] = resolved_kind
+        new_entry["content_kind"] = resolved_kind
 
-    if not logs or logs[-1].get("status") != status_value or (
-        message and logs[-1].get("message") != message
+    if (
+        not logs
+        or logs[-1].get("status") != status_value
+        or (message and logs[-1].get("message") != message)
     ):
-        logs.append(entry)
+        logs.append(new_entry)
     elif resolved_kind and not logs[-1].get("content_kind"):
         logs[-1]["content_kind"] = resolved_kind
 
-    effective_message = message
-    if not effective_message and existing.get("status") == status_value and existing.get("message"):
-        effective_message = existing.get("message")
+    effective_msg = message
+    if not effective_msg and previous.get("status") == status_value and previous.get("message"):
+        effective_msg = previous.get("message")
 
-    payload = {
+    payload: dict[str, Any] = {
         "status": status_value,
-        "logs": logs[-200:],
-        "updated_at": datetime.now().isoformat(timespec="seconds"),
+        "logs": logs[-_MAX_STATUS_LOGS:],
+        "updated_at": now.isoformat(timespec="seconds"),
     }
-    if status_value not in (TaskStatus.SUCCESS, TaskStatus.FAILED, TaskStatus.PREPARED):
+    if status_value not in _TERMINAL_STATES:
         payload["worker_pid"] = os.getpid()
     if resolved_kind:
         payload["content_kind"] = resolved_kind
-    if effective_message:
-        payload["message"] = effective_message
+    if effective_msg:
+        payload["message"] = effective_msg
 
     atomic_json(status_file, payload)

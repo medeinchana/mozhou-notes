@@ -1,69 +1,83 @@
+"""墨舟笔记视频单帧截图提取与静态封面归档工具。"""
+from __future__ import annotations
+
+import os
 import shutil
+import subprocess
+import uuid
 from pathlib import Path
 
 from dotenv import load_dotenv
-import subprocess
-import os
-import uuid
+
+from app.utils.logger import get_logger
+from app.utils.path_helper import PROJECT_ROOT
+from ffmpeg_helper import get_ffmpeg_bin
+
 load_dotenv()
-api_path = os.getenv("API_BASE_URL", "http://localhost")
-BACKEND_PORT= os.getenv("BACKEND_PORT", 8483)
 
-BACKEND_BASE_URL = f"{api_path}:{BACKEND_PORT}"
+logger = get_logger(__name__)
 
-from typing import Optional
-def generate_screenshot(video_path: str, output_dir: str, timestamp: int, index: int) -> str:
-    """
-    使用 ffmpeg 生成截图，返回生成图片路径
-    """
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+_API_HOST = os.getenv("API_BASE_URL", "http://localhost").rstrip("/")
+_API_PORT = os.getenv("BACKEND_PORT", "8483")
+BACKEND_BASE_URL = f"{_API_HOST}:{_API_PORT}"
 
-    filename = f"screenshot_{index:03}_{uuid.uuid4()}.jpg"
-    output_path = output_dir / filename
 
-    command = [
-        "ffmpeg",
-        "-ss", str(timestamp),
-        "-i", str(video_path),
-        "-frames:v", "1",
-        "-q:v", "2",
-        str(output_path),
-        "-y"
+def generate_screenshot(
+    video_path: str,
+    output_dir: str,
+    timestamp: int | float,
+    index: int,
+) -> str:
+    """在指定秒数处快速截取高清视频帧并保存为 JPEG，返回生成文件绝对/相对路径字符串。"""
+    dest_dir = Path(output_dir)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+
+    output_file = dest_dir / f"screenshot_{int(index):03d}_{uuid.uuid4().hex}.jpg"
+    ffmpeg_exec = get_ffmpeg_bin()
+    cmd = [
+        ffmpeg_exec,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        str(timestamp),
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-q:v",
+        "2",
+        "-y",
+        str(output_file),
     ]
 
-    print("Running command:", command)
-    result = subprocess.run(command, capture_output=True, text=True)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        logger.warning(
+            "FFmpeg 截取单帧失败 (ts=%s, code=%s): %s",
+            timestamp,
+            proc.returncode,
+            (proc.stderr or "").strip(),
+        )
+    return str(output_file)
 
-    if result.returncode != 0:
-        print("ffmpeg failed:", result.stderr)
 
-    return str(output_path)
+def save_cover_to_static(local_cover_path: str, subfolder: str | None = "cover") -> str:
+    """将本地提取的封面文件复制至 `static/{subfolder}` 并返回完整静态资源 URL。"""
+    src = Path(local_cover_path)
+    folder_name = (subfolder or "cover").strip("/\\") or "cover"
+
+    cwd_static = Path.cwd() / "static"
+    base_static = cwd_static if cwd_static.exists() else Path(PROJECT_ROOT) / "static"
+    target_dir = base_static / folder_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    dest_file = target_dir / src.name
+    if src.resolve() != dest_file.resolve():
+        shutil.copy2(src, dest_file)
+
+    rel_url = f"static/{folder_name}/{src.name}"
+    return f"{BACKEND_BASE_URL.rstrip('/')}/{rel_url}"
 
 
-
-def save_cover_to_static(local_cover_path: str, subfolder: Optional[str] = "cover") -> str:
-    """
-    将封面图片保存到 static 目录下，并返回前端可访问的路径
-    :param local_cover_path: 本地原封面路径（比如提取出来的jpg）
-    :param subfolder: 子目录，默认是 cover，可以自定义
-    :return: 前端访问路径，例如 /static/cover/xxx.jpg
-    """
-    # 项目根目录
-    project_root = os.getcwd()
-
-    # static目录
-    static_dir = os.path.join(project_root, "static")
-
-    # 确定目标子目录
-    target_dir = os.path.join(static_dir, subfolder or "cover")
-    os.makedirs(target_dir, exist_ok=True)
-
-    # 拷贝文件
-    file_name = os.path.basename(local_cover_path)
-    target_path = os.path.join(target_dir, file_name)
-    shutil.copy2(local_cover_path, target_path)  # 保留原时间戳、权限
-    image_relative_path = f"/static/{subfolder}/{file_name}".replace("\\", "/")
-    url_path = f"{BACKEND_BASE_URL.rstrip('/')}/{image_relative_path.lstrip('/')}"
-    # 返回前端可访问的路径
-    return url_path
+__all__ = ["BACKEND_BASE_URL", "generate_screenshot", "save_cover_to_static"]

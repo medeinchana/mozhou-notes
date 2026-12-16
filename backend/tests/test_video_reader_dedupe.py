@@ -1,186 +1,125 @@
-import importlib.util
-import pathlib
+"""墨舟笔记 `VideoReader` 抽帧分片、并发目录隔离与感知/字节双重去重单元测试。"""
+from __future__ import annotations
+
+import io
+from pathlib import Path
 import re
-import sys
-import tempfile
-import types
-import unittest
 from unittest.mock import patch
 
+from PIL import Image, ImageDraw
+import pytest
 
-def _install_stubs():
-    app_mod = types.ModuleType("app")
-    utils_pkg = types.ModuleType("app.utils")
-
-    logger_mod = types.ModuleType("app.utils.logger")
-
-    class _Logger:
-        @staticmethod
-        def info(*_args, **_kwargs):
-            return None
-
-        @staticmethod
-        def warning(*_args, **_kwargs):
-            return None
-
-        @staticmethod
-        def error(*_args, **_kwargs):
-            return None
-
-    def _get_logger(_name):
-        return _Logger()
-
-    logger_mod.get_logger = _get_logger
-
-    path_helper_mod = types.ModuleType("app.utils.path_helper")
-    ffmpeg_mod = types.ModuleType("ffmpeg")
-
-    pil_mod = types.ModuleType("PIL")
-    pil_image_mod = types.ModuleType("PIL.Image")
-    pil_draw_mod = types.ModuleType("PIL.ImageDraw")
-    pil_font_mod = types.ModuleType("PIL.ImageFont")
-
-    class _FakeImage:
-        pass
-
-    class _FakeImageDraw:
-        @staticmethod
-        def Draw(*_args, **_kwargs):
-            return None
-
-    class _FakeImageFont:
-        @staticmethod
-        def truetype(*_args, **_kwargs):
-            return None
-
-        @staticmethod
-        def load_default():
-            return None
-
-    pil_image_mod.Image = _FakeImage
-    pil_draw_mod.ImageDraw = _FakeImageDraw
-    pil_font_mod.ImageFont = _FakeImageFont
-
-    def _get_app_dir(name):
-        return name
-
-    path_helper_mod.get_app_dir = _get_app_dir
-    ffmpeg_mod.probe = lambda *_args, **_kwargs: {"format": {"duration": "0"}}
-
-    sys.modules.setdefault("app", app_mod)
-    sys.modules.setdefault("app.utils", utils_pkg)
-    sys.modules["PIL"] = pil_mod
-    sys.modules["PIL.Image"] = pil_image_mod
-    sys.modules["PIL.ImageDraw"] = pil_draw_mod
-    sys.modules["PIL.ImageFont"] = pil_font_mod
-    sys.modules["ffmpeg"] = ffmpeg_mod
-    sys.modules["app.utils.logger"] = logger_mod
-    sys.modules["app.utils.path_helper"] = path_helper_mod
+from app.utils import video_reader as vr_mod
+from app.utils.video_reader import VideoReader
 
 
-def _load_video_reader_module():
-    stub_keys = (
-        "app",
-        "app.utils",
-        "PIL",
-        "PIL.Image",
-        "PIL.ImageDraw",
-        "PIL.ImageFont",
-        "ffmpeg",
-        "app.utils.logger",
-        "app.utils.path_helper",
-    )
-    saved = {k: sys.modules.get(k) for k in stub_keys}
-    _install_stubs()
-    try:
-        root = pathlib.Path(__file__).resolve().parents[1]
-        module_path = root / "app" / "utils" / "video_reader.py"
-        spec = importlib.util.spec_from_file_location("video_reader", module_path)
-        if spec is None or spec.loader is None:
-            raise ImportError("video_reader module spec not found")
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-    finally:
-        for k, prev in saved.items():
-            if prev is None:
-                sys.modules.pop(k, None)
-            else:
-                sys.modules[k] = prev
-
-
-video_reader_module = _load_video_reader_module()
-VideoReader = video_reader_module.VideoReader
-
-
-def _make_fake_ffmpeg_runner(colors_by_second):
-    def _runner(cmd, check=True):
-        output_path = next((arg for arg in cmd if isinstance(arg, str) and arg.endswith(".jpg")), None)
-        if output_path is None:
-            raise AssertionError("Output path not found in ffmpeg cmd")
-        match = re.search(r"frame_(\d{2})_(\d{2})\.jpg$", output_path)
-        if match is None:
-            raise AssertionError("Unexpected output path")
-        sec = int(match.group(1)) * 60 + int(match.group(2))
-        payload = colors_by_second[sec]
-        with open(output_path, "wb") as f:
-            f.write(payload)
+def _build_mock_ffmpeg_writer(payloads_by_sec: dict[int, bytes]):
+    def _fake_run(cmd: list[str], check: bool = True) -> int:
+        _ = check
+        jpg_arg = next((token for token in cmd if isinstance(token, str) and token.endswith(".jpg")), None)
+        assert jpg_arg is not None, f"FFmpeg 命令缺少 .jpg 输出路径: {cmd}"
+        hit = re.search(r"frame_(\d{2,})_(\d{2})\.jpg$", jpg_arg)
+        assert hit is not None, f"非预期的帧文件名: {jpg_arg}"
+        sec = int(hit.group(1)) * 60 + int(hit.group(2))
+        Path(jpg_arg).write_bytes(payloads_by_sec[sec])
         return 0
 
-    return _runner
+    return _fake_run
 
 
-class TestVideoReaderDeduplicateFrames(unittest.TestCase):
-    def test_legacy_grid_keeps_last_partial_sheet_and_other_tasks_files(self):
-        with tempfile.TemporaryDirectory() as root:
-            reader = VideoReader("class.mp4", grid_size=(2, 2), frame_interval=1, frame_dir=root, grid_dir=root)
-            old_frame = pathlib.Path(root, "frame_00_00.jpg")
-            old_grid = pathlib.Path(root, "grid_1.jpg")
-            old_frame.write_bytes(b"existing frame")
-            old_grid.write_bytes(b"existing grid")
-            colors = {i: bytes([i]) for i in range(5)}
-            with patch.object(video_reader_module.ffmpeg, "probe", return_value={"format": {"duration": "5"}}), \
-                    patch.object(video_reader_module.subprocess, "run", side_effect=_make_fake_ffmpeg_runner(colors)), \
-                    patch.object(VideoReader, "concat_images", side_effect=lambda frames, name: len(frames)), \
-                    patch.object(VideoReader, "encode_images_to_base64", side_effect=lambda groups: groups):
-                self.assertEqual(reader.run(), [4, 1])
-            self.assertEqual(old_frame.read_bytes(), b"existing frame")
-            self.assertEqual(old_grid.read_bytes(), b"existing grid")
-            self.assertCountEqual(pathlib.Path(root).iterdir(), [old_frame, old_grid])
-
-    def test_cumulative_minutes_and_subsecond_demo(self):
-        with tempfile.TemporaryDirectory() as root:
-            reader = VideoReader("short.mp4", frame_dir=root, grid_dir=root)
-            self.assertEqual(reader.extract_time_from_filename("frame_105_03.jpg"), 6303)
-            with patch.object(video_reader_module.ffmpeg, "probe", return_value={"format": {"duration": "0.7"}}), \
-                    patch.object(video_reader_module.subprocess, "run", side_effect=_make_fake_ffmpeg_runner({0: b"frame"})):
-                self.assertEqual(len(reader.extract_frames()), 1)
-
-    def test_extract_frames_skips_adjacent_duplicates_when_enabled(self):
-        with tempfile.TemporaryDirectory() as tmp_dir:
-            frame_dir = pathlib.Path(tmp_dir) / "frames"
-            grid_dir = pathlib.Path(tmp_dir) / "grids"
-            reader = VideoReader(
-                video_path="dummy.mp4",
-                frame_interval=1,
-                frame_dir=str(frame_dir),
-                grid_dir=str(grid_dir),
-            )
-
-            fake_colors = {
-                0: b"frame-a",
-                1: b"frame-a",
-                2: b"frame-b",
-                3: b"frame-b",
-            }
-
-            with patch.object(video_reader_module.ffmpeg, "probe", return_value={"format": {"duration": "4"}}), \
-                    patch.object(video_reader_module.subprocess, "run", side_effect=_make_fake_ffmpeg_runner(fake_colors)):
-                paths = reader.extract_frames(max_frames=10)
-
-            names = [pathlib.Path(p).name for p in paths]
-            self.assertEqual(names, ["frame_00_00.jpg", "frame_00_02.jpg"])
+def _render_slide_jpeg(bg_rgb: tuple[int, int, int], box_rgb: tuple[int, int, int], quality: int = 92) -> bytes:
+    img = Image.new("RGB", (160, 90), bg_rgb)
+    try:
+        draw = ImageDraw.Draw(img)
+        draw.rectangle((24, 18, 136, 72), fill=box_rgb)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        return buf.getvalue()
+    finally:
+        img.close()
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_run_isolates_temp_workspaces_and_keeps_partial_last_grid(tmp_path: Path) -> None:
+    reader = VideoReader(
+        "lecture.mp4",
+        grid_size=(2, 2),
+        frame_interval=1,
+        frame_dir=str(tmp_path),
+        grid_dir=str(tmp_path),
+    )
+    unrelated_frame = tmp_path / "frame_00_00.jpg"
+    unrelated_grid = tmp_path / "grid_1.jpg"
+    unrelated_frame.write_bytes(b"other-task-frame")
+    unrelated_grid.write_bytes(b"other-task-grid")
+
+    frame_bytes = {sec: bytes([sec]) for sec in range(5)}
+    with (
+        patch.object(vr_mod.ffmpeg, "probe", return_value={"format": {"duration": "5"}}),
+        patch.object(vr_mod.subprocess, "run", side_effect=_build_mock_ffmpeg_writer(frame_bytes)),
+        patch.object(VideoReader, "concat_images", side_effect=lambda batch, _name: len(batch)),
+        patch.object(VideoReader, "encode_images_to_base64", side_effect=lambda sheets: sheets),
+    ):
+        assert reader.run() == [4, 1]
+
+    assert unrelated_frame.read_bytes() == b"other-task-frame"
+    assert unrelated_grid.read_bytes() == b"other-task-grid"
+    assert sorted(tmp_path.iterdir()) == sorted([unrelated_frame, unrelated_grid])
+
+
+def test_long_duration_minute_parsing_and_subsecond_clip_extraction(tmp_path: Path) -> None:
+    reader = VideoReader("short_clip.mp4", frame_dir=str(tmp_path), grid_dir=str(tmp_path))
+    assert reader.extract_time_from_filename("frame_105_03.jpg") == 6303.0
+
+    with (
+        patch.object(vr_mod.ffmpeg, "probe", return_value={"format": {"duration": "0.7"}}),
+        patch.object(vr_mod.subprocess, "run", side_effect=_build_mock_ffmpeg_writer({0: b"single"})),
+    ):
+        extracted = reader.extract_frames()
+    assert len(extracted) == 1
+
+
+def test_extract_frames_removes_adjacent_identical_payloads(tmp_path: Path) -> None:
+    frames_out = tmp_path / "frames"
+    grids_out = tmp_path / "grids"
+    reader = VideoReader(
+        video_path="synthetic.mp4",
+        frame_interval=1,
+        frame_dir=str(frames_out),
+        grid_dir=str(grids_out),
+    )
+    payloads = {
+        0: b"slide-1",
+        1: b"slide-1",
+        2: b"slide-2",
+        3: b"slide-2",
+    }
+    with (
+        patch.object(vr_mod.ffmpeg, "probe", return_value={"format": {"duration": "4"}}),
+        patch.object(vr_mod.subprocess, "run", side_effect=_build_mock_ffmpeg_writer(payloads)),
+    ):
+        kept = reader.extract_frames(max_frames=10)
+
+    assert [Path(p).name for p in kept] == ["frame_00_00.jpg", "frame_00_02.jpg"]
+
+
+def test_perceptual_dhash_and_histogram_deduplicates_noisy_static_slides(tmp_path: Path) -> None:
+    """同一页静态课件在不同 JPEG 量化质量下字节摘要不同，但感知哈希与直方图能准确识别去重。"""
+    slide_a_q95 = _render_slide_jpeg((245, 246, 250), (35, 90, 210), quality=95)
+    slide_a_q75 = _render_slide_jpeg((244, 246, 249), (36, 91, 209), quality=75)
+    slide_b_new = _render_slide_jpeg((25, 28, 34), (240, 180, 40), quality=90)
+    assert slide_a_q95 != slide_a_q75
+
+    reader = VideoReader(
+        video_path="course_slides.mp4",
+        frame_interval=1,
+        frame_dir=str(tmp_path / "frames"),
+        grid_dir=str(tmp_path / "grids"),
+    )
+    payloads = {0: slide_a_q95, 1: slide_a_q75, 2: slide_b_new}
+    with (
+        patch.object(vr_mod.ffmpeg, "probe", return_value={"format": {"duration": "3"}}),
+        patch.object(vr_mod.subprocess, "run", side_effect=_build_mock_ffmpeg_writer(payloads)),
+    ):
+        kept = reader.extract_frames(max_frames=10)
+
+    assert [Path(p).name for p in kept] == ["frame_00_00.jpg", "frame_00_02.jpg"]

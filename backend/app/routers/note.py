@@ -32,9 +32,6 @@ from starlette.background import BackgroundTask
 import httpx
 from app.enmus.task_status_enums import TaskStatus
 
-# from app.services.downloader import download_raw_audio
-# from app.services.whisperer import transcribe_audio
-
 router = APIRouter()
 
 

@@ -1,6 +1,9 @@
+"""墨舟笔记语音转写引擎注册表与配置感知单例池。"""
+from __future__ import annotations
+
 import threading
 from enum import Enum
-from typing import Optional
+from typing import Any
 
 from app.transcriber.aliyun import AliyunTranscriber
 from app.transcriber.bcut import BcutTranscriber
@@ -12,44 +15,37 @@ logger = get_logger(__name__)
 
 
 class TranscriberType(str, Enum):
+    """当前受支持的语音转写引擎枚举（历史 Whisper 变体自动平滑迁移至 FunASR）。"""
+
     FUNASR = "funasr"
     BCUT = "bcut"
     ALIYUN = "aliyun"
     GROQ = "groq"
 
 
-logger.info("初始化转录服务提供器")
-
-# 转录器单例缓存
-_transcribers = {
-    TranscriberType.FUNASR: None,
-    TranscriberType.BCUT: None,
-    TranscriberType.ALIYUN: None,
-    TranscriberType.GROQ: None,
+_transcribers: dict[TranscriberType, Any] = {kind: None for kind in TranscriberType}
+_transcriber_configs: dict[TranscriberType, tuple[Any, ...] | None] = {
+    kind: None for kind in TranscriberType
 }
-
-# Cache instances together with their constructor configuration so hotword/device
-# updates take effect immediately (while FunASR's heavy AutoModel stays a singleton).
-_transcriber_configs = {key: None for key in _transcribers}
-_transcriber_init_lock = threading.Lock()
+_REGISTRY_LOCK = threading.Lock()
 
 
-def _init_transcriber(key: TranscriberType, cls, *args, **kwargs):
-    init_config = (args, tuple(sorted(kwargs.items())))
-    with _transcriber_init_lock:
-        instance = _transcribers[key]
-        if instance is None or _transcriber_configs[key] != init_config:
-            action = "创建" if instance is None else "按新配置重新创建"
-            logger.info(f"{action} {cls.__name__} 实例: {key}")
-            try:
-                new_instance = cls(*args, **kwargs)
-            except Exception as e:
-                logger.error(f"{cls.__name__} 创建失败: {e}")
-                raise
-            _transcribers[key] = new_instance
-            _transcriber_configs[key] = init_config
-            logger.info(f"{cls.__name__} 创建成功")
-        return _transcribers[key]
+def _acquire_or_build(
+    kind: TranscriberType,
+    factory_cls: type[Any],
+    *args: Any,
+    **kwargs: Any,
+) -> Any:
+    signature = (args, tuple(sorted(kwargs.items())))
+    with _REGISTRY_LOCK:
+        cached = _transcribers.get(kind)
+        if cached is None or _transcriber_configs.get(kind) != signature:
+            verb = "初始化" if cached is None else "按新参数重建"
+            logger.info("%s转写器实例: %s (%s)", verb, factory_cls.__name__, kind.value)
+            instance = factory_cls(*args, **kwargs)
+            _transcribers[kind] = instance
+            _transcriber_configs[kind] = signature
+        return _transcribers[kind]
 
 
 def _load_configured_hotwords() -> str:
@@ -61,65 +57,62 @@ def _load_configured_hotwords() -> str:
         return ""
 
 
-def get_funasr_transcriber(device: str = "cuda", hotwords: Optional[str] = None):
-    resolved_hotwords = (
+def get_funasr_transcriber(device: str = "cuda", hotwords: str | None = None) -> Any:
+    effective_hotwords = (
         _load_configured_hotwords() if hotwords is None else normalize_hotwords(hotwords)
     )
-    return _init_transcriber(
+    return _acquire_or_build(
         TranscriberType.FUNASR,
         FunASRTranscriber,
         device=device,
-        hotwords=resolved_hotwords,
+        hotwords=effective_hotwords,
     )
 
 
-def get_groq_transcriber():
-    return _init_transcriber(TranscriberType.GROQ, GroqTranscriber)
+def get_bcut_transcriber() -> Any:
+    return _acquire_or_build(TranscriberType.BCUT, BcutTranscriber)
 
 
-def get_bcut_transcriber():
-    return _init_transcriber(TranscriberType.BCUT, BcutTranscriber)
+def get_aliyun_transcriber() -> Any:
+    return _acquire_or_build(TranscriberType.ALIYUN, AliyunTranscriber)
 
 
-def get_aliyun_transcriber():
-    return _init_transcriber(TranscriberType.ALIYUN, AliyunTranscriber)
+def get_groq_transcriber() -> Any:
+    return _acquire_or_build(TranscriberType.GROQ, GroqTranscriber)
 
 
 def get_transcriber(
     transcriber_type: str = "funasr",
-    model_size: Optional[str] = None,
+    model_size: str | None = None,
     device: str = "cuda",
-    hotwords: Optional[str] = None,
-):
-    """
-    获取指定类型的转录器实例。
-
-    参数:
-        transcriber_type: 支持 "funasr", "bcut", "aliyun", "groq"
-        model_size: 向后兼容保留参数（FunASR 忽略此参数）
-        device: 设备类型（如 cuda / cpu），仅 FunASR 使用
-        hotwords: 全局热词（为空格分隔字符串；传 None 时自动从 TranscriberConfigManager 读取）
-    """
-    _ = model_size  # kept for backward compatibility with callers passing model_size
-    logger.info(f"请求转录器类型: {transcriber_type}")
-
+    hotwords: str | None = None,
+) -> Any:
+    """按引擎类型与热词/设备配置获取转写器单例（对已淘汰的 Whisper 类型平滑回退至 FunASR）。"""
+    _ = model_size
     try:
-        transcriber_enum = TranscriberType(transcriber_type)
+        resolved_kind = TranscriberType(transcriber_type)
     except ValueError:
-        logger.warning(f'未知或已淘汰的转录器类型 "{transcriber_type}"，默认使用 funasr')
-        transcriber_enum = TranscriberType.FUNASR
+        logger.warning("检测到未注册或历史遗留的转写器类型 %r，自动切换为 funasr", transcriber_type)
+        resolved_kind = TranscriberType.FUNASR
 
-    if transcriber_enum == TranscriberType.FUNASR:
-        return get_funasr_transcriber(device=device, hotwords=hotwords)
-
-    if transcriber_enum == TranscriberType.BCUT:
+    if resolved_kind is TranscriberType.BCUT:
         return get_bcut_transcriber()
-
-    if transcriber_enum == TranscriberType.ALIYUN:
+    if resolved_kind is TranscriberType.ALIYUN:
         return get_aliyun_transcriber()
-
-    if transcriber_enum == TranscriberType.GROQ:
+    if resolved_kind is TranscriberType.GROQ:
         return get_groq_transcriber()
-
-    logger.warning(f'未识别转录器类型 "{transcriber_type}"，使用 funasr 作为默认')
     return get_funasr_transcriber(device=device, hotwords=hotwords)
+
+
+__all__ = [
+    "AliyunTranscriber",
+    "BcutTranscriber",
+    "FunASRTranscriber",
+    "GroqTranscriber",
+    "TranscriberType",
+    "get_aliyun_transcriber",
+    "get_bcut_transcriber",
+    "get_funasr_transcriber",
+    "get_groq_transcriber",
+    "get_transcriber",
+]

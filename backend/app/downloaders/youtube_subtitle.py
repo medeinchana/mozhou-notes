@@ -1,10 +1,11 @@
-"""
-通过 youtube-transcript-api 获取 YouTube 字幕。
-优先人工字幕，其次自动生成字幕。不依赖 yt_dlp，无需下载任何文件。
-"""
+"""墨舟笔记 YouTube InnerTube 字幕提取器（复用 Keep-Alive 连接池与全局代理）。"""
+from __future__ import annotations
 
-from typing import Optional, List
+from collections.abc import Mapping
+from typing import Any
 
+import requests
+from requests.adapters import HTTPAdapter
 from youtube_transcript_api import YouTubeTranscriptApi
 
 from app.models.transcriber_model import TranscriptResult, TranscriptSegment
@@ -13,101 +14,114 @@ from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+_DEFAULT_YT_LANGS = ["zh-Hans", "zh", "zh-CN", "zh-TW", "en", "en-US", "ja"]
+
+
+def _build_transcript_api(proxy_url: str | None) -> YouTubeTranscriptApi:
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    if proxy_url:
+        session.proxies.update({"http": proxy_url, "https": proxy_url})
+    try:
+        api = YouTubeTranscriptApi(http_client=session)
+        if proxy_url:
+            logger.info("YouTube 字幕请求已挂载全局代理: %s", proxy_url)
+        return api
+    except Exception as exc:
+        logger.warning("初始化代理版 YouTubeTranscriptApi 失败，回退默认实例: %s", exc)
+        return YouTubeTranscriptApi()
+
+
+def _select_best_transcript(transcript_list: Any, langs: list[str]) -> Any:
+    try:
+        return transcript_list.find_manually_created_transcript(langs)
+    except Exception:
+        pass
+    try:
+        return transcript_list.find_generated_transcript(langs)
+    except Exception:
+        pass
+    for candidate in transcript_list:
+        return candidate
+    return None
+
+
+def _snippet_to_segment(item: Any) -> TranscriptSegment | None:
+    if isinstance(item, Mapping):
+        raw_text = item.get("text", "")
+        start_val = item.get("start", 0.0)
+        dur_val = item.get("duration", 0.0)
+    else:
+        raw_text = getattr(item, "text", None)
+        if raw_text is None:
+            raw_text = str(item)
+        start_val = getattr(item, "start", 0.0)
+        dur_val = getattr(item, "duration", 0.0)
+
+    cleaned = str(raw_text or "").strip()
+    if not cleaned:
+        return None
+    start_sec = float(start_val or 0.0)
+    end_sec = start_sec + float(dur_val or 0.0)
+    return TranscriptSegment(start=start_sec, end=end_sec, text=cleaned)
+
 
 class YouTubeSubtitleFetcher:
-    """通过 youtube-transcript-api 获取 YouTube 字幕。"""
+    """不依赖 `yt-dlp` 或写盘，直接拉取 YouTube 人工或自动生成字幕。"""
 
-    def __init__(self):
-        # 配了全局代理就给 youtube-transcript-api 套一个带 proxies 的 requests.Session，
-        # 否则国内拉字幕同样会超时。代理未配置时退回默认无代理客户端。
+    def __init__(self) -> None:
         proxy = ProxyConfigManager().get_proxy_url()
-        if proxy:
-            try:
-                import requests
-                session = requests.Session()
-                session.proxies = {"http": proxy, "https": proxy}
-                self._api = YouTubeTranscriptApi(http_client=session)
-                logger.info(f"YouTube 字幕走代理: {proxy}")
-            except Exception as e:
-                logger.warning(f"为 youtube-transcript-api 注入代理失败，回退无代理: {e}")
-                self._api = YouTubeTranscriptApi()
-        else:
-            self._api = YouTubeTranscriptApi()
+        self._api = _build_transcript_api(proxy)
 
     def fetch_subtitles(
         self,
-        video_id: str,
-        langs: Optional[List[str]] = None,
-    ) -> Optional[TranscriptResult]:
-        if langs is None:
-            langs = ["zh-Hans", "zh", "zh-CN", "zh-TW", "en", "en-US", "ja"]
+        video_id: str | None,
+        langs: list[str] | None = None,
+    ) -> TranscriptResult | None:
+        if not video_id:
+            return None
+        preferred = list(langs) if langs is not None else list(_DEFAULT_YT_LANGS)
 
         try:
-            # 1. 列出所有可用字幕
-            transcript_list = self._api.list(video_id)
-
-            available = []
-            for t in transcript_list:
-                available.append(
-                    f"{t.language_code}({'auto' if t.is_generated else 'manual'})"
-                )
-            logger.info(f"可用字幕轨道: {', '.join(available)}")
-
-            # 2. 按优先级查找：先人工字幕，再自动字幕
-            transcript = None
-            try:
-                transcript = transcript_list.find_manually_created_transcript(langs)
-                logger.info(f"选中人工字幕: {transcript.language_code} ({transcript.language})")
-            except Exception:
-                try:
-                    transcript = transcript_list.find_generated_transcript(langs)
-                    logger.info(f"选中自动字幕: {transcript.language_code} ({transcript.language})")
-                except Exception:
-                    # 都没匹配，取第一个可用的
-                    for t in transcript_list:
-                        transcript = t
-                        source = "auto" if t.is_generated else "manual"
-                        logger.info(f"使用首个可用字幕: {t.language_code} ({source})")
-                        break
-
-            if not transcript:
-                logger.info(f"YouTube 视频 {video_id} 没有任何可用字幕")
+            catalog = self._api.list(video_id)
+            chosen = _select_best_transcript(catalog, preferred)
+            if chosen is None:
+                logger.info("YouTube 视频无可用字幕轨: %s", video_id)
                 return None
 
-            # 3. 获取字幕内容
-            fetched = transcript.fetch()
-            segments = []
-            for snippet in fetched:
-                text = snippet.get("text", "").strip() if isinstance(snippet, dict) else str(snippet).strip()
-                if not text:
-                    continue
-                start = snippet.get("start", 0) if isinstance(snippet, dict) else 0
-                duration = snippet.get("duration", 0) if isinstance(snippet, dict) else 0
-                segments.append(TranscriptSegment(
-                    start=float(start),
-                    end=float(start) + float(duration),
-                    text=text,
-                ))
-
+            raw_items = chosen.fetch()
+            segments = [
+                seg
+                for item in raw_items
+                if (seg := _snippet_to_segment(item)) is not None
+            ]
             if not segments:
-                logger.warning(f"YouTube 字幕内容为空: {video_id}")
+                logger.warning("YouTube 字幕轨内容为空: %s", video_id)
                 return None
 
-            full_text = " ".join(seg.text for seg in segments)
-            logger.info(f"成功获取 YouTube 字幕，共 {len(segments)} 段")
-
+            logger.info(
+                "YouTube 字幕拉取成功: video_id=%s lang=%s auto=%s 段数=%d",
+                video_id,
+                chosen.language_code,
+                chosen.is_generated,
+                len(segments),
+            )
             return TranscriptResult(
-                language=transcript.language_code,
-                full_text=full_text,
+                language=chosen.language_code,
+                full_text=" ".join(seg.text for seg in segments),
                 segments=segments,
                 raw={
                     "source": "youtube_transcript_api",
-                    "language": transcript.language,
-                    "language_code": transcript.language_code,
-                    "is_generated": transcript.is_generated,
+                    "language": chosen.language,
+                    "language_code": chosen.language_code,
+                    "is_generated": chosen.is_generated,
                 },
             )
-
-        except Exception as e:
-            logger.warning(f"YouTube 字幕获取失败: {e}")
+        except Exception as exc:
+            logger.warning("获取 YouTube 字幕失败 (%s): %s", video_id, exc)
             return None
+
+
+__all__ = ["YouTubeSubtitleFetcher"]

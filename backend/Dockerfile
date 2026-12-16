@@ -16,7 +16,6 @@ RUN rm -f /etc/apt/sources.list && \
     apt-get install -y --no-install-recommends ffmpeg curl && \
     rm -rf /var/lib/apt/lists/*
 
-ENV BACKEND_HOST=0.0.0.0
 ENV PATH="/usr/bin:${PATH}"
 ENV HF_ENDPOINT=https://hf-mirror.com
 

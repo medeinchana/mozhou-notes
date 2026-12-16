@@ -1,12 +1,18 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
+import { computed } from 'vue'
+import RailNav from '@/components/layout/RailNav.vue'
+import StudioHeader from '@/components/layout/StudioHeader.vue'
+import TopBar from '@/components/layout/TopBar.vue'
 import { currentTheme } from '@/design/themes'
-import RailNav from './RailNav.vue'
-import TopBar from './TopBar.vue'
-import StudioHeader from './StudioHeader.vue'
+
+const useClassicRailLayout = computed(() => currentTheme.value === 'shinchan')
 </script>
 
 <template>
-  <div v-if="currentTheme === 'shinchan'" class="app-shell flex h-screen overflow-hidden text-ink">
+  <div
+    v-if="useClassicRailLayout"
+    class="app-shell flex h-screen overflow-hidden text-ink"
+  >
     <RailNav />
     <div class="app-content flex min-w-0 flex-1 flex-col">
       <TopBar />

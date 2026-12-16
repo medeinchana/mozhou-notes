@@ -1,83 +1,95 @@
-import enum
+"""墨舟笔记多平台媒体下载器抽象基类与共享传输参数配置。"""
+from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from typing import Optional, Union
+from os import getenv
+
+import requests
+from requests.adapters import HTTPAdapter
 
 from app.enmus.note_enums import DownloadQuality
 from app.models.notes_model import AudioDownloadResult
 from app.models.transcriber_model import TranscriptResult
-from os import getenv
 
-QUALITY_MAP = {
+QUALITY_MAP: dict[str, str] = {
     "fast": "32",
     "medium": "64",
-    "slow": "128"
+    "slow": "128",
 }
 
-# yt-dlp 的 `retries` 默认值(10)是命令行参数解析器给的，Python API 不套用它：
-# 不显式设置时 HttpFD 拿到的是 `self.params.get('retries')` == None，而
-# `RetryManager.__init__` 做的是 `self.retries = _retries or 0`——也就是
-# 一次都不重试。任何一次网络抖动（例如 B 站 CDN
-# upos-sz-mirror*.bilivideo.com 读超时）都会让整个笔记任务直接失败。
-#
-# 这里的值偏保守：笔记任务是用户在前台等的，重试太多不如早点失败让用户重来。
-YDL_RETRY_OPTS = {
+# yt-dlp Python API 默认不套用 CLI 的 retries=10，不显式传入时任何单次连接抖动都会立即失败；
+# 同时开启分片并发与 10 MiB 分块，显著改善 B 站 / YouTube DASH 流吞吐。
+YDL_RETRY_OPTS: dict[str, int] = {
     "retries": 3,
     "fragment_retries": 3,
     "socket_timeout": 30,
-    # 分片并发：yt-dlp Python API 默认 1，DASH/HLS 会退化成单连接。
-    "concurrent_fragment_downloads": int(getenv("YDL_CONCURRENT_FRAGMENTS", "4")),
-    "http_chunk_size": int(getenv("YDL_HTTP_CHUNK_SIZE", str(10 * 1024 * 1024))),
+    "concurrent_fragment_downloads": max(2, int(getenv("YDL_CONCURRENT_FRAGMENTS", "4"))),
+    "http_chunk_size": max(1024 * 1024, int(getenv("YDL_HTTP_CHUNK_SIZE", str(10 * 1024 * 1024)))),
 }
 
 
+def build_http_session(
+    *,
+    pool_connections: int = 4,
+    pool_maxsize: int = 8,
+    headers: dict[str, str] | None = None,
+    proxy_url: str | None = None,
+) -> requests.Session:
+    """构造启用了 HTTP Keep-Alive 连接池的 `requests.Session`。"""
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_connections, pool_maxsize=pool_maxsize)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    if headers:
+        session.headers.update(headers)
+    if proxy_url:
+        session.proxies.update({"http": proxy_url, "https": proxy_url})
+    return session
+
+
 class Downloader(ABC):
-    def __init__(self):
-        # TODO 需要修改为可配置
-        self.quality = QUALITY_MAP.get('fast')
-        self.cache_data = getenv('DATA_DIR')
+    """媒体与字幕下载器统一抽象接口。"""
+
+    def __init__(self) -> None:
+        self.quality: str | None = QUALITY_MAP.get("fast")
+        self.cache_data: str | None = getenv("DATA_DIR")
 
     @abstractmethod
     def download(
         self,
         video_url: str,
-        output_dir: str = None,
+        output_dir: str | None = None,
         quality: DownloadQuality = "fast",
-        need_video: Optional[bool] = False,
+        need_video: bool | None = False,
         skip_download: bool = False,
-        section: Optional[str] = None,
+        section: str | None = None,
     ) -> AudioDownloadResult:
-        '''
-        :param video_url: 资源链接
-        :param output_dir: 输出路径 默认根目录data
-        :param quality: 音频质量 fast | medium | slow
-        :param need_video: 是否同时保留视频
-        :param skip_download: 是否仅抓取元信息不下载媒体
-        :param section: 可选时间段（如 "10:00-25:00" 或 "60-180"）
-        :return: 返回一个 AudioDownloadResult 类
-        '''
-        pass
+        """抓取平台音频（或仅探测元信息）并返回标准化 `AudioDownloadResult`。"""
+        raise NotImplementedError
 
     def download_video(
         self,
         video_url: str,
-        output_dir: Union[str, None] = None,
-        section: Optional[str] = None,
+        output_dir: str | None = None,
+        section: str | None = None,
     ) -> str:
-        pass
+        """按需抓取完整或区间裁剪后的视频文件并返回本地路径。"""
+        raise NotImplementedError
 
     def download_subtitles(
         self,
         video_url: str,
-        output_dir: str = None,
-        langs: list = None,
-    ) -> Optional[TranscriptResult]:
-        '''
-        尝试获取平台字幕（人工字幕或自动生成字幕）
-
-        :param video_url: 视频链接
-        :param output_dir: 输出路径
-        :param langs: 优先语言列表，如 ['zh-Hans', 'zh', 'en']
-        :return: TranscriptResult 或 None（无字幕时）
-        '''
+        output_dir: str | None = None,
+        langs: list[str] | None = None,
+    ) -> TranscriptResult | None:
+        """尝试拉取平台原生人工或 AI 字幕；平台不支持或无字幕时返回 `None`。"""
         return None
+
+
+__all__ = [
+    "Downloader",
+    "DownloadQuality",
+    "QUALITY_MAP",
+    "YDL_RETRY_OPTS",
+    "build_http_session",
+]

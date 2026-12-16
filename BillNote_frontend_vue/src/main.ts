@@ -1,22 +1,31 @@
-import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import App from './App.vue'
-import router from './router'
-import './design/tokens.css'
-import './design/interface.css'
-import './design/studio.css'
-import './design/shinchan.css'
-import './design/theme-polish.css'
+import { createApp } from 'vue'
+
+import '@/design/tokens.css'
+import '@/design/interface.css'
+import '@/design/studio.css'
+import '@/design/shinchan.css'
+import '@/design/theme-polish.css'
+
+import App from '@/App.vue'
 import {
   applyColorMode,
   applyTheme,
   getStoredColorMode,
   getStoredTheme,
   initArticleFontSize,
-} from './design/themes'
+} from '@/design/themes'
+import router from '@/router'
 
-applyTheme(getStoredTheme())
-applyColorMode(getStoredColorMode())
-initArticleFontSize()
+function bootstrapWorkbench(): void {
+  applyTheme(getStoredTheme())
+  applyColorMode(getStoredColorMode())
+  initArticleFontSize()
 
-createApp(App).use(createPinia()).use(router).mount('#app')
+  const app = createApp(App)
+  app.use(createPinia())
+  app.use(router)
+  app.mount('#app')
+}
+
+bootstrapWorkbench()

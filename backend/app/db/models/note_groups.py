@@ -1,4 +1,7 @@
-from sqlalchemy import Column, Integer, String, DateTime, func
+"""笔记自定义分组表 ORM 定义。"""
+from __future__ import annotations
+
+from sqlalchemy import Column, DateTime, Integer, String, func
 
 from app.db.engine import Base
 

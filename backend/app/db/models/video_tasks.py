@@ -1,4 +1,7 @@
-from sqlalchemy import Column, Index, Integer, String, DateTime, func
+"""视频/媒体笔记任务表 ORM 定义。"""
+from __future__ import annotations
+
+from sqlalchemy import Column, DateTime, Index, Integer, String, func
 
 from app.db.engine import Base
 

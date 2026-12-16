@@ -264,7 +264,13 @@ def test_task_limits_match_local_configuration(library_db, monkeypatch):
     executor = ConcurrentTaskExecutor(max_workers=2)
     monkeypatch.setattr(library, "task_serial_executor", executor)
     limits = json.loads(library.list_notes().body)["data"]["task_limits"]
-    assert limits == {"concurrency": 2, "default_concurrency": 2, "visual_batch": 200, "group_name": 20}
+    assert limits == {
+        "concurrency": 2,
+        "default_concurrency": 2,
+        "visual_batch": 200,
+        "rewrite_batch": 500,
+        "group_name": 20,
+    }
     executor.shutdown()
 
 

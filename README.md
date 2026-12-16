@@ -9,7 +9,7 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="https://github.com/medeinchana/mozhou-notes/releases/tag/v1.4.1">下载 Windows 1.4.1</a> ·
-  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.5/Mozhou-Android-1.4.5.apk">下载 Android 1.4.5</a> ·
+  <a href="https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.6/Mozhou-Android-1.4.6.apk">下载 Android 1.4.6</a> ·
   <a href="docs/sample-note.md">看一篇示例</a> ·
   <a href="#笔记风格">笔记风格</a> ·
   <a href="#手机和平板">手机和平板</a> ·
@@ -107,7 +107,7 @@ npm.cmd --prefix BillNote_frontend_vue ci
 
 ## 手机和平板
 
-[**下载 Android 1.4.5 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.5/Mozhou-Android-1.4.5.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.5) · Android 8.0 及以上，手机和平板通用。
+[**下载 Android 1.4.6 安装包**](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.6/Mozhou-Android-1.4.6.apk) · [更新说明和文件校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.6) · Android 8.0 及以上，手机和平板通用。
 
 看到想学的网课，可以把整段分享文案粘贴到手机上，选好笔记风格和专题，点「交给电脑生成笔记」。电脑负责下载、转写、识别画面和整理正文。阅读课程专题时，手机和平板支持顶部选集抽屉与文末「上一篇 / 下一篇」连续跳转，连接电脑时还能按专题文件夹一键批量转风格；配置手机直连 AI API（DeepSeek、美团 LongCat、硅基流动、阿里云百炼、Gemini 等 OpenAI 兼容接口）后，无需绕行电脑即可在手机上针对当前笔记与转写发起毫秒级流式问答，离线阅读本机笔记也能随时提问。平板横屏时可以在左侧切换笔记，右侧阅读正文。
 

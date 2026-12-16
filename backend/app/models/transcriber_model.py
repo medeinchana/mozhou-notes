@@ -1,16 +1,23 @@
+"""语音转写分段与全文结构模型。"""
 
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import Any
+
 
 @dataclass
 class TranscriptSegment:
-    start: float               # 开始时间（秒）
-    end: float                 # 结束时间（秒）
-    text: str                  # 该段文字
+    """单条带起止秒数的转写字幕片段。"""
+
+    start: float
+    end: float
+    text: str
+
 
 @dataclass
 class TranscriptResult:
-    language: Optional[str]         # 检测语言（如 "zh"、"en"）
-    full_text: str                  # 完整合并后的文本（用于摘要）
-    segments: List[TranscriptSegment]  # 分段结构，适合前端显示时间轴字幕等
-    raw: Optional[dict] = None      # 原始响应数据，便于调试或平台特性处理
+    """完整语音转写输出，含合并全文与时间轴分段。"""
+
+    language: str | None
+    full_text: str
+    segments: list[TranscriptSegment]
+    raw: dict[str, Any] | None = None

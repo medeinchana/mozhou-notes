@@ -2989,7 +2989,7 @@ onBeforeUnmount(() => {
         <!-- 3. 设置页（电脑扫码/一键配对 + 手机直连 AI API + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.5</small>
+            <small>墨舟笔记 · 1.4.6</small>
             <h1>多端互联与设置</h1>
           </div>
 

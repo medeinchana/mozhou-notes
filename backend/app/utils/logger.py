@@ -1,32 +1,62 @@
+"""墨舟笔记统一日志工厂（控制台 + 轮转日志文件）。"""
+from __future__ import annotations
+
 import logging
 import sys
+import threading
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-# 日志目录
 LOG_DIR = Path("logs")
-LOG_DIR.mkdir(exist_ok=True)
+_LOG_FORMAT = "%(asctime)s [%(levelname)s] %(name)s - %(message)s"
+_DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+_MAX_LOG_BYTES = 10 * 1024 * 1024
+_BACKUP_COUNT = 3
 
-# 日志格式
-formatter = logging.Formatter(
-    fmt="%(asctime)s [%(levelname)s] %(name)s - %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S"
-)
+_INIT_LOCK = threading.Lock()
+_SHARED_HANDLERS: list[logging.Handler] | None = None
 
-# 控制台输出
-console_handler = logging.StreamHandler(sys.stdout)
-console_handler.setFormatter(formatter)
 
-# 文件输出
-file_handler = logging.FileHandler(LOG_DIR / "app.log", encoding="utf-8")
-file_handler.setFormatter(formatter)
+def _build_shared_handlers() -> list[logging.Handler]:
+    formatter = logging.Formatter(fmt=_LOG_FORMAT, datefmt=_DATE_FORMAT)
 
-# 获取日志器
+    stream_handler = logging.StreamHandler(sys.stdout)
+    stream_handler.setFormatter(formatter)
+    handlers: list[logging.Handler] = [stream_handler]
+
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        rotating_handler = RotatingFileHandler(
+            LOG_DIR / "app.log",
+            maxBytes=_MAX_LOG_BYTES,
+            backupCount=_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        rotating_handler.setFormatter(formatter)
+        handlers.append(rotating_handler)
+    except OSError:
+        # 只读工作目录下退化为仅标准输出，不阻塞业务启动
+        pass
+
+    return handlers
+
 
 def get_logger(name: str) -> logging.Logger:
-    logger = logging.getLogger(name)
-    if not logger.handlers:
-        logger.setLevel(logging.INFO)
-        logger.addHandler(console_handler)
-        logger.addHandler(file_handler)
-        logger.propagate = False
-    return logger
+    """获取或初始化指定模块名的墨舟日志器。"""
+    global _SHARED_HANDLERS
+    log = logging.getLogger(name)
+    if log.handlers:
+        return log
+
+    with _INIT_LOCK:
+        if _SHARED_HANDLERS is None:
+            _SHARED_HANDLERS = _build_shared_handlers()
+        if not log.handlers:
+            log.setLevel(logging.INFO)
+            for handler in _SHARED_HANDLERS:
+                log.addHandler(handler)
+            log.propagate = False
+    return log
+
+
+__all__ = ["LOG_DIR", "get_logger"]

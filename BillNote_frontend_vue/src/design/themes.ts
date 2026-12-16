@@ -2,8 +2,6 @@ import { ref } from 'vue'
 
 export type ThemeId = 'study' | 'claude' | 'cobalt' | 'guofeng' | 'sky' | 'ghibli' | 'shinchan'
 export type ColorMode = 'light' | 'dark'
-export const currentTheme = ref<ThemeId>('study')
-export const colorMode = ref<ColorMode>('light')
 
 export interface ThemeOption {
   id: ThemeId
@@ -57,71 +55,113 @@ export const THEMES: ThemeOption[] = [
   },
 ]
 
-const STORAGE_KEY = 'shike-theme'
-const MIGRATION_V2_KEY = 'shike-theme-default-v2'
-const COLOR_MODE_KEY = 'shike-color-mode'
-const FONT_SIZE_KEY = 'shike-article-font-size'
+const STORAGE_KEYS = {
+  theme: 'mozhou-theme',
+  colorMode: 'mozhou-color-mode',
+  fontSize: 'mozhou-article-font-size',
+} as const
 
+const LEGACY_KEYS = {
+  theme: 'shike-theme',
+  themeMigratedV2: 'shike-theme-default-v2',
+  colorMode: 'shike-color-mode',
+  fontSize: 'shike-article-font-size',
+} as const
+
+const ALLOWED_FONT_SIZES = new Set(['15', '16.5', '18'])
+const THEME_ID_SET = new Set<string>(THEMES.map(item => item.id))
+
+export const currentTheme = ref<ThemeId>('study')
+export const colorMode = ref<ColorMode>('light')
 export const articleFontSize = ref<string>('16.5')
 
+function readStorage(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+function writeStorage(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value)
+  } catch {
+    // 隐私模式或存储配额耗尽时降级为内存态
+  }
+}
+
+function migrateStorageValue(primaryKey: string, legacyKey: string): string | null {
+  const direct = readStorage(primaryKey)
+  if (direct !== null) return direct
+  const legacy = readStorage(legacyKey)
+  if (legacy !== null) {
+    writeStorage(primaryKey, legacy)
+  }
+  return legacy
+}
+
 export function isThemeId(value: string | null): value is ThemeId {
-  return THEMES.some(theme => theme.id === value)
+  return value !== null && THEME_ID_SET.has(value)
 }
 
 export function getStoredTheme(): ThemeId {
-  const preview = new URLSearchParams(window.location.search).get('theme')
-  if (isThemeId(preview)) return preview
+  const queryPreview = new URLSearchParams(window.location.search).get('theme')
+  if (isThemeId(queryPreview)) return queryPreview
 
-  const stored = localStorage.getItem(STORAGE_KEY)
-  if (!localStorage.getItem(MIGRATION_V2_KEY)) {
-    localStorage.setItem(MIGRATION_V2_KEY, '1')
-    if (!stored || stored === 'shinchan') {
-      localStorage.setItem(STORAGE_KEY, 'study')
-      return 'study'
-    }
+  const mozhouStored = readStorage(STORAGE_KEYS.theme)
+  if (isThemeId(mozhouStored)) return mozhouStored
+
+  const legacyStored = readStorage(LEGACY_KEYS.theme)
+  const legacyV2Done = Boolean(readStorage(LEGACY_KEYS.themeMigratedV2))
+  if (!legacyV2Done && (!legacyStored || legacyStored === 'shinchan')) {
+    writeStorage(STORAGE_KEYS.theme, 'study')
+    return 'study'
   }
 
-  return isThemeId(stored) ? stored : 'study'
+  const resolved: ThemeId = isThemeId(legacyStored) ? legacyStored : 'study'
+  writeStorage(STORAGE_KEYS.theme, resolved)
+  return resolved
 }
 
-export function applyTheme(id: ThemeId) {
+export function applyTheme(id: ThemeId): void {
   currentTheme.value = id
   document.documentElement.dataset.theme = id
-  localStorage.setItem(STORAGE_KEY, id)
-  localStorage.setItem(MIGRATION_V2_KEY, '1')
-  // 预览用 ?theme= 只生效一次，避免后续刷新覆盖用户选择
-  const url = new URL(window.location.href)
-  if (url.searchParams.has('theme')) {
-    url.searchParams.delete('theme')
-    window.history.replaceState(null, '', url.toString())
+  writeStorage(STORAGE_KEYS.theme, id)
+
+  const currentUrl = new URL(window.location.href)
+  if (currentUrl.searchParams.has('theme')) {
+    currentUrl.searchParams.delete('theme')
+    window.history.replaceState(null, '', currentUrl.toString())
   }
 }
 
 export function getStoredColorMode(): ColorMode {
-  const stored = localStorage.getItem(COLOR_MODE_KEY)
+  const stored = migrateStorageValue(STORAGE_KEYS.colorMode, LEGACY_KEYS.colorMode)
   return stored === 'dark' ? 'dark' : 'light'
 }
 
-export function applyColorMode(mode: ColorMode) {
+export function applyColorMode(mode: ColorMode): void {
   colorMode.value = mode
   document.documentElement.dataset.colorMode = mode
-  localStorage.setItem(COLOR_MODE_KEY, mode)
+  writeStorage(STORAGE_KEYS.colorMode, mode)
 }
 
-export function toggleColorMode() {
+export function toggleColorMode(): void {
   applyColorMode(colorMode.value === 'dark' ? 'light' : 'dark')
 }
 
-export function initArticleFontSize() {
-  const stored = localStorage.getItem(FONT_SIZE_KEY)
-  if (stored && ['15', '16.5', '18'].includes(stored)) {
+export function initArticleFontSize(): void {
+  const stored = migrateStorageValue(STORAGE_KEYS.fontSize, LEGACY_KEYS.fontSize)
+  if (stored && ALLOWED_FONT_SIZES.has(stored)) {
     articleFontSize.value = stored
   }
   document.documentElement.style.setProperty('--article-font-size', `${articleFontSize.value}px`)
 }
 
-export function applyArticleFontSize(size: string) {
-  articleFontSize.value = size
-  localStorage.setItem(FONT_SIZE_KEY, size)
-  document.documentElement.style.setProperty('--article-font-size', `${size}px`)
+export function applyArticleFontSize(size: string): void {
+  const normalized = ALLOWED_FONT_SIZES.has(size) ? size : '16.5'
+  articleFontSize.value = normalized
+  writeStorage(STORAGE_KEYS.fontSize, normalized)
+  document.documentElement.style.setProperty('--article-font-size', `${normalized}px`)
 }

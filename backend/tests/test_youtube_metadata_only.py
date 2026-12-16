@@ -1,155 +1,116 @@
-"""
-Coverage for the YouTube "metadata only" download path.
+"""墨舟笔记 YouTube 仅元信息探测模式（`skip_download=True`）回归单测。"""
+from __future__ import annotations
 
-Background: when a YouTube video already has subtitles, NoteGenerator skips the
-audio download and calls `YoutubeDownloader.download(skip_download=True)` purely
-to read title/duration/cover. That call used to still request
-`format='bestaudio[ext=m4a]/bestaudio/best'`.
-
-Whenever the installed yt-dlp lags behind YouTube's player, nsig extraction
-fails, every audio/video format is dropped (only storyboard images remain) and
-format selection raises "Requested format is not available" — killing a task
-whose transcript had already been fetched successfully.
-
-These tests pin the two guarantees of that path:
-  1. skip_download implies ignore_no_formats_error, so a formatless extraction
-     degrades to "no audio" instead of failing the whole note.
-  2. ext falls back to m4a, since yt-dlp reports ext=None when skipping the
-     download (dict.get's default does not fire on an explicit None).
-"""
 import importlib.util
-import pathlib
+from pathlib import Path
 import sys
 import types
-import unittest
 
-ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODULE_PATH = ROOT / "app" / "downloaders" / "youtube_downloader.py"
+import pytest
 
-
-def _stub(name, **attrs):
-    module = types.ModuleType(name)
-    for key, value in attrs.items():
-        setattr(module, key, value)
-    # Tests in this repository load downloader modules with lightweight app
-    # stubs. Replace a previous test's stub instead of inheriting it; otherwise
-    # a prior import can leave AudioDownloadResult as ``object`` and turn this
-    # metadata-only test into a TypeError unrelated to the behavior under test.
-    sys.modules[name] = module
-    return module
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+YT_MODULE_FILE = BACKEND_ROOT / "app" / "downloaders" / "youtube_downloader.py"
 
 
-class _Downloader:
-    def __init__(self):
+def _register_stub(monkeypatch: pytest.MonkeyPatch, module_name: str, **exports: object) -> None:
+    mod = types.ModuleType(module_name)
+    for attr, val in exports.items():
+        setattr(mod, attr, val)
+    monkeypatch.setitem(sys.modules, module_name, mod)
+
+
+class _StubBaseDownloader:
+    def __init__(self) -> None:
         self.cache_data = "/tmp"
 
 
-class _AudioDownloadResult:
-    def __init__(self, **kwargs):
-        self.__dict__.update(kwargs)
+class _StubAudioResult:
+    def __init__(self, **fields: object) -> None:
+        self.__dict__.update(fields)
 
 
-def _load_youtube_downloader():
-    """Load the module with its app-level dependencies stubbed out."""
-    _stub("app")
-    _stub("app.downloaders")
-    _stub("app.models")
-    _stub("app.services")
-    _stub("app.utils")
-    _stub(
-        "app.downloaders.base",
-        Downloader=_Downloader,
-        DownloadQuality=str,
-        YDL_RETRY_OPTS={"retries": 3, "fragment_retries": 3, "socket_timeout": 30},
-    )
-    _stub("app.downloaders.youtube_subtitle", YouTubeSubtitleFetcher=object)
-    _stub("app.models.notes_model", AudioDownloadResult=_AudioDownloadResult)
-    _stub("app.models.transcriber_model", TranscriptResult=object)
-    _stub(
-        "app.services.proxy_config_manager",
-        ProxyConfigManager=type(
-            "ProxyConfigManager", (), {"get_proxy_url": lambda self: None}
-        ),
-    )
-    _stub("app.utils.path_helper", get_data_dir=lambda: "/tmp")
-    _stub("app.utils.url_parser", extract_video_id=lambda url, platform: "vid")
+class _MetadataOnlyYDL:
+    """捕获传入 `YoutubeDL` 的配置字典，并模拟仅元信息模式下 `ext=None` 的返回载荷。"""
 
-    spec = importlib.util.spec_from_file_location("youtube_downloader", MODULE_PATH)
-    if spec is None or spec.loader is None:
-        raise ImportError("youtube_downloader module spec not found")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    last_opts: dict | None = None
 
+    def __init__(self, opts: dict) -> None:
+        type(self).last_opts = opts
 
-class _FakeYoutubeDL:
-    """Records the opts it was constructed with; mimics a formatless extraction."""
-
-    captured_opts = None
-
-    def __init__(self, opts):
-        type(self).captured_opts = opts
-
-    def __enter__(self):
+    def __enter__(self) -> _MetadataOnlyYDL:
         return self
 
-    def __exit__(self, *exc_info):
+    def __exit__(self, *_exc: object) -> bool:
         return False
 
-    def extract_info(self, url, download=True):
-        # What yt-dlp yields for a metadata-only extraction: no media, so no ext.
+    def extract_info(self, _url: str, download: bool = True) -> dict:
+        _ = download
         return {
             "id": "CJ4ndXv3CkY",
-            "title": "example",
+            "title": "Mozhou Lecture",
             "duration": 2231,
-            "thumbnail": "https://example.invalid/t.jpg",
+            "thumbnail": "https://img.example.invalid/cover.jpg",
             "ext": None,
             "tags": [],
         }
 
 
-class YoutubeMetadataOnlyTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        try:
-            cls.module = _load_youtube_downloader()
-        except Exception as exc:  # pragma: no cover - env without yt-dlp
-            raise unittest.SkipTest(f"youtube_downloader not importable: {exc}")
+@pytest.fixture
+def isolated_yt_module(monkeypatch: pytest.MonkeyPatch):
+    for pkg in ("app", "app.downloaders", "app.models", "app.services", "app.utils"):
+        _register_stub(monkeypatch, pkg)
+    _register_stub(
+        monkeypatch,
+        "app.downloaders.base",
+        Downloader=_StubBaseDownloader,
+        DownloadQuality=str,
+        YDL_RETRY_OPTS={"retries": 3, "fragment_retries": 3, "socket_timeout": 30},
+    )
+    _register_stub(monkeypatch, "app.downloaders.youtube_subtitle", YouTubeSubtitleFetcher=object)
+    _register_stub(monkeypatch, "app.models.notes_model", AudioDownloadResult=_StubAudioResult)
+    _register_stub(monkeypatch, "app.models.transcriber_model", TranscriptResult=object)
+    _register_stub(
+        monkeypatch,
+        "app.services.proxy_config_manager",
+        ProxyConfigManager=type("ProxyConfigManager", (), {"get_proxy_url": lambda self: None}),
+    )
+    _register_stub(monkeypatch, "app.utils.path_helper", get_data_dir=lambda: "/tmp")
+    _register_stub(monkeypatch, "app.utils.url_parser", extract_video_id=lambda _u, _p: "CJ4ndXv3CkY")
 
-    def setUp(self):
-        self._real_ydl = self.module.yt_dlp.YoutubeDL
-        self.module.yt_dlp.YoutubeDL = _FakeYoutubeDL
-        _FakeYoutubeDL.captured_opts = None
-
-    def tearDown(self):
-        self.module.yt_dlp.YoutubeDL = self._real_ydl
-
-    def test_skip_download_tolerates_missing_formats(self):
-        self.module.YoutubeDownloader().download(
-            "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
-            output_dir="/tmp",
-            skip_download=True,
-        )
-        self.assertTrue(_FakeYoutubeDL.captured_opts.get("ignore_no_formats_error"))
-
-    def test_missing_ext_falls_back_to_m4a(self):
-        result = self.module.YoutubeDownloader().download(
-            "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
-            output_dir="/tmp",
-            skip_download=True,
-        )
-        self.assertTrue(result.file_path.endswith(".m4a"), result.file_path)
-        self.assertNotIn("None", result.file_path)
-
-    def test_full_download_still_selects_an_audio_format(self):
-        self.module.YoutubeDownloader().download(
-            "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
-            output_dir="/tmp",
-        )
-        opts = _FakeYoutubeDL.captured_opts
-        self.assertIn("bestaudio", opts.get("format", ""))
-        self.assertNotIn("ignore_no_formats_error", opts)
+    spec = importlib.util.spec_from_file_location("mozhou_yt_meta_test", YT_MODULE_FILE)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    monkeypatch.setattr(mod.yt_dlp, "YoutubeDL", _MetadataOnlyYDL)
+    _MetadataOnlyYDL.last_opts = None
+    return mod
 
 
-if __name__ == "__main__":
-    unittest.main()
+def test_skip_download_enables_ignore_no_formats_error(isolated_yt_module, tmp_path: Path) -> None:
+    isolated_yt_module.YoutubeDownloader().download(
+        "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
+        output_dir=str(tmp_path),
+        skip_download=True,
+    )
+    assert _MetadataOnlyYDL.last_opts is not None
+    assert _MetadataOnlyYDL.last_opts.get("ignore_no_formats_error") is True
+
+
+def test_null_ext_during_metadata_probe_defaults_to_m4a(isolated_yt_module, tmp_path: Path) -> None:
+    res = isolated_yt_module.YoutubeDownloader().download(
+        "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
+        output_dir=str(tmp_path),
+        skip_download=True,
+    )
+    assert res.file_path.endswith(".m4a")
+    assert "None" not in res.file_path
+
+
+def test_regular_audio_download_keeps_strict_bestaudio_selector(isolated_yt_module, tmp_path: Path) -> None:
+    isolated_yt_module.YoutubeDownloader().download(
+        "https://www.youtube.com/watch?v=CJ4ndXv3CkY",
+        output_dir=str(tmp_path),
+    )
+    opts = _MetadataOnlyYDL.last_opts or {}
+    assert "bestaudio" in opts.get("format", "")
+    assert "ignore_no_formats_error" not in opts

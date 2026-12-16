@@ -1,7 +1,9 @@
 import { defineStore } from 'pinia'
 import { api, type ApiNote, type TaskLimits } from '@/services/api'
-import { cleanNoteTitle } from '@/utils/note'
+import { cleanNoteTitle, formatMediaDuration } from '@/utils/note'
 import { platformDisplayLabel } from '@/utils/videoSource'
+
+export type NoteTaskStatus = 'done' | 'prepared' | 'running' | 'pending' | 'failed'
 
 export interface NoteSummary {
   id: string
@@ -16,7 +18,7 @@ export interface NoteSummary {
   durationSeconds: number
   style: string
   versionCount: number
-  status: 'done' | 'prepared' | 'running' | 'pending' | 'failed'
+  status: NoteTaskStatus
   createdAt: string
   relativeDate: string
   createdAtTs: number
@@ -30,8 +32,12 @@ export interface NoteGroup {
   order: number
 }
 
-export function canDeleteTask(note: NoteSummary) {
-  return note.status === 'done' || note.status === 'failed' || note.status === 'prepared'
+export interface LibraryFilterState {
+  query: string
+  status: 'all' | NoteTaskStatus | 'active'
+  groupId: string | null
+  page: number
+  pageSize: number
 }
 
 interface LibraryState {
@@ -39,330 +45,436 @@ interface LibraryState {
   groups: NoteGroup[]
   notes: NoteSummary[]
   collapsed: Record<string, boolean>
+  filter: LibraryFilterState
   loaded: boolean
   loading: boolean
   error: string | null
 }
 
-function formatDuration(seconds: number): string {
-  if (!seconds) return '--:--'
-  const h = Math.floor(seconds / 3600)
-  const m = Math.floor((seconds % 3600) / 60)
-  const s = Math.floor(seconds % 60)
-  return h > 0
-    ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`
-    : `${m}:${String(s).padStart(2, '0')}`
+const DEFAULT_TASK_LIMITS: TaskLimits = {
+  concurrency: 3,
+  default_concurrency: 3,
+  visual_batch: 50,
+  rewrite_batch: 500,
+  group_name: 20,
 }
 
-function parseTimestamp(value: string | null | undefined): number {
-  if (!value) return 0
-  const parsed = Date.parse(value)
-  return Number.isNaN(parsed) ? 0 : parsed
+const FETCH_PAGE_SIZE = 200
+const STATUS_RANK: Record<NoteTaskStatus, number> = {
+  running: 0,
+  pending: 1,
+  prepared: 2,
+  done: 3,
+  failed: 4,
+}
+const ZH_NUMERIC_COLLATOR = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+
+const EPISODE_EXTRACTION_CHAIN: ReadonlyArray<(vid: string, raw: string, title: string) => RegExpExecArray | null> = [
+  vid => /(?:^|_)p0*(\d+)$/i.exec(vid),
+  (_vid, raw) => /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(raw),
+  (_vid, raw) => /第\s*0*(\d+)\s*[集课讲节期篇章]/.exec(raw),
+  (_vid, raw) => /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(raw),
+  (_vid, raw) => /(?:^|[^a-z])no\.?\s*0*(\d+)(?=$|\D)/i.exec(raw),
+  (_vid, _raw, title) => /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(title),
+]
+
+export function canDeleteTask(note: NoteSummary): boolean {
+  return note.status === 'done' || note.status === 'failed' || note.status === 'prepared'
 }
 
-function formatDate(value: string | null): string {
-  if (!value) return ''
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
-  return `${date.getMonth() + 1} 月 ${date.getDate()} 日 ${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+function toEpochMs(iso: string | null | undefined): number {
+  if (!iso) return 0
+  const ms = Date.parse(iso)
+  return Number.isNaN(ms) ? 0 : ms
 }
 
-function formatRelativeDate(value: string | null): string {
-  if (!value) return '刚刚'
-  const date = new Date(value)
-  if (Number.isNaN(date.getTime())) return value
+function padTwo(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+function formatCreatedLabel(iso: string | null): string {
+  if (!iso) return ''
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return iso
+  return `${dt.getMonth() + 1} 月 ${dt.getDate()} 日 ${padTwo(dt.getHours())}:${padTwo(dt.getMinutes())}`
+}
+
+function formatRelativeTimestamp(iso: string | null): string {
+  if (!iso) return '刚刚'
+  const dt = new Date(iso)
+  if (Number.isNaN(dt.getTime())) return iso
+
   const now = new Date()
-  const sameYear = date.getFullYear() === now.getFullYear()
-  const sameDay = sameYear && date.getMonth() === now.getMonth() && date.getDate() === now.getDate()
-  const hhmm = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
-  if (sameDay) return `今天 ${hhmm}`
-  const yesterday = new Date(now)
-  yesterday.setDate(now.getDate() - 1)
-  if (
-    date.getFullYear() === yesterday.getFullYear() &&
-    date.getMonth() === yesterday.getMonth() &&
-    date.getDate() === yesterday.getDate()
-  ) {
-    return `昨天 ${hhmm}`
+  const clock = `${padTwo(dt.getHours())}:${padTwo(dt.getMinutes())}`
+  const isSameCalendarDay = (lhs: Date, rhs: Date) =>
+    lhs.getFullYear() === rhs.getFullYear() &&
+    lhs.getMonth() === rhs.getMonth() &&
+    lhs.getDate() === rhs.getDate()
+
+  if (isSameCalendarDay(dt, now)) return `今天 ${clock}`
+
+  const prevDay = new Date(now)
+  prevDay.setDate(now.getDate() - 1)
+  if (isSameCalendarDay(dt, prevDay)) return `昨天 ${clock}`
+
+  if (dt.getFullYear() === now.getFullYear()) {
+    return `${dt.getMonth() + 1}月${dt.getDate()}日 ${clock}`
   }
-  return sameYear
-    ? `${date.getMonth() + 1}月${date.getDate()}日 ${hhmm}`
-    : `${date.getFullYear()}/${date.getMonth() + 1}/${date.getDate()}`
+  return `${dt.getFullYear()}/${dt.getMonth() + 1}/${dt.getDate()}`
 }
 
-function toSummary(note: ApiNote): NoteSummary {
-  const raw = (note.status || 'PENDING').toUpperCase()
-  const status: NoteSummary['status'] =
-    raw === 'SUCCESS'
-      ? 'done'
-      : raw === 'PREPARED'
-        ? 'prepared'
-        : raw === 'FAILED'
-          ? 'failed'
-          : raw === 'PENDING'
-            ? 'pending'
-            : 'running'
-  const label = platformDisplayLabel(note.platform)
-  const createdTs = parseTimestamp(note.created_at)
-  const updatedTs = parseTimestamp(note.updated_at) || createdTs
+function normalizeTaskStatus(rawStatus?: string | null): NoteTaskStatus {
+  switch ((rawStatus || 'PENDING').toUpperCase()) {
+    case 'SUCCESS':
+      return 'done'
+    case 'PREPARED':
+      return 'prepared'
+    case 'FAILED':
+      return 'failed'
+    case 'PENDING':
+      return 'pending'
+    default:
+      return 'running'
+  }
+}
+
+function mapApiNoteToSummary(item: ApiNote): NoteSummary {
+  const status = normalizeTaskStatus(item.status)
+  const platformName = platformDisplayLabel(item.platform)
+  const createdAtTs = toEpochMs(item.created_at)
+  const updatedAtTs = toEpochMs(item.updated_at) || createdAtTs
+  const durationSeconds = Number(item.duration || 0)
+
   return {
-    id: note.id,
-    videoId: note.video_id || '',
-    title: cleanNoteTitle(note.title, note.video_id),
-    sourceTitle: note.title,
-    author: label,
-    platform: (note.platform || '').toLowerCase(),
-    platformLabel: label,
-    coverUrl: note.cover_url || null,
-    duration: formatDuration(note.duration),
-    durationSeconds: Number(note.duration || 0),
-    style: `${label}笔记`,
-    versionCount: note.version_count ?? 1,
+    id: item.id,
+    videoId: item.video_id || '',
+    title: cleanNoteTitle(item.title, item.video_id),
+    sourceTitle: item.title,
+    author: platformName,
+    platform: (item.platform || '').toLowerCase(),
+    platformLabel: platformName,
+    coverUrl: item.cover_url || null,
+    duration: formatMediaDuration(durationSeconds),
+    durationSeconds,
+    style: `${platformName}笔记`,
+    versionCount: item.version_count ?? 1,
     status,
-    createdAt: formatDate(note.created_at),
-    relativeDate: formatRelativeDate(note.updated_at || note.created_at),
-    createdAtTs: createdTs,
-    updatedAtTs: updatedTs,
-    groupId: note.group_id,
+    createdAt: formatCreatedLabel(item.created_at),
+    relativeDate: formatRelativeTimestamp(item.updated_at || item.created_at),
+    createdAtTs,
+    updatedAtTs,
+    groupId: item.group_id,
   }
 }
 
-/**
- * 全局与单条默认排序：最新创建的视频永远排在最前面！
- * （进行中/排队中置顶提醒，其余严格按最新时间倒序，避免新视频被旧视频淹没）
- */
-export function sortNotes(notes: NoteSummary[]): NoteSummary[] {
-  const priority = (s: NoteSummary['status']) =>
-    s === 'running' ? 0 : s === 'pending' ? 1 : s === 'prepared' ? 2 : s === 'done' ? 3 : 4
-  return [...notes].sort((a, b) => {
-    const aLive = a.status === 'running' || a.status === 'pending' ? 0 : 1
-    const bLive = b.status === 'running' || b.status === 'pending' ? 0 : 1
-    if (aLive !== bLive) return aLive - bLive
-    const aTime = a.updatedAtTs || a.createdAtTs
-    const bTime = b.updatedAtTs || b.createdAtTs
-    if (bTime !== aTime) return bTime - aTime
-    const byStatus = priority(a.status) - priority(b.status)
-    if (byStatus !== 0) return byStatus
-    return titleOrder.compare(a.title, b.title)
+function isLiveTask(status: NoteTaskStatus): number {
+  return status === 'running' || status === 'pending' ? 0 : 1
+}
+
+export function sortNotes(notes: ReadonlyArray<NoteSummary>): NoteSummary[] {
+  return [...notes].sort((lhs, rhs) => {
+    const liveDiff = isLiveTask(lhs.status) - isLiveTask(rhs.status)
+    if (liveDiff !== 0) return liveDiff
+
+    const timeDiff = (rhs.updatedAtTs || rhs.createdAtTs) - (lhs.updatedAtTs || lhs.createdAtTs)
+    if (timeDiff !== 0) return timeDiff
+
+    const rankDiff = STATUS_RANK[lhs.status] - STATUS_RANK[rhs.status]
+    if (rankDiff !== 0) return rankDiff
+
+    return ZH_NUMERIC_COLLATOR.compare(lhs.title, rhs.title)
   })
 }
 
-const titleOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
+export function extractEpisodeNumber(
+  note: Pick<NoteSummary, 'videoId' | 'sourceTitle' | 'title'>,
+): number | null {
+  const vid = (note.videoId || '').trim()
+  const combined = `${note.sourceTitle || ''} ${note.title || ''}`
+  const title = note.title || ''
 
-/** 提取课程分集序号（优先 video_id 的 _pN -> 原始标题中的 pN / EPn / 第n集 -> 标题起始数字序号），确保跨篇章如【入门篇】9 与【强化篇】13 仍严格按集数升序。 */
-export function extractEpisodeNumber(note: Pick<NoteSummary, 'videoId' | 'sourceTitle' | 'title'>): number | null {
-  const vidMatch = /(?:^|_)p0*(\d+)$/i.exec((note.videoId || '').trim())
-  if (vidMatch) return Number(vidMatch[1])
-  const raw = `${note.sourceTitle || ''} ${note.title || ''}`
-  const pMatch = /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(raw)
-  if (pMatch) return Number(pMatch[1])
-  const cnMatch = /第\s*0*(\d+)\s*[集课讲节期篇章]/.exec(raw)
-  if (cnMatch) return Number(cnMatch[1])
-  const epMatch = /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(raw)
-  if (epMatch) return Number(epMatch[1])
-  const noMatch = /(?:^|[^a-z])no\.?\s*0*(\d+)(?=$|\D)/i.exec(raw)
-  if (noMatch) return Number(noMatch[1])
-  const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(note.title || '')
-  if (leadMatch) return Number(leadMatch[1])
+  for (const matcher of EPISODE_EXTRACTION_CHAIN) {
+    const hit = matcher(vid, combined, title)
+    if (hit?.[1]) return Number(hit[1])
+  }
   return null
 }
 
-export function compareCourseSequence(a: NoteSummary, b: NoteSummary): number {
-  const epA = extractEpisodeNumber(a)
-  const epB = extractEpisodeNumber(b)
-  if (epA !== null && epB !== null && epA !== epB) return epA - epB
-  const byTitle = titleOrder.compare(a.title, b.title)
-  if (byTitle !== 0) return byTitle
-  return (a.createdAtTs || 0) - (b.createdAtTs || 0)
+export function compareCourseSequence(lhs: NoteSummary, rhs: NoteSummary): number {
+  const epL = extractEpisodeNumber(lhs)
+  const epR = extractEpisodeNumber(rhs)
+  if (epL !== null && epR !== null && epL !== epR) return epL - epR
+
+  const titleCmp = ZH_NUMERIC_COLLATOR.compare(lhs.title, rhs.title)
+  if (titleCmp !== 0) return titleCmp
+
+  return (lhs.createdAtTs || 0) - (rhs.createdAtTs || 0)
 }
 
-/** 专题文件夹内排序：合集分 P 按自然序号升序，否则最新在前。 */
-export function sortFolderNotes(notes: NoteSummary[]): NoteSummary[] {
-  const rank: Record<NoteSummary['status'], number> = { running: 0, pending: 1, prepared: 2, done: 3, failed: 4 }
-  return [...notes].sort((a, b) => {
-    const aLive = a.status === 'running' || a.status === 'pending' ? 0 : 1
-    const bLive = b.status === 'running' || b.status === 'pending' ? 0 : 1
-    if (aLive !== bLive) return aLive - bLive
-    const byStatus = rank[a.status] - rank[b.status]
-    if (byStatus !== 0) return byStatus
-    return compareCourseSequence(a, b)
+export function sortFolderNotes(notes: ReadonlyArray<NoteSummary>): NoteSummary[] {
+  return [...notes].sort((lhs, rhs) => {
+    const liveDiff = isLiveTask(lhs.status) - isLiveTask(rhs.status)
+    if (liveDiff !== 0) return liveDiff
+
+    const statusDiff = STATUS_RANK[lhs.status] - STATUS_RANK[rhs.status]
+    if (statusDiff !== 0) return statusDiff
+
+    return compareCourseSequence(lhs, rhs)
   })
 }
 
+let inflightLoadTask: Promise<void> | null = null
+
 export const useLibraryStore = defineStore('library', {
   state: (): LibraryState => ({
-    // 连接尚未更新的后端时，沿用其支持的范围。
-    taskLimits: { concurrency: 3, default_concurrency: 3, visual_batch: 50, rewrite_batch: 500, group_name: 20 },
+    taskLimits: { ...DEFAULT_TASK_LIMITS },
     groups: [],
     notes: [],
     collapsed: {},
+    filter: {
+      query: '',
+      status: 'all',
+      groupId: null,
+      page: 1,
+      pageSize: 20,
+    },
     loaded: false,
     loading: false,
     error: null,
   }),
 
   getters: {
-    /** 文件夹按内部最新笔记时间倒序（有新更新的文件夹靠前），其次按自定义 order。 */
+    /** O(1) 专题字典索引 */
+    groupByIdMap: state => {
+      const index = new Map<string, NoteGroup>()
+      for (const grp of state.groups) {
+        index.set(grp.id, grp)
+      }
+      return index
+    },
+
+    /** O(1) 笔记字典索引 */
+    noteByIdMap: state => {
+      const index = new Map<string, NoteSummary>()
+      for (const item of state.notes) {
+        index.set(item.id, item)
+      }
+      return index
+    },
+
+    /** 单遍分桶并完成组内自然集数排序，供各页面 O(1) 读取专题笔记 */
+    groupedNoteBuckets: state => {
+      const buckets = new Map<string, NoteSummary[]>()
+      for (const item of state.notes) {
+        if (!item.groupId) continue
+        const existing = buckets.get(item.groupId)
+        if (existing) existing.push(item)
+        else buckets.set(item.groupId, [item])
+      }
+      for (const [gid, list] of buckets.entries()) {
+        buckets.set(gid, sortFolderNotes(list))
+      }
+      return buckets
+    },
+
     sortedGroups: state => {
-      const latestByGroup = new Map<string, number>()
-      for (const n of state.notes) {
-        if (!n.groupId) continue
-        const ts = n.updatedAtTs || n.createdAtTs
-        if (ts > (latestByGroup.get(n.groupId) || 0)) {
-          latestByGroup.set(n.groupId, ts)
+      const freshestTsByGroup = new Map<string, number>()
+      for (const item of state.notes) {
+        if (!item.groupId) continue
+        const stamp = item.updatedAtTs || item.createdAtTs
+        if (stamp > (freshestTsByGroup.get(item.groupId) ?? 0)) {
+          freshestTsByGroup.set(item.groupId, stamp)
         }
       }
-      return [...state.groups].sort((a, b) => {
-        const diff = (latestByGroup.get(b.id) || 0) - (latestByGroup.get(a.id) || 0)
-        if (diff !== 0) return diff
-        return a.order - b.order
+      return [...state.groups].sort((lhs, rhs) => {
+        const tsDiff = (freshestTsByGroup.get(rhs.id) ?? 0) - (freshestTsByGroup.get(lhs.id) ?? 0)
+        return tsDiff !== 0 ? tsDiff : lhs.order - rhs.order
       })
     },
+
     sortedNotes: state => sortNotes(state.notes),
-    /** 单条未归入文件夹的视频：严格最新在前 */
-    ungrouped: state => sortNotes(state.notes.filter(n => n.groupId === null)),
-    notesOfGroup: state => {
-      const grouped = new Map<string, NoteSummary[]>()
-      for (const note of state.notes) {
-        if (!note.groupId) continue
-        const bucket = grouped.get(note.groupId)
-        if (bucket) bucket.push(note)
-        else grouped.set(note.groupId, [note])
-      }
-      for (const [id, notes] of grouped) grouped.set(id, sortFolderNotes(notes))
-      return (groupId: string) => grouped.get(groupId) ?? []
+
+    ungrouped: state => sortNotes(state.notes.filter(item => item.groupId === null)),
+
+    notesOfGroup(): (groupId: string) => NoteSummary[] {
+      const buckets = this.groupedNoteBuckets
+      return (groupId: string) => buckets.get(groupId) ?? []
     },
-    groupName: state => {
-      const names = new Map(state.groups.map(group => [group.id, group.name]))
-      return (groupId: string | null) => names.get(groupId ?? '') ?? '未分组'
+
+    groupName(): (groupId: string | null) => string {
+      const index = this.groupByIdMap
+      return (groupId: string | null) => (groupId ? index.get(groupId)?.name : undefined) ?? '未分组'
+    },
+
+    getNoteById(): (noteId: string) => NoteSummary | null {
+      const index = this.noteByIdMap
+      return (noteId: string) => index.get(noteId) ?? null
     },
   },
 
   actions: {
-    async load() {
-      if (this.loading) return
-      const previousNotes = this.notes
+    async load(): Promise<void> {
+      if (inflightLoadTask) return inflightLoadTask
+
+      const snapshotBeforeLoad = this.notes
       this.loading = true
       this.error = null
-      try {
-        const pageSize = 200
-        const [groups, firstPage] = await Promise.all([
-          api.listGroups(),
-          api.listNotes({ page: 1, page_size: pageSize }),
-        ])
-        const items: ApiNote[] = [...firstPage.items]
-        const pages = Math.ceil(firstPage.total / pageSize)
-        for (let page = 2; page <= pages; page++) {
-          const next = await api.listNotes({ page, page_size: pageSize })
-          if (!next.items.length) break
-          items.push(...next.items)
+
+      inflightLoadTask = (async () => {
+        try {
+          const [rawGroups, pageOne] = await Promise.all([
+            api.listGroups(),
+            api.listNotes({ page: 1, page_size: FETCH_PAGE_SIZE }),
+          ])
+
+          const allRawNotes: ApiNote[] = [...pageOne.items]
+          const totalPages = Math.ceil(pageOne.total / FETCH_PAGE_SIZE)
+
+          if (totalPages > 1) {
+            const extraPageIndices = Array.from({ length: totalPages - 1 }, (_, idx) => idx + 2)
+            const extraPages = await Promise.all(
+              extraPageIndices.map(page => api.listNotes({ page, page_size: FETCH_PAGE_SIZE })),
+            )
+            for (const batch of extraPages) {
+              if (batch.items.length) allRawNotes.push(...batch.items)
+            }
+          }
+
+          // 若加载途中发生了本地乐观删除/移动，避免过期快照回写覆盖
+          if (this.notes !== snapshotBeforeLoad) return
+
+          if (pageOne.task_limits) {
+            this.taskLimits = pageOne.task_limits
+          }
+          this.groups = rawGroups.map(grp => ({ id: grp.id, name: grp.name, order: grp.order }))
+          this.notes = allRawNotes.map(mapApiNoteToSummary)
+          this.loaded = true
+        } catch (err) {
+          this.error = err instanceof Error ? err.message : String(err)
+        } finally {
+          this.loading = false
+          inflightLoadTask = null
         }
-        // 删除期间返回的旧轮询结果不能把任务或文件夹加回来。
-        if (this.notes !== previousNotes) return
-        if (firstPage.task_limits) this.taskLimits = firstPage.task_limits
-        this.groups = groups.map(g => ({ id: g.id, name: g.name, order: g.order }))
-        this.notes = items.map(toSummary)
-        this.loaded = true
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : String(error)
-      } finally {
-        this.loading = false
-      }
+      })()
+
+      return inflightLoadTask
     },
 
-    async deleteTasks(ids: string[], folders: Record<string, string[]> = {}) {
-      const groupIds = new Set(Object.keys(folders))
-      const removed = new Set([...ids, ...Object.values(folders).flat()])
-      if (ids.length === 1 && !groupIds.size) {
+    async refreshBatch(): Promise<void> {
+      await this.load()
+    },
+
+    setFilter(patch: Partial<LibraryFilterState>): void {
+      this.filter = { ...this.filter, ...patch }
+    },
+
+    async deleteTasks(ids: string[], folders: Record<string, string[]> = {}): Promise<void> {
+      const deletedGroupIds = new Set(Object.keys(folders))
+      const deletedNoteIds = new Set([...ids, ...Object.values(folders).flat()])
+
+      if (ids.length === 1 && deletedGroupIds.size === 0) {
         await api.deleteNote(ids[0])
       } else {
-        const result = await api.deleteNotes(ids, folders)
-        if (result.deleted !== removed.size) throw new Error('删除数量与选择不一致，请重新核对列表。')
+        const res = await api.deleteNotes(ids, folders)
+        if (res.deleted !== deletedNoteIds.size) {
+          throw new Error('删除数量与选择不一致，请重新核对列表。')
+        }
       }
-      this.notes = this.notes.filter(note => !removed.has(note.id))
-      if (groupIds.size) this.groups = this.groups.filter(group => !groupIds.has(group.id))
+
+      this.notes = this.notes.filter(item => !deletedNoteIds.has(item.id))
+      if (deletedGroupIds.size > 0) {
+        this.groups = this.groups.filter(grp => !deletedGroupIds.has(grp.id))
+      }
     },
 
     async createGroup(name: string) {
-      const trimmed = name.trim()
-      if (!trimmed) return null
+      const cleanName = name.trim()
+      if (!cleanName) return null
       try {
-        const group = await api.createGroup(trimmed)
-        this.groups.push({ id: group.id, name: group.name, order: group.order })
-        return group
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : String(error)
+        const created = await api.createGroup(cleanName)
+        this.groups.push({ id: created.id, name: created.name, order: created.order })
+        return created
+      } catch (err) {
+        this.error = err instanceof Error ? err.message : String(err)
         return null
       }
     },
 
-    async renameGroup(id: string, name: string) {
-      const trimmed = name.trim()
-      if (!trimmed) return false
+    async renameGroup(id: string, name: string): Promise<boolean> {
+      const cleanName = name.trim()
+      if (!cleanName) return false
       try {
-        const updated = await api.updateGroup(id, { name: trimmed })
-        const group = this.groups.find(g => g.id === id)
-        if (group) group.name = updated.name
+        const updated = await api.updateGroup(id, { name: cleanName })
+        const target = this.groupByIdMap.get(id)
+        if (target) target.name = updated.name
         return true
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : String(error)
+      } catch (err) {
+        this.error = err instanceof Error ? err.message : String(err)
         return false
       }
     },
 
-    async deleteGroup(id: string) {
+    async deleteGroup(id: string): Promise<boolean> {
       try {
         await api.deleteGroup(id)
-        this.groups = this.groups.filter(g => g.id !== id)
-        this.notes.forEach(note => {
-          if (note.groupId === id) note.groupId = null
-        })
+        this.groups = this.groups.filter(grp => grp.id !== id)
+        for (const item of this.notes) {
+          if (item.groupId === id) item.groupId = null
+        }
         return true
-      } catch (error) {
-        this.error = error instanceof Error ? error.message : String(error)
+      } catch (err) {
+        this.error = err instanceof Error ? err.message : String(err)
         return false
       }
     },
 
-    toggleGroup(id: string) {
+    toggleGroup(id: string): void {
       this.collapsed[id] = !this.collapsed[id]
     },
 
-    async moveNote(noteId: string, groupId: string | null) {
-      const note = this.notes.find(n => n.id === noteId)
-      if (!note) return
-      const previous = note.groupId
-      note.groupId = groupId
+    async moveNote(noteId: string, groupId: string | null): Promise<void> {
+      const target = this.noteByIdMap.get(noteId)
+      if (!target) return
+      const previousGroupId = target.groupId
+      target.groupId = groupId
       try {
         await api.moveNote(noteId, groupId)
-      } catch (error) {
-        note.groupId = previous
-        this.error = error instanceof Error ? error.message : String(error)
+      } catch (err) {
+        target.groupId = previousGroupId
+        this.error = err instanceof Error ? err.message : String(err)
       }
     },
 
     addPendingNote(
-      note: Omit<
+      draft: Omit<
         NoteSummary,
-        'status' | 'createdAt' | 'relativeDate' | 'createdAtTs' | 'updatedAtTs' | 'coverUrl' | 'durationSeconds' | 'platform' | 'versionCount'
+        | 'status'
+        | 'createdAt'
+        | 'relativeDate'
+        | 'createdAtTs'
+        | 'updatedAtTs'
+        | 'coverUrl'
+        | 'durationSeconds'
+        | 'platform'
+        | 'versionCount'
       > & {
         coverUrl?: string | null
         durationSeconds?: number
         platform?: string
       },
-    ) {
-      const now = Date.now()
+    ): void {
+      const stamp = Date.now()
       this.notes.unshift({
-        ...note,
-        platform: note.platform || '',
-        coverUrl: note.coverUrl ?? null,
-        durationSeconds: note.durationSeconds ?? 0,
+        ...draft,
+        platform: draft.platform || '',
+        coverUrl: draft.coverUrl ?? null,
+        durationSeconds: draft.durationSeconds ?? 0,
         versionCount: 1,
         status: 'pending',
         createdAt: '刚刚',
         relativeDate: '刚刚',
-        createdAtTs: now,
-        updatedAtTs: now,
+        createdAtTs: stamp,
+        updatedAtTs: stamp,
       })
     },
   },

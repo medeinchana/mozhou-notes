@@ -60,6 +60,7 @@ export interface TaskLimits {
   concurrency: number
   default_concurrency: number
   visual_batch: number
+  rewrite_batch?: number
   group_name: number
 }
 

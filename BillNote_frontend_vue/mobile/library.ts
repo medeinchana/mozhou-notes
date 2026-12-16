@@ -99,11 +99,21 @@ export function deletionPlan(notes: RemoteNoteSummary[], groups: Folder[], selec
 
 const mobileTitleCollator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
-export function formatMobileEpisodeTitle(raw?: string | null): string {
+export function formatMobileEpisodeTitle(raw?: string | null, videoId?: string | null): string {
   const trimmed = (raw || '').trim()
   if (!trimmed) return '未命名笔记'
   const episode = trimmed.match(/(?:^|\s)(p\d+)\s+(.+)$/i)
   if (episode) return `${episode[1].toUpperCase()} · ${episode[2].trim()}`
+  const vidEp = /(?:^|_)p0*(\d+)$/i.exec((videoId || '').trim())
+  if (vidEp && Number(vidEp[1]) >= 2) {
+    const hasExplicit =
+      /(?:^|[\s_([【])p0*\d+(?=$|[\s_)\]】.-])/i.test(trimmed) ||
+      /第\s*0*\d+\s*[集课讲节期篇章]/.test(trimmed) ||
+      /(?:^|[^a-z])ep0*\d+(?=$|\D)/i.test(trimmed)
+    if (!hasExplicit) {
+      return `P${String(Number(vidEp[1])).padStart(2, '0')} · ${trimmed}`
+    }
+  }
   return trimmed
 }
 
@@ -117,6 +127,8 @@ export function extractMobileEpisodeNumber(note: { video_id?: string | null; tit
   if (cnMatch) return Number(cnMatch[1])
   const epMatch = /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(title)
   if (epMatch) return Number(epMatch[1])
+  const noMatch = /(?:^|[^a-z])no\.?\s*0*(\d+)(?=$|\D)/i.exec(title)
+  if (noMatch) return Number(noMatch[1])
   const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(title)
   if (leadMatch) return Number(leadMatch[1])
   return null
@@ -147,7 +159,10 @@ function compareMobileCourseItems(
     if (epA !== null && epB !== null && epA !== epB) return epA - epB
     if (epA !== null && epB === null) return -1
     if (epA === null && epB !== null) return 1
-    const byTitle = mobileTitleCollator.compare(formatMobileEpisodeTitle(a.title), formatMobileEpisodeTitle(b.title))
+    const byTitle = mobileTitleCollator.compare(
+      formatMobileEpisodeTitle(a.title, a.video_id),
+      formatMobileEpisodeTitle(b.title, b.video_id),
+    )
     if (byTitle !== 0) return byTitle
     if (a.ts !== b.ts) return a.ts - b.ts
     return a.id.localeCompare(b.id)
@@ -233,8 +248,8 @@ export function sortMobileLocalLibrary(notes: Summary[]): Summary[] {
         return mobileTitleCollator.compare(ta, tb)
       }
       return compareMobileCourseItems(
-        { id: a.id, title: a.title, ts: parseMobileTime(a.updated) },
-        { id: b.id, title: b.title, ts: parseMobileTime(b.updated) },
+        { id: a.id, title: a.title, video_id: a.video_id, ts: parseMobileTime(a.createdAt ?? a.updated) },
+        { id: b.id, title: b.title, video_id: b.video_id, ts: parseMobileTime(b.createdAt ?? b.updated) },
         true,
       )
     })
@@ -287,8 +302,8 @@ export function localEpisodeContext(
     .slice()
     .sort((a, b) =>
       compareMobileCourseItems(
-        { id: a.id, title: a.title, ts: parseMobileTime(a.updated) },
-        { id: b.id, title: b.title, ts: parseMobileTime(b.updated) },
+        { id: a.id, title: a.title, video_id: a.video_id, ts: parseMobileTime(a.createdAt ?? a.updated) },
+        { id: b.id, title: b.title, video_id: b.video_id, ts: parseMobileTime(b.createdAt ?? b.updated) },
         grouped,
       ),
     )

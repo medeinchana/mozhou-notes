@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify'
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
   BookOpen,
   Check,
   ChevronDown,
@@ -46,8 +47,8 @@ import {
 } from 'lucide-vue-next'
 import { colorMode, toggleColorMode } from '@/design/themes'
 import PairScanner from './PairScanner.vue'
-import { createMarkdownRenderer, handleArticleCodeCopy, scrollToArticleAnchor } from '@/utils/markdown'
-import { FALLBACK_BUILTIN_NOTE_STYLES as styles } from '@/utils/noteStyles'
+import { createMarkdownRenderer, handleArticleCodeCopy, scrollToArticleAnchor, type ReadingHeading } from '@/utils/markdown'
+import { FALLBACK_BUILTIN_NOTE_STYLES as builtinStyles } from '@/utils/noteStyles'
 import { topicCoverStyle } from '@/utils/topicCover'
 import {
   archive,
@@ -236,11 +237,16 @@ const chatQuestion = ref('')
 const chatAsking = ref(false)
 const chatHistory = ref<Array<{ role: 'user' | 'assistant'; content: string; sources?: Array<{ label?: string; snippet?: string }> }>>([])
 
+const styles = ref<Array<{ value: string; label: string; description?: string }>>([...builtinStyles])
+
 const query = ref('')
 const topic = ref('')
+const episodeSearch = ref('')
 const documentPicker = ref<HTMLInputElement>()
 const scroll = ref<HTMLElement>()
-const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | 'episodes' | 'rewrite' | ''>('')
+const articleEl = ref<HTMLElement>()
+const epListEl = ref<HTMLElement>()
+const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | 'episodes' | 'outline' | 'rewrite' | ''>('')
 const selecting = ref(false)
 const selected = ref(new Set<string>())
 
@@ -381,7 +387,7 @@ const localReading = computed(() => current.value && { ...current.value, body: r
 const refreshingVersions = ref(false)
 
 function versionName(row?: { label?: string; style: string }) {
-  return row?.label || styles.find(style => style.value === row?.style)?.label.replace(/（推荐）$/, '') ||
+  return row?.label || styles.value.find(style => style.value === row?.style)?.label.replace(/（推荐）$/, '') ||
     row?.style || (row ? '原始笔记' : '风格未标注')
 }
 
@@ -414,10 +420,40 @@ const activeMarkdown = computed(() => {
   return live ? rewriteRemoteMediaMarkdown(text, pcUrl.value, pcToken.value, Boolean(native?.apiCall)) : text
 })
 
-const activeTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
+const rawActiveTitle = computed(() => remoteCurrent.value?.title || current.value?.title || '')
+const activeTitle = computed(() =>
+  formatMobileEpisodeTitle(
+    rawActiveTitle.value,
+    remoteCurrent.value?.video_id ?? current.value?.video_id,
+  ),
+)
 const exportTitle = computed(() => activeTitle.value + (reading.value.preview ? ' - ' + versionName(reading.value.preview) : ''))
 
 const html = computed(() => DOMPurify.sanitize(renderer.render(activeMarkdown.value), SANITIZE_OPTS))
+
+const articleHeadings = computed<ReadingHeading[]>(() => {
+  const src = activeMarkdown.value
+  if (!src.trim()) return []
+  const tokens = renderer.parse(src, {})
+  const out: ReadingHeading[] = []
+  for (let i = 0; i < tokens.length; i++) {
+    if (tokens[i].type !== 'heading_open') continue
+    const id = tokens[i].attrGet('id')
+    const level = Number(tokens[i].tag.slice(1))
+    if (!id || level > 3) continue
+    const raw = (tokens[i + 1]?.content || '').replace(/[`*_~]+/g, '').trim()
+    if (!raw || /^(目录|章节目录|内容目录|toc|tableofcontents)$/i.test(raw.replace(/\s+/g, ''))) continue
+    out.push({ id, level, text: raw })
+  }
+  return out
+})
+
+function jumpToHeading(headingId: string) {
+  prompt.value = ''
+  nextTick(() => {
+    scrollToArticleAnchor(headingId, articleEl.value || null)
+  })
+}
 
 function MindmapLabel({ node }: { node: MobileMindmapBranch }) {
   if (!node.parts) return node.title
@@ -518,7 +554,7 @@ const filteredPcNotes = computed(() => {
     if (!q) return true
     return (
       (n.title || '').toLowerCase().includes(q) ||
-      formatMobileEpisodeTitle(n.title).toLowerCase().includes(q) ||
+      formatMobileEpisodeTitle(n.title, n.video_id).toLowerCase().includes(q) ||
       gname.toLowerCase().includes(q) ||
       (n.platform || '').toLowerCase().includes(q)
     )
@@ -535,7 +571,7 @@ const visibleLocal = computed(() => {
     n =>
       (!topic.value || n.topic === topic.value) &&
       (tab.value !== 2 || ['视频', '音频'].includes(n.source)) &&
-      [n.title, formatMobileEpisodeTitle(n.title), n.topic, n.excerpt].some(s => s.toLowerCase().includes(q)),
+      [n.title, formatMobileEpisodeTitle(n.title, n.video_id), n.topic, n.excerpt].some(s => s.toLowerCase().includes(q)),
   )
 })
 
@@ -694,7 +730,10 @@ async function syncPcWorkspace(silent = false, reconcile = true, poll = false) {
       }
       pcConnected.value = true
       if (ping.default_style && !shareStyle.value) shareStyle.value = ping.default_style
-      if (wasDisconnected) void pollRewriteStatus(true)
+      if (wasDisconnected) {
+        void refreshPcNoteStyles()
+        void pollRewriteStatus(true)
+      }
     }
 
   } catch (cause) {
@@ -706,6 +745,30 @@ async function syncPcWorkspace(silent = false, reconcile = true, poll = false) {
   }
   if (pcConnected.value && reconcile && session === connection && (!silent || receiveNew.value || autoSync.value)) {
     await reconcileNotes(!silent)
+  }
+}
+
+async function refreshPcNoteStyles() {
+  try {
+    const res = await pcApi<{
+      default_style?: string
+      builtin?: Array<{ value: string; label: string; description?: string }>
+      custom?: Array<{ value?: string; id?: string; label?: string; name?: string; description?: string }>
+    }>('GET', '/api/note_styles')
+    const merged: Array<{ value: string; label: string; description?: string }> = []
+    for (const item of res?.builtin?.length ? res.builtin : builtinStyles) {
+      if (item?.value && item?.label) merged.push({ value: item.value, label: item.label, description: item.description })
+    }
+    for (const c of res?.custom || []) {
+      const val = (c.value || c.id || '').trim()
+      const lbl = (c.label || c.name || val).trim()
+      if (val && lbl && !merged.some(m => m.value === val)) {
+        merged.push({ value: val, label: lbl, description: c.description })
+      }
+    }
+    if (merged.length) styles.value = merged
+  } catch {
+    // 离线或旧版电脑端时保留内置风格列表
   }
 }
 
@@ -976,9 +1039,12 @@ async function cacheNoteDetailToPhone(detail: RemoteNoteDetail, budget?: { remai
   }
   if (session !== connection) throw new Error('连接已更改，请重新保存')
 
+  const parsedCreated = detail.created_at ? Date.parse(detail.created_at) : NaN
   const entry: Entry = {
     id: existing?.id || crypto.randomUUID(),
     remoteId: detail.id,
+    video_id: detail.video_id || local?.video_id,
+    createdAt: Number.isFinite(parsedCreated) ? parsedCreated : local?.createdAt,
     workspace: workspace.value || undefined,
     revision: detail.revision,
     stamp: detail.stamp,
@@ -1232,6 +1298,15 @@ async function onReaderArticleClick(event: MouseEvent) {
   }
   const handled = await handleArticleCodeCopy(event)
   if (handled) return
+  const extLink = target?.closest<HTMLAnchorElement>('a[href]')
+  if (extLink && native?.openExternal) {
+    const href = (extLink.getAttribute('href') || '').trim()
+    if (/^https?:\/\//i.test(href)) {
+      event.preventDefault()
+      native.openExternal(href)
+      return
+    }
+  }
   const img = target?.closest<HTMLImageElement>('img')
   if (img && img.src) {
     lightboxSrc.value = img.currentSrc || img.src
@@ -1367,6 +1442,26 @@ const episodeScopeLabel = computed(() => {
   return '当前专题'
 })
 
+const filteredEpisodeItems = computed(() => {
+  const q = episodeSearch.value.trim().toLowerCase()
+  const rows = episodeContext.value.items.map((item, idx) => ({ item, index: idx + 1 }))
+  if (!q) return rows
+  return rows.filter(({ item, index }) => {
+    const short = formatMobileEpisodeTitle(item.title, item.video_id).toLowerCase()
+    const raw = (item.title || '').toLowerCase()
+    return short.includes(q) || raw.includes(q) || String(index) === q || `p${index}` === q || `p0${index}` === q
+  })
+})
+
+watch(prompt, val => {
+  if (val === 'episodes') {
+    episodeSearch.value = ''
+    void nextTick(() => {
+      epListEl.value?.querySelector<HTMLElement>('[aria-current="true"]')?.scrollIntoView({ block: 'center' })
+    })
+  }
+})
+
 async function jumpToEpisode(target?: RemoteNoteSummary | Summary) {
   if (!target || loadingRemoteNote.value) return
   if (prompt.value === 'episodes') prompt.value = ''
@@ -1469,7 +1564,7 @@ function openRewriteSheet(fromSelection = false) {
     return
   }
   const preferredStyle = pcInfo.value?.default_style || 'skill'
-  if (styles.some(s => s.value === preferredStyle)) rewriteStyle.value = preferredStyle
+  if (styles.value.some(s => s.value === preferredStyle)) rewriteStyle.value = preferredStyle
   rewriteForce.value = false
 
   const defaultScope = activeFolder.value
@@ -1972,7 +2067,7 @@ onBeforeUnmount(() => {
       <h2><LibraryBig />{{ topic && topic !== '__standalone__' ? topic : remoteCurrent ? '电脑笔记' : '本机笔记' }}</h2>
       <button v-for="note in nearby" :key="note.id" :aria-current="(remoteCurrent || current)?.id === note.id"
         :disabled="loadingRemoteNote" @click="'status' in note ? openRemoteNote(note) : show(note.id)">
-        <span>{{ formatMobileEpisodeTitle(note.title) }}</span>
+        <span>{{ formatMobileEpisodeTitle(note.title, note.video_id) }}</span>
         <small>{{ 'status' in note ? pcGroupName(note.group_id) || platformName(note.platform) : note.topic || note.source }}
           <VersionCount :count="note.version_count" />
         </small>
@@ -2103,11 +2198,20 @@ onBeforeUnmount(() => {
                 <BookOpen />
                 <span>唤起本机 Obsidian</span>
               </button>
+              <button
+                v-if="articleHeadings.length >= 2"
+                type="button"
+                class="conn-pill is-offline"
+                @click="prompt = 'outline'"
+              >
+                <ListChecks />
+                <span>章节目录 ({{ articleHeadings.length }})</span>
+              </button>
             </div>
             <button v-if="current && pcConnected && workspace && !reading.preview" class="sub-btn sync-one" :disabled="syncingNotes" @click="chooseSync">
               <RefreshCw />{{ conflictIds.has(current.id) ? '两端内容有变化 · 另存到电脑' : '同步文字到电脑' }}
             </button>
-            <article class="article-body" v-html="html" @click="onReaderArticleClick"></article>
+            <article ref="articleEl" class="article-body" v-html="html" @click="onReaderArticleClick"></article>
             <template v-if="current?.media?.frames?.length">
               <h2>视频画面</h2>
               <figure v-for="frame in current.media.frames" :key="frame.seconds">
@@ -2224,9 +2328,14 @@ onBeforeUnmount(() => {
           >
             <div class="ep-nav-meta">
               <span>{{ episodeScopeLabel }} · 第 {{ episodeContext.index + 1 }} / {{ episodeContext.items.length }} 篇</span>
-              <button type="button" @click="prompt = 'episodes'">
-                <ListChecks />选集目录
-              </button>
+              <div class="ep-nav-meta-actions">
+                <button type="button" aria-label="回到顶部" @click="top">
+                  <ArrowUp />顶部
+                </button>
+                <button type="button" @click="prompt = 'episodes'">
+                  <ListChecks />选集目录
+                </button>
+              </div>
             </div>
             <div class="ep-nav-cards">
               <button
@@ -2236,7 +2345,7 @@ onBeforeUnmount(() => {
                 @click="jumpToEpisode(episodeContext.prev)"
               >
                 <small><ArrowLeft />上一篇</small>
-                <strong>{{ episodeContext.prev ? formatMobileEpisodeTitle(episodeContext.prev.title) : '已是第一篇' }}</strong>
+                <strong>{{ episodeContext.prev ? formatMobileEpisodeTitle(episodeContext.prev.title, episodeContext.prev.video_id) : '已是第一篇' }}</strong>
               </button>
               <button
                 type="button"
@@ -2245,16 +2354,25 @@ onBeforeUnmount(() => {
                 @click="jumpToEpisode(episodeContext.next)"
               >
                 <small>下一篇<ArrowRight /></small>
-                <strong>{{ episodeContext.next ? formatMobileEpisodeTitle(episodeContext.next.title) : '已是最后一篇' }}</strong>
+                <strong>{{ episodeContext.next ? formatMobileEpisodeTitle(episodeContext.next.title, episodeContext.next.video_id) : '已是最后一篇' }}</strong>
               </button>
             </div>
           </nav>
+          <div v-else-if="readerTab !== 'chat' && articleHeadings.length >= 2" class="ep-nav-footer">
+            <div class="ep-nav-meta">
+              <span>{{ activeTitle }}</span>
+              <div class="ep-nav-meta-actions">
+                <button type="button" @click="prompt = 'outline'"><ListChecks />章节目录</button>
+                <button type="button" @click="top"><ArrowUp />回到顶部</button>
+              </div>
+            </div>
+          </div>
         </section>
 
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.3</small>
+            <small>墨舟笔记 · 1.4.4</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2409,9 +2527,9 @@ onBeforeUnmount(() => {
                 <select v-model="shareStyle" aria-label="笔记风格">
                   <option v-for="s in styles" :key="s.value" :value="s.value">{{ s.label.split('（')[0] }}</option>
                 </select>
-                <select v-if="pcInfo?.groups?.length" v-model="shareGroupId" aria-label="保存专题">
+                <select v-if="pcTopics.length" v-model="shareGroupId" aria-label="保存专题">
                   <option value="">未分组</option>
-                  <option v-for="g in pcInfo.groups" :key="g.id" :value="g.id">{{ g.name }}</option>
+                  <option v-for="g in pcTopics" :key="g.id" :value="g.id">{{ g.name }}</option>
                 </select>
               </div>
               <button
@@ -2478,7 +2596,7 @@ onBeforeUnmount(() => {
               >
                 <span class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(rn.title, rn.video_id) }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '最新单条' }} ·
                     <em class="not-italic text-accent">{{ remoteStatusLabel(rn.status) }}</em>
@@ -2638,7 +2756,7 @@ onBeforeUnmount(() => {
                 <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(rn.id)" /><Square v-else /></span>
                 <span v-else class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(rn.title, rn.video_id) }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '单条视频' }}
                     <VersionCount :count="rn.version_count" />
@@ -2672,7 +2790,7 @@ onBeforeUnmount(() => {
                 <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(n.id)" /><Square v-else /></span>
                 <span v-else class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
                 <span>
-                  <strong>{{ formatMobileEpisodeTitle(n.title) }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(n.title, n.video_id) }}</strong>
                   <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}
                     <VersionCount :count="n.version_count" />
                   </small>
@@ -2731,8 +2849,8 @@ onBeforeUnmount(() => {
               >
                 <span class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
-                  <small>{{ platformName(rn.platform) }} · {{ remoteStatusLabel(rn.status) }}
+                  <strong>{{ formatMobileEpisodeTitle(rn.title, rn.video_id) }}</strong>
+                  <small>{{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '单条视频' }} · {{ remoteStatusLabel(rn.status) }}
                     <VersionCount :count="rn.version_count" />
                   </small>
                 </span>
@@ -2856,12 +2974,40 @@ onBeforeUnmount(() => {
             <button class="primary" :disabled="deleting" @click="back">取消</button>
             <button class="danger" :disabled="deleting" @click="remove">{{ deleting ? '正在删除…' : '确认删除' }}</button>
           </template>
+          <template v-else-if="prompt === 'outline'">
+            <h2><BookOpen />章节目录（{{ articleHeadings.length }} 节）</h2>
+            <p>点击任意章节直接定位到正文对应位置。</p>
+            <div class="ep-sheet-list">
+              <button
+                v-for="(heading, hIdx) in articleHeadings"
+                :key="heading.id"
+                type="button"
+                class="ep-sheet-item"
+                :class="{ 'is-sub': heading.level >= 3 }"
+                @click="jumpToHeading(heading.id)"
+              >
+                <span class="ep-num">{{ String(hIdx + 1).padStart(2, '0') }}</span>
+                <span class="ep-title">{{ heading.text }}</span>
+                <ChevronRight />
+              </button>
+            </div>
+          </template>
           <template v-else-if="prompt === 'episodes'">
             <h2><LibraryBig />{{ episodeScopeLabel }}（共 {{ episodeContext.items.length }} 篇）</h2>
             <p>按课程顺序自动跳过未完成项，点击任意分集即可无缝切换阅读。</p>
-            <div class="ep-sheet-list">
+            <input
+              v-if="episodeContext.items.length >= 12"
+              v-model.trim="episodeSearch"
+              type="search"
+              aria-label="搜索分集"
+              placeholder="搜索分集名或集数（如 85 / STM32）…"
+            />
+            <div ref="epListEl" class="ep-sheet-list">
+              <div v-if="!filteredEpisodeItems.length" class="p-3 text-center text-[13px] text-muted">
+                没有匹配的分集
+              </div>
               <button
-                v-for="(item, idx) in episodeContext.items"
+                v-for="{ item, index } in filteredEpisodeItems"
                 :key="item.id"
                 type="button"
                 class="ep-sheet-item"
@@ -2869,8 +3015,8 @@ onBeforeUnmount(() => {
                 :disabled="loadingRemoteNote"
                 @click="jumpToEpisode(item)"
               >
-                <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
-                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title) }}</span>
+                <span class="ep-num">{{ String(index).padStart(2, '0') }}</span>
+                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title, item.video_id) }}</span>
                 <Check v-if="(remoteCurrent || current)?.id === item.id" />
               </button>
             </div>
@@ -2950,7 +3096,7 @@ onBeforeUnmount(() => {
                 <SquareCheck v-if="rewriteSelectedIds.has(item.id)" />
                 <Square v-else />
                 <span class="ep-num">{{ String(idx + 1).padStart(2, '0') }}</span>
-                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title) }}</span>
+                <span class="ep-title">{{ formatMobileEpisodeTitle(item.title, item.video_id) }}</span>
               </button>
             </div>
 

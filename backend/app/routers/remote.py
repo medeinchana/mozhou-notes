@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Request, Response
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
-from app.routers import chat, companion, library
+from app.routers import chat, companion, config as config_router, library
 from app.services.companion_manager import is_loopback_host
 from app.services.mobile_sync import SyncNote
 from app.services.remote_link import MAX_REQUEST, RemoteLink, is_ts_address, tailscale_status, ticket
@@ -45,6 +45,8 @@ def _action(message: dict, tasks: BackgroundTasks) -> bytes:
     if message.get("method") == "GET":
         if path == "/api/companion/ping":
             return companion.companion_ping(args.get("known", [None])[0]).body
+        if path == "/api/note_styles":
+            return config_router.get_note_styles().body
         if path == "/api/notes":
             page = int(args.get("page", ["1"])[0])
             size = int(args.get("page_size", ["200"])[0])

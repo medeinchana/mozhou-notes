@@ -159,6 +159,21 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .reading .paint::before { opacity: .42; }
 .reading .paint::before, .preferences .paint::before { inset-inline: 0; }
 .reading .article-body img { max-width: 100%; cursor: zoom-in; }
+.reading .article-body a[data-anchor-target] { cursor: pointer; }
+.reading .article-body .md-figure {
+  margin: 18px 0; padding: 8px 8px 10px; border-radius: 14px; border: 1px solid var(--color-line);
+  background: color-mix(in srgb, var(--color-paper) 65%, var(--color-surface));
+  display: flex; flex-direction: column; align-items: center; gap: 8px; overflow: hidden;
+}
+.reading .article-body .md-figure img {
+  display: block; max-width: 100%; max-height: 62vh; width: auto; height: auto;
+  object-fit: contain; border-radius: 10px; border: 1px solid var(--color-line-soft);
+}
+.reading .article-body .md-figure figcaption {
+  width: 100%; padding: 0 6px 2px; text-align: center; font-size: 12.5px; line-height: 1.55; color: var(--color-muted);
+}
+html[data-color-mode=dark] .reading .article-body .md-figure { background: #171b19; border-color: var(--color-line); }
+html[data-color-mode=dark] .reading .article-body .md-figure img { border-color: #2b332e; background: #101211; }
 .reading .article-body { max-width: 100%; }
 .reading .article-body .md-code-block { margin: 16px 0; border-radius: 12px; border: 1px solid var(--color-line); overflow: hidden; }
 .reading .article-body .md-code-header { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 0 8px 0 16px; background: var(--color-accent-soft); color: var(--color-accent); font-size: 13px; }
@@ -268,6 +283,7 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
   font-size: 12.5px; color: var(--color-muted); font-weight: 600;
 }
 .ep-nav-meta > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ep-nav-meta-actions { flex: none; display: inline-flex; align-items: center; gap: 6px; }
 .ep-nav-meta button {
   flex: none; white-space: nowrap; display: inline-flex; align-items: center; gap: 5px; color: var(--color-accent);
   font-size: 12.5px; font-weight: 600; padding: 4px 10px; border-radius: 8px; background: var(--color-accent-soft);
@@ -309,6 +325,7 @@ html[data-color-mode=dark] :is(.paint,.empty)::before { filter: brightness(.56);
 .ep-sheet-item[aria-current=true], .rewrite-sheet-item[aria-pressed=true] {
   background: var(--color-accent-soft); color: var(--color-accent); font-weight: 600;
 }
+.ep-sheet-item.is-sub { padding-left: 26px; font-size: 13px; color: var(--color-ink-2); }
 .ep-num {
   flex: none; font-family: monospace; font-size: 11.5px; font-weight: 700;
   padding: 2px 6px; border-radius: 6px; background: var(--color-surface); color: var(--color-muted);

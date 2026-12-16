@@ -1,6 +1,6 @@
-# 墨舟笔记 Android 1.4.3
+# 墨舟笔记 Android 1.4.4
 
-[下载 Android 1.4.3 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.3/Mozhou-Android-1.4.3.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.3)
+[下载 Android 1.4.4 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.4/Mozhou-Android-1.4.4.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.4)
 
 Android 8.0 及以上的手机和平板共用同一个安装包。电脑负责下载、转写、画面识别和生成，安卓设备负责投递、阅读与编辑。
 

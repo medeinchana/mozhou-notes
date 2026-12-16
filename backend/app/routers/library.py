@@ -35,6 +35,26 @@ _rewrite_batch_meta: Dict[str, Any] = {
 }
 _rewrite_batch: list[dict] = []
 MAX_VISUAL_BATCH = 200
+MAX_REWRITE_BATCH = 500
+
+
+def _extract_course_episode_num(row: Dict[str, Any]) -> Optional[int]:
+    vid = str(row.get("video_id") or "").strip()
+    m = re.search(r"(?:^|_)p0*(\d+)$", vid, re.I)
+    if m:
+        return int(m.group(1))
+    title = str(row.get("title") or "")
+    for pat in (
+        r"(?:^|[\s_(\[【])p0*(\d+)(?=$|[\s_)\]】.\-])",
+        r"第\s*0*(\d+)\s*[集课讲节期篇章]",
+        r"(?:^|[^a-z])ep0*(\d+)(?=$|\D)",
+        r"(?:^|[^a-z])no\.?\s*0*(\d+)(?=$|\D)",
+        r"^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)",
+    ):
+        m = re.search(pat, title, re.I)
+        if m:
+            return int(m.group(1))
+    return None
 
 
 class VisualAnalysisRequest(BaseModel):
@@ -326,7 +346,7 @@ class NoteRewriteRequest(BaseModel):
 class NoteBatchRewriteRequest(BaseModel):
     style: str
     group_id: Optional[str] = None
-    note_ids: Optional[List[str]] = Field(default=None, max_length=MAX_VISUAL_BATCH)
+    note_ids: Optional[List[str]] = Field(default=None, max_length=MAX_REWRITE_BATCH)
     provider_id: Optional[str] = None
     model_name: Optional[str] = None
     include_visual: bool = True
@@ -432,6 +452,7 @@ def list_notes(
             "concurrency": task_serial_executor.max_workers,
             "default_concurrency": min(DEFAULT_BATCH_CONCURRENCY, task_serial_executor.max_workers),
             "visual_batch": MAX_VISUAL_BATCH,
+            "rewrite_batch": MAX_REWRITE_BATCH,
             "group_name": library_dao.GROUP_NAME_LIMIT,
         }
         return R.success(data={"items": items, "total": total, "page": page, "page_size": page_size,
@@ -742,24 +763,33 @@ def start_rewrite_batch(data: NoteBatchRewriteRequest, background_tasks: Backgro
     if explicit_ids is not None:
         if not explicit_ids:
             return R.error(msg="请至少选择一篇笔记", code=400)
-        if len(explicit_ids) > MAX_VISUAL_BATCH:
-            return R.error(msg=f"单次批量转换最多支持 {MAX_VISUAL_BATCH} 篇笔记", code=400)
+        if len(explicit_ids) > MAX_REWRITE_BATCH:
+            return R.error(msg=f"单次批量转换最多支持 {MAX_REWRITE_BATCH} 篇笔记", code=400)
         ordered_ids = explicit_ids
         metadata = library_dao.get_batch_metadata(ordered_ids)
     elif raw_group_id:
         query_group = None if raw_group_id == "all" else raw_group_id
         fetched: List[Dict[str, Any]] = []
         page = 1
-        while len(fetched) < MAX_VISUAL_BATCH:
+        while True:
             page_items, total = library_dao.list_notes(None, query_group, None, page, 200)
             fetched.extend(page_items)
-            if len(fetched) >= total or not page_items:
+            if len(fetched) >= total or not page_items or len(fetched) >= MAX_REWRITE_BATCH * 2:
                 break
             page += 1
         if not fetched:
             return R.error(msg=f"文件夹「{group_name}」中暂无笔记", code=400)
         fetched.reverse()
-        trimmed = fetched[:MAX_VISUAL_BATCH]
+        if raw_group_id not in ("all", "ungrouped"):
+            fetched.sort(
+                key=lambda r: (
+                    0 if _extract_course_episode_num(r) is not None else 1,
+                    _extract_course_episode_num(r) or 0,
+                    str(r.get("created_at") or ""),
+                    str(r.get("id") or ""),
+                )
+            )
+        trimmed = fetched[:MAX_REWRITE_BATCH]
         ordered_ids = [row["id"] for row in trimmed]
         metadata = {row["id"]: row for row in trimmed}
     else:

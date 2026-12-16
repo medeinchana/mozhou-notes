@@ -108,7 +108,7 @@ function toSummary(note: ApiNote): NoteSummary {
   return {
     id: note.id,
     videoId: note.video_id || '',
-    title: cleanNoteTitle(note.title),
+    title: cleanNoteTitle(note.title, note.video_id),
     sourceTitle: note.title,
     author: label,
     platform: (note.platform || '').toLowerCase(),
@@ -160,6 +160,8 @@ export function extractEpisodeNumber(note: Pick<NoteSummary, 'videoId' | 'source
   if (cnMatch) return Number(cnMatch[1])
   const epMatch = /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(raw)
   if (epMatch) return Number(epMatch[1])
+  const noMatch = /(?:^|[^a-z])no\.?\s*0*(\d+)(?=$|\D)/i.exec(raw)
+  if (noMatch) return Number(noMatch[1])
   const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(note.title || '')
   if (leadMatch) return Number(leadMatch[1])
   return null
@@ -190,7 +192,7 @@ export function sortFolderNotes(notes: NoteSummary[]): NoteSummary[] {
 export const useLibraryStore = defineStore('library', {
   state: (): LibraryState => ({
     // 连接尚未更新的后端时，沿用其支持的范围。
-    taskLimits: { concurrency: 3, default_concurrency: 3, visual_batch: 50, group_name: 20 },
+    taskLimits: { concurrency: 3, default_concurrency: 3, visual_batch: 50, rewrite_batch: 500, group_name: 20 },
     groups: [],
     notes: [],
     collapsed: {},

@@ -238,6 +238,11 @@ test('手机端连续阅读：专题按课程集数升序并自动跳过未完�
 test('手机端笔记库排序：单条置顶按最新倒序，专题合集按最近活跃文件夹分组且内部严格按 P01->P101 / 第N集 / EP升序', () => {
   assert.equal(extractMobileEpisodeNumber({ title: '4小时速通四级教程 第3集 | 翻译课' }), 3)
   assert.equal(extractMobileEpisodeNumber({ title: '高数速通EP22-可降阶方程' }), 22)
+  assert.equal(extractMobileEpisodeNumber({ title: '共享单车需求预测 | kaggle机器学习实战项目No.7' }), 7)
+  assert.equal(
+    formatMobileEpisodeTitle('【高等数学(上)】期末80分钟速通！', 'BV1DMxj6wEEN_p7'),
+    'P07 · 【高等数学(上)】期末80分钟速通！',
+  )
 
   const pcGroups = [
     { id: 'old_math', name: '高等数学', order: 1, count: 2 },

@@ -343,10 +343,12 @@ const rewriteScopeNotes = computed<NoteSummary[]>(() => {
   return list
 })
 
+const rewriteBatchLimit = computed(() => library.taskLimits.rewrite_batch || 500)
+
 const rewriteScopeCompletedNotes = computed<NoteSummary[]>(() =>
   rewriteScopeNotes.value
     .filter(n => n.status === 'done')
-    .slice(0, visualBatchLimit.value),
+    .slice(0, rewriteBatchLimit.value),
 )
 
 const rewriteScopeUnfinishedCount = computed(() =>

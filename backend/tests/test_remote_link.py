@@ -314,3 +314,6 @@ def test_remote_batch_rewrite_pins_desktop_llm_and_supports_status_and_cancel(mo
     res_del = json.loads(asyncio.run(remote.dispatch({"method": "DELETE", "path": "/api/notes/batch-rewrite"})))
     assert res_del["code"] == 0 and res_del["data"]["cancelled"] == 2
 
+    res_styles = json.loads(asyncio.run(remote.dispatch({"method": "GET", "path": "/api/note_styles"})))
+    assert res_styles["code"] == 0 and isinstance(res_styles["data"].get("builtin"), list)
+

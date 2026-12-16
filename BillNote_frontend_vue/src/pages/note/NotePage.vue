@@ -287,7 +287,7 @@ const preparedFramesCount = computed(() => preparedManifest.value?.frames?.lengt
 const preparedSheets = computed(() => preparedManifest.value?.contact_sheets ?? [])
 const preparedFramesPreview = computed(() => (preparedManifest.value?.frames ?? []).slice(0, 8))
 
-const displayTitle = computed(() => cleanNoteTitle(note.value?.title || ''))
+const displayTitle = computed(() => cleanNoteTitle(note.value?.title || '', note.value?.video_id))
 const platformLabel = computed(() => platformDisplayLabel(note.value?.platform))
 const author = computed(() => note.value?.audio_meta?.raw_info?.uploader)
 const duration = computed(() => {
@@ -321,7 +321,7 @@ const completedSiblingNotes = computed<NoteSummary[]>(() => {
     pool.push({
       id: current.id,
       videoId: current.video_id || '',
-      title: cleanNoteTitle(current.title || ''),
+      title: cleanNoteTitle(current.title || '', current.video_id),
       sourceTitle: current.title || '',
       author: platformLabel.value,
       platform: (current.platform || '').toLowerCase(),
@@ -387,9 +387,28 @@ function navigateToSiblingNote(targetId: string) {
   void router.push(`/notes/${encodeURIComponent(targetId)}${tabSuffix}`)
 }
 
+const episodeFilterQuery = ref('')
+
+const filteredSiblingEpisodes = computed(() => {
+  const q = episodeFilterQuery.value.trim().toLowerCase()
+  const rows = completedSiblingNotes.value.map((ep, idx) => ({ ep, index: idx + 1 }))
+  if (!q) return rows
+  return rows.filter(
+    ({ ep, index }) =>
+      ep.title.toLowerCase().includes(q) ||
+      (ep.sourceTitle || '').toLowerCase().includes(q) ||
+      String(index) === q ||
+      `p${index}` === q ||
+      `p0${index}` === q,
+  )
+})
+
 function onEpisodeMenuToggle(event: Event) {
   const details = event.currentTarget as HTMLDetailsElement | null
-  if (!details?.open) return
+  if (!details?.open) {
+    episodeFilterQuery.value = ''
+    return
+  }
   void nextTick(() => {
     const container = episodeListEl.value
     const activeItem = container?.querySelector<HTMLElement>('[data-current-episode="true"]')
@@ -1285,8 +1304,20 @@ watch(activeTab, tab => {
                     返回列表 →
                   </RouterLink>
                 </div>
+                <div v-if="completedSiblingNotes.length >= 12" class="border-b border-line-soft px-3 py-2">
+                  <input
+                    v-model.trim="episodeFilterQuery"
+                    type="search"
+                    placeholder="搜索分集标题或集数（如 85 / STM32）…"
+                    aria-label="搜索分集"
+                    class="h-7.5 w-full rounded-lg border border-line bg-paper px-2.5 text-xs text-ink outline-none focus:border-accent"
+                  />
+                </div>
                 <ul ref="episodeListEl" class="max-h-[320px] divide-y divide-line-soft overflow-y-auto py-1">
-                  <li v-for="(ep, idx) in completedSiblingNotes" :key="ep.id">
+                  <li v-if="!filteredSiblingEpisodes.length" class="px-3.5 py-4 text-center text-xs text-muted">
+                    没有匹配的分集
+                  </li>
+                  <li v-for="{ ep, index } in filteredSiblingEpisodes" :key="ep.id">
                     <button
                       type="button"
                       :data-current-episode="ep.id === note?.id ? 'true' : undefined"
@@ -1298,8 +1329,8 @@ watch(activeTab, tab => {
                       "
                       @click="navigateToSiblingNote(ep.id)"
                     >
-                      <span class="w-5 shrink-0 font-mono text-[11px] opacity-75 tabular-nums">
-                        {{ String(idx + 1).padStart(2, '0') }}
+                      <span class="w-6 shrink-0 font-mono text-[11px] opacity-75 tabular-nums">
+                        {{ String(index).padStart(2, '0') }}
                       </span>
                       <span class="min-w-0 flex-1 truncate" :title="ep.title">{{ ep.title }}</span>
                       <Check v-if="ep.id === note?.id" :size="13.5" class="shrink-0 text-accent" />

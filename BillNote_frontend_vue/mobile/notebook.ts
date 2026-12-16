@@ -20,6 +20,8 @@ export interface NoteVersions {
 
 export interface Entry extends NoteVersions {
   id: string
+  video_id?: string
+  createdAt?: number
   title: string
   topic: string
   updated: number

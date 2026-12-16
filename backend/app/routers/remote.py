@@ -79,7 +79,7 @@ def _action(message: dict, tasks: BackgroundTasks) -> bytes:
             item.provider_id = item.model_name = None
             return companion.companion_submit(item, tasks).body
         if path == "/api/chat/ask":
-            pid, model = companion._resolve_default_pc_llm()
+            pid, model = companion._resolve_default_pc_chat_llm()
             item = chat.AskRequest.model_validate({**body, "provider_id": pid, "model_name": model})
             if (not re.fullmatch(r"[\w-]{1,128}", item.task_id) or len(item.question) > 8000
                     or any(row.role not in ("user", "assistant") for row in item.history)):

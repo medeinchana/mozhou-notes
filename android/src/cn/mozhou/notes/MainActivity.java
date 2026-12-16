@@ -5,6 +5,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.provider.OpenableColumns;
@@ -32,6 +33,8 @@ public final class MainActivity extends Activity {
     private long mediaLength;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService networkPool = Executors.newFixedThreadPool(4);
+    private final java.util.concurrent.ConcurrentHashMap<String, AiClient.ActiveStream> aiStreams =
+            new java.util.concurrent.ConcurrentHashMap<>();
     private WebView browser;
     private ValueCallback<Uri[]> documents;
     private String exportData;
@@ -346,6 +349,137 @@ public final class MainActivity extends Activity {
             }
         }
 
+        private JSONObject buildAiConfigJson(SharedPreferences prefs) {
+            JSONObject out = new JSONObject();
+            try {
+                String preset = prefs.getString("preset", "deepseek");
+                String baseUrl = prefs.getString("base_url", "https://api.deepseek.com/v1");
+                String model = prefs.getString("model", "deepseek-chat");
+                String key = prefs.getString("api_key", "");
+                boolean hasHost = baseUrl != null && !baseUrl.trim().isEmpty();
+                boolean isLocal = false;
+                try {
+                    isLocal = hasHost && AiClient.isPrivateHost(new java.net.URL(baseUrl.trim()).getHost());
+                } catch (Exception ignored) {}
+                boolean configured = hasHost && model != null && !model.trim().isEmpty()
+                        && (!key.trim().isEmpty() || isLocal);
+                out.put("preset", preset)
+                        .put("baseUrl", baseUrl)
+                        .put("model", model)
+                        .put("configured", configured)
+                        .put("maskedKey", AiClient.maskKey(key));
+            } catch (Exception ignored) {}
+            return out;
+        }
+
+        @JavascriptInterface public String getAiConfig() {
+            SharedPreferences prefs = getSharedPreferences("mozhou_ai", Context.MODE_PRIVATE);
+            return buildAiConfigJson(prefs).toString();
+        }
+
+        @JavascriptInterface public String setAiConfig(String rawJson) {
+            SharedPreferences prefs = getSharedPreferences("mozhou_ai", Context.MODE_PRIVATE);
+            try {
+                JSONObject req = new JSONObject(rawJson == null ? "{}" : rawJson);
+                if (req.optBoolean("clear", false)) {
+                    prefs.edit().clear().apply();
+                    return new JSONObject().put("ok", true).put("config", buildAiConfigJson(prefs)).toString();
+                }
+                String preset = req.optString("preset", "deepseek").trim();
+                String baseUrl = req.optString("baseUrl", "").trim().replaceAll("/+$", "");
+                String model = req.optString("model", "").trim();
+                String inputKey = req.optString("apiKey", "").trim();
+                boolean keepKey = req.optBoolean("keepKey", true);
+
+                AiClient.chatEndpoint(baseUrl);
+                if (model.isEmpty()) throw new IOException("请填写模型名称（如 deepseek-chat）");
+                String finalKey = !inputKey.isEmpty() ? inputKey : (keepKey ? prefs.getString("api_key", "") : "");
+                boolean isLocal = AiClient.isPrivateHost(new java.net.URL(baseUrl).getHost());
+                if (finalKey.trim().isEmpty() && !isLocal) {
+                    throw new IOException("请填写 API Key");
+                }
+                prefs.edit()
+                        .putString("preset", preset.isEmpty() ? "custom" : preset)
+                        .putString("base_url", baseUrl)
+                        .putString("model", model)
+                        .putString("api_key", finalKey.trim())
+                        .apply();
+                return new JSONObject().put("ok", true).put("config", buildAiConfigJson(prefs)).toString();
+            } catch (Exception e) {
+                try {
+                    return new JSONObject()
+                            .put("ok", false)
+                            .put("error", e.getMessage() != null ? e.getMessage() : "AI 配置保存失败")
+                            .toString();
+                } catch (Exception ignored) {
+                    return "{\"ok\":false,\"error\":\"AI 配置保存失败\"}";
+                }
+            }
+        }
+
+        @JavascriptInterface public void aiAsk(String reqId, String rawPayload) {
+            final AiClient.ActiveStream handle = new AiClient.ActiveStream();
+            aiStreams.put(reqId, handle);
+            networkPool.execute(() -> {
+                try {
+                    SharedPreferences prefs = getSharedPreferences("mozhou_ai", Context.MODE_PRIVATE);
+                    JSONObject payload = new JSONObject(rawPayload == null ? "{}" : rawPayload);
+                    String baseUrl = prefs.getString("base_url", "");
+                    String model = prefs.getString("model", "");
+                    String apiKey = prefs.getString("api_key", "");
+
+                    JSONObject override = payload.optJSONObject("override");
+                    if (override != null) {
+                        baseUrl = override.optString("baseUrl", baseUrl).trim();
+                        model = override.optString("model", model).trim();
+                        String ovKey = override.optString("apiKey", "").trim();
+                        if (!ovKey.isEmpty()) apiKey = ovKey;
+                    }
+                    if (model == null || model.trim().isEmpty()) {
+                        throw new IOException("请先配置 AI 模型名称");
+                    }
+                    JSONObject body = payload.getJSONObject("body");
+                    body.put("model", model.trim());
+                    byte[] bodyBytes = body.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+
+                    AiClient.streamChat(baseUrl, apiKey, bodyBytes, handle, rawLines -> {
+                        if (handle.cancelled.get()) return;
+                        try {
+                            JSONObject env = new JSONObject()
+                                    .put("id", reqId)
+                                    .put("ok", true)
+                                    .put("lines", rawLines);
+                            emit("ai", env.toString());
+                        } catch (Exception ignored) {}
+                    });
+                    if (!handle.cancelled.get()) {
+                        JSONObject doneEnv = new JSONObject()
+                                .put("id", reqId)
+                                .put("ok", true)
+                                .put("done", true);
+                        emit("ai", doneEnv.toString());
+                    }
+                } catch (Exception e) {
+                    if (!handle.cancelled.get()) {
+                        try {
+                            JSONObject errEnv = new JSONObject()
+                                    .put("id", reqId)
+                                    .put("ok", false)
+                                    .put("error", e.getMessage() != null ? e.getMessage() : "AI 问答请求失败");
+                            emit("ai", errEnv.toString());
+                        } catch (Exception ignored) {}
+                    }
+                } finally {
+                    aiStreams.remove(reqId);
+                }
+            });
+        }
+
+        @JavascriptInterface public void aiCancel(String reqId) {
+            AiClient.ActiveStream active = aiStreams.remove(reqId);
+            if (active != null) active.cancel();
+        }
+
         @JavascriptInterface public void apiCall(String reqId, String method, String path, String body) {
             networkPool.execute(() -> {
                 try {
@@ -511,6 +645,8 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        for (AiClient.ActiveStream s : aiStreams.values()) s.cancel();
+        aiStreams.clear();
         worker.shutdownNow();
         networkPool.shutdownNow();
         browser.destroy();

@@ -193,6 +193,7 @@ test('手机端连续阅读：专题按课程集数升序并自动跳过未完�
     formatMobileEpisodeTitle('零基础入门硬件PCB设计，嘉立创EDA专业版设计PCB（电赛模块） p03 3.嘉立创EDA专业版安装'),
     'P03 · 3.嘉立创EDA专业版安装',
   )
+  assert.equal(formatMobileEpisodeTitle('P01 · PCB导论与线宽规范'), 'P01 · PCB导论与线宽规范')
   assert.equal(formatMobileEpisodeTitle('普通单集标题'), '普通单集标题')
   assert.equal(extractMobileEpisodeNumber({ video_id: 'BV1xx_p09', title: '随意标题' }), 9)
   assert.equal(extractMobileEpisodeNumber({ title: '【强化篇】13 差分线布线' }), 13)

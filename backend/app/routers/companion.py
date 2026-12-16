@@ -84,6 +84,35 @@ def _resolve_default_pc_llm(
     raise ValueError("电脑工作台尚未启用可用模型，请先在电脑端「设置 → 模型服务」中开启模型。")
 
 
+def _resolve_default_pc_chat_llm() -> tuple[str, str]:
+    """实时问答优先使用低延迟 HTTP API（如 DeepSeek），避免每次冷启动重型 CLI 子进程。"""
+    from app.gpt.cli_agent_provider import is_cli_agent_provider
+    from app.services.model import ModelService
+    from app.services.provider import ProviderService
+
+    providers = [p for p in (ProviderService.get_all_providers() or []) if _is_usable_provider(p)]
+    provider_by_id = {str(p["id"]): p for p in providers}
+    all_models = ModelService.get_all_models() or []
+
+    http_pids = [str(p["id"]) for p in providers if not is_cli_agent_provider(p)]
+    preferred = ["deepseek"] + http_pids + ["agy", "codex"]
+    for pid in dict.fromkeys(preferred):
+        if pid not in provider_by_id:
+            continue
+        models = [
+            str(m.get("model_name") or "").strip()
+            for m in all_models
+            if str(m.get("provider_id") or "") == pid and str(m.get("model_name") or "").strip()
+        ]
+        if pid == "agy" and "gemini-4-neon-low" in models:
+            return pid, "gemini-4-neon-low"
+        if models:
+            return pid, models[0]
+        if pid in ("agy", "codex"):
+            return pid, f"{pid}-default"
+    return _resolve_default_pc_llm()
+
+
 @router.get("/companion/config")
 def get_companion_config(request: Request):
     client_host = request.client.host if request.client else None
@@ -125,12 +154,16 @@ def companion_ping(known: Optional[str] = None):
         default_pid, default_model = _resolve_default_pc_llm()
     except ValueError:
         default_pid, default_model = "", ""
+    try:
+        chat_pid, chat_model = _resolve_default_pc_chat_llm()
+    except ValueError:
+        chat_pid, chat_model = default_pid, default_model
 
     default_style = NoteStyleConfigManager().get_default_style()
     return R.success(
         data={
             "app": "墨舟笔记",
-            "version": "1.4.4",
+            "version": "1.4.5",
             "workspace": workspace,
             "catalog_version": version,
             "note_count": total,
@@ -138,6 +171,8 @@ def companion_ping(known: Optional[str] = None):
             "groups": groups,
             "default_provider_id": default_pid,
             "default_model_name": default_model,
+            "chat_provider_id": chat_pid,
+            "chat_model_name": chat_model,
             "visual_ready": bool((vcfg.get("mode_ready") or {}).get("keyframes", vcfg.get("ready"))),
             "default_style": default_style or "detailed",
         }

@@ -103,7 +103,10 @@ export function formatMobileEpisodeTitle(raw?: string | null, videoId?: string |
   const trimmed = (raw || '').trim()
   if (!trimmed) return '未命名笔记'
   const episode = trimmed.match(/(?:^|\s)(p\d+)\s+(.+)$/i)
-  if (episode) return `${episode[1].toUpperCase()} · ${episode[2].trim()}`
+  if (episode) {
+    const rest = episode[2].replace(/^[·•\-:：|\s]+/, '').trim()
+    return rest ? `${episode[1].toUpperCase()} · ${rest}` : episode[1].toUpperCase()
+  }
   const vidEp = /(?:^|_)p0*(\d+)$/i.exec((videoId || '').trim())
   if (vidEp && Number(vidEp[1]) >= 2) {
     const hasExplicit =

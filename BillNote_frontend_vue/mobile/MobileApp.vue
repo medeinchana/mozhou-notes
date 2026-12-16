@@ -98,11 +98,28 @@ import {
   syncAction,
   type EpisodeNeighbors,
 } from './library'
+import {
+  MOBILE_AI_PRESETS,
+  buildMobileNoteMessages,
+  maskApiKey,
+  parseSseDeltaLine,
+  resolveChatCompletionsUrl,
+  streamBrowserChatCompletion,
+  type MobileAiConfig,
+} from './ai'
 
 interface NativeApiEnvelope {
   id: string
   ok: boolean
   raw?: string
+  error?: string
+}
+
+interface NativeAiEnvelope {
+  id: string
+  ok: boolean
+  lines?: string
+  done?: boolean
   error?: string
 }
 
@@ -144,6 +161,10 @@ declare global {
       consumePendingIntent?(): string
       readClipboard?(): string
       openExternal?(uri: string): boolean
+      getAiConfig?(): string
+      setAiConfig?(rawJson: string): string
+      aiAsk?(reqId: string, payloadJson: string): void
+      aiCancel?(reqId: string): void
     }
     mozhouBack(): boolean
     mozhouEvent(type: string, data: unknown): void
@@ -232,10 +253,43 @@ const collapsedBranches = ref<Record<string, boolean>>({})
 const lightboxSrc = ref('')
 const lightboxCap = ref('')
 
-// 远程 AI 问答状态
+// 手机直连 AI 问答与电脑检索问答状态
+interface ChatUiMessage {
+  role: 'user' | 'assistant'
+  content: string
+  reasoning?: string
+  streaming?: boolean
+  error?: boolean
+  sources?: Array<{ label?: string; snippet?: string }>
+}
+
+const WEB_AI_STORAGE_KEY = 'mozhou-web-ai-config'
+const aiConfig = ref<MobileAiConfig>({
+  preset: 'deepseek',
+  baseUrl: 'https://api.deepseek.com/v1',
+  model: 'deepseek-chat',
+  configured: false,
+  maskedKey: '',
+})
+const webAiKey = ref('')
+const aiFormPreset = ref('deepseek')
+const aiFormBaseUrl = ref('https://api.deepseek.com/v1')
+const aiFormModel = ref('deepseek-chat')
+const aiFormKey = ref('')
+const aiTesting = ref(false)
+const aiStatusMsg = ref('')
+const aiStatusError = ref(false)
+
+const chatMode = ref<'direct' | 'pc'>('direct')
 const chatQuestion = ref('')
 const chatAsking = ref(false)
-const chatHistory = ref<Array<{ role: 'user' | 'assistant'; content: string; sources?: Array<{ label?: string; snippet?: string }> }>>([])
+const chatCanStop = ref(false)
+const chatHistory = ref<ChatUiMessage[]>([])
+const CHAT_QUICK_PROMPTS = [
+  '总结本节核心知识点',
+  '梳理关键步骤与参数',
+  '提炼易错点并出 2 道自测题',
+]
 
 const styles = ref<Array<{ value: string; label: string; description?: string }>>([...builtinStyles])
 
@@ -246,7 +300,7 @@ const documentPicker = ref<HTMLInputElement>()
 const scroll = ref<HTMLElement>()
 const articleEl = ref<HTMLElement>()
 const epListEl = ref<HTMLElement>()
-const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | 'episodes' | 'outline' | 'rewrite' | ''>('')
+const prompt = ref<'delete' | 'discard' | 'pair' | 'scan' | 'pictures' | 'cache' | 'sync' | 'model' | 'temporary' | 'episodes' | 'outline' | 'rewrite' | 'ai' | ''>('')
 const selecting = ref(false)
 const selected = ref(new Set<string>())
 
@@ -296,6 +350,12 @@ const pendingCalls = new Map<
   string,
   { resolve: (val: any) => void; reject: (err: Error) => void; timer: number }
 >()
+const pendingAiStreams = new Map<
+  string,
+  { onLines: (rawLines: string) => void; resolve: () => void; reject: (err: Error) => void }
+>()
+let activeChatCancel: (() => void) | null = null
+let activeTestCancel: (() => void) | null = null
 
 function pcApi<T = any>(method: 'GET' | 'POST' | 'PATCH' | 'DELETE' | 'PAIR', path: string, bodyObj?: unknown): Promise<T> {
   const cleanUrl = pcUrl.value.trim().replace(/\/+$/, '')
@@ -401,7 +461,8 @@ watch([() => remoteCurrent.value?.id, () => current.value?.id], () => {
 watch(() => reading.value.preview?.id, id => {
   if (!id) previewId.value = ''
   collapsedBranches.value = {}
-  if (readerTab.value !== 'mindmap') readerTab.value = 'body'
+  if (id && chatMode.value === 'pc') chatMode.value = 'direct'
+  if (readerTab.value !== 'mindmap' && readerTab.value !== 'chat') readerTab.value = 'body'
 })
 
 const activeMarkdown = computed(() => {
@@ -595,6 +656,9 @@ function top() {
 }
 
 function go(index: number, name = '') {
+  stopActiveChat(true)
+  chatHistory.value = []
+  chatQuestion.value = ''
   exitSelection()
   if (index === 3) void refreshStorage()
   tab.value = index
@@ -622,6 +686,10 @@ function back(): boolean {
   }
   if (prompt.value) {
     if (prompt.value === 'pair') pairCodeInput.value = ''
+    if (prompt.value === 'ai') {
+      activeTestCancel?.()
+      activeTestCancel = null
+    }
     prompt.value = ''
     return true
   }
@@ -645,6 +713,9 @@ function back(): boolean {
     return true
   }
   if (current.value || remoteCurrent.value) {
+    stopActiveChat(true)
+    chatHistory.value = []
+    chatQuestion.value = ''
     current.value = undefined
     remoteCurrent.value = undefined
     top()
@@ -926,12 +997,15 @@ async function openRemoteNote(summary: RemoteNoteSummary, preserveTab = false) {
     remoteCurrent.value = detail
     if (
       preserveTab &&
-      (prevTab === 'mindmap' || (prevTab === 'organized' && Boolean(detail.transcript?.segments?.length)))
+      (prevTab === 'mindmap' ||
+        prevTab === 'chat' ||
+        (prevTab === 'organized' && Boolean(detail.transcript?.segments?.length)))
     ) {
       readerTab.value = prevTab
     } else {
       readerTab.value = 'body'
     }
+    stopActiveChat(true)
     collapsedBranches.value = {}
     chatHistory.value = []
     chatQuestion.value = ''
@@ -973,6 +1047,7 @@ async function refreshVersions(silent = false) {
     }
     if (remoteCurrent.value) {
       if (remoteCurrent.value.active_version_id !== detail.active_version_id) {
+        stopActiveChat(true)
         chatHistory.value = []
         chatAsking.value = false
       }
@@ -1252,37 +1327,449 @@ async function reconcileNotes(manual = false) {
 }
 
 
-async function askRemoteQuestion() {
-  const q = chatQuestion.value.trim()
-  const detail = remoteCurrent.value
-  if (!q || !detail || chatAsking.value) return
-  const pid = pcInfo.value?.default_provider_id || 'agy'
-  const mname = pcInfo.value?.default_model_name || 'agy-default'
+const activeAiPreset = computed(() => MOBILE_AI_PRESETS.find(p => p.id === aiFormPreset.value) || MOBILE_AI_PRESETS[0])
+const canUsePcChat = computed(() => Boolean(remoteCurrent.value && pcConnected.value && !reading.value.preview))
+const pcChatModelLabel = computed(
+  () => pcInfo.value?.chat_model_name || pcInfo.value?.default_model_name || '电脑默认模型',
+)
+
+function isLocalAiHost(rawBaseUrl: string): boolean {
+  try {
+    const endpoint = resolveChatCompletionsUrl(rawBaseUrl)
+    const host = new URL(endpoint).hostname.toLowerCase()
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      /^10\.\d+\.\d+\.\d+$/.test(host) ||
+      /^192\.168\.\d+\.\d+$/.test(host) ||
+      /^172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+$/.test(host) ||
+      /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host)
+    )
+  } catch {
+    return false
+  }
+}
+
+function syncAiFormFromConfig() {
+  aiFormPreset.value = aiConfig.value.preset || 'deepseek'
+  aiFormBaseUrl.value = aiConfig.value.baseUrl || 'https://api.deepseek.com/v1'
+  aiFormModel.value = aiConfig.value.model || 'deepseek-chat'
+  aiFormKey.value = ''
+}
+
+function loadAiConfig() {
+  if (native?.getAiConfig) {
+    try {
+      const parsed = JSON.parse(native.getAiConfig()) as Partial<MobileAiConfig>
+      aiConfig.value = {
+        preset: parsed.preset || 'deepseek',
+        baseUrl: parsed.baseUrl || 'https://api.deepseek.com/v1',
+        model: parsed.model || 'deepseek-chat',
+        configured: Boolean(parsed.configured),
+        maskedKey: parsed.maskedKey || '',
+      }
+      syncAiFormFromConfig()
+    } catch {
+      // ignore
+    }
+    return
+  }
+
+  try {
+    const raw = sessionStorage.getItem(WEB_AI_STORAGE_KEY)
+    if (!raw) return
+    const saved = JSON.parse(raw) as { preset?: string; baseUrl?: string; model?: string; apiKey?: string }
+    const baseUrl = (saved.baseUrl || 'https://api.deepseek.com/v1').trim()
+    const model = (saved.model || 'deepseek-chat').trim()
+    const key = (saved.apiKey || '').trim()
+    const configured = Boolean(baseUrl && model && (key || isLocalAiHost(baseUrl)))
+    webAiKey.value = key
+    aiConfig.value = {
+      preset: saved.preset || 'custom',
+      baseUrl,
+      model,
+      configured,
+      maskedKey: maskApiKey(key),
+    }
+    syncAiFormFromConfig()
+  } catch {
+    // ignore
+  }
+}
+
+function onSelectAiPreset() {
+  aiStatusMsg.value = ''
+  const found = MOBILE_AI_PRESETS.find(p => p.id === aiFormPreset.value)
+  if (found && found.id !== 'custom') {
+    aiFormBaseUrl.value = found.baseUrl
+    aiFormModel.value = found.defaultModel
+  }
+}
+
+async function pasteAiKey() {
+  const clip = await readClipboardText()
+  if (!clip) {
+    notify('剪贴板为空，请先复制 API Key')
+    return
+  }
+  aiFormKey.value = clip
+  aiStatusMsg.value = ''
+}
+
+function openAiKeyPage() {
+  const url = activeAiPreset.value.keyUrl
+  if (!url) return
+  if (native?.openExternal) {
+    native.openExternal(url)
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer')
+  }
+}
+
+function openAiSheet() {
+  syncAiFormFromConfig()
+  aiStatusMsg.value = ''
+  aiStatusError.value = false
+  prompt.value = 'ai'
+}
+
+function startDirectAiStream(options: {
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  maxTokens?: number
+  onDelta: (delta: { content?: string; reasoning?: string }) => void
+}): { promise: Promise<void>; cancel: () => void } {
+  if (native?.aiAsk) {
+    const reqId = `ai-${++reqSeq}-${Date.now()}`
+    let settled = false
+    let resolveFn: () => void = () => {}
+    const promise = new Promise<void>((resolve, reject) => {
+      resolveFn = resolve
+      pendingAiStreams.set(reqId, {
+        onLines: rawLines => {
+          for (const line of rawLines.split(/\r?\n/)) {
+            const parsed = parseSseDeltaLine(line)
+            if (parsed && (parsed.content || parsed.reasoning)) {
+              options.onDelta(parsed)
+            }
+          }
+        },
+        resolve: () => {
+          settled = true
+          resolve()
+        },
+        reject: err => {
+          settled = true
+          reject(err)
+        },
+      })
+      native.aiAsk!(
+        reqId,
+        JSON.stringify({
+          body: {
+            messages: options.messages,
+            stream: true,
+            temperature: 0.3,
+            ...(options.maxTokens ? { max_tokens: options.maxTokens } : {}),
+          },
+        }),
+      )
+    })
+    return {
+      promise,
+      cancel: () => {
+        if (settled) return
+        settled = true
+        pendingAiStreams.delete(reqId)
+        native.aiCancel?.(reqId)
+        resolveFn()
+      },
+    }
+  }
+
+  const controller = new AbortController()
+  const promise = streamBrowserChatCompletion({
+    baseUrl: aiConfig.value.baseUrl,
+    apiKey: webAiKey.value,
+    model: aiConfig.value.model,
+    messages: options.messages,
+    maxTokens: options.maxTokens,
+    signal: controller.signal,
+    onDelta: options.onDelta,
+  }).catch(err => {
+    if (controller.signal.aborted) return
+    throw err
+  })
+  return {
+    promise,
+    cancel: () => controller.abort(),
+  }
+}
+
+async function saveAiSettings(andTest = false) {
+  if (aiTesting.value) return
+  aiStatusMsg.value = ''
+  aiStatusError.value = false
+  try {
+    const cleanBase = aiFormBaseUrl.value.trim().replace(/\/+$/, '')
+    resolveChatCompletionsUrl(cleanBase)
+    const cleanModel = aiFormModel.value.trim()
+    if (!cleanModel) throw new Error('请填写模型名称（如 deepseek-chat）')
+
+    if (native?.setAiConfig) {
+      const res = JSON.parse(
+        native.setAiConfig(
+          JSON.stringify({
+            preset: aiFormPreset.value || 'custom',
+            baseUrl: cleanBase,
+            model: cleanModel,
+            apiKey: aiFormKey.value.trim(),
+            keepKey: true,
+          }),
+        ),
+      ) as { ok?: boolean; error?: string; config?: MobileAiConfig }
+      if (!res.ok) throw new Error(res.error || 'AI 配置保存失败')
+      if (res.config) aiConfig.value = res.config
+    } else {
+      const finalKey = aiFormKey.value.trim() || webAiKey.value
+      if (!finalKey && !isLocalAiHost(cleanBase)) {
+        throw new Error('请填写 API Key')
+      }
+      const preset = aiFormPreset.value || 'custom'
+      sessionStorage.setItem(
+        WEB_AI_STORAGE_KEY,
+        JSON.stringify({ preset, baseUrl: cleanBase, model: cleanModel, apiKey: finalKey }),
+      )
+      webAiKey.value = finalKey
+      aiConfig.value = {
+        preset,
+        baseUrl: cleanBase,
+        model: cleanModel,
+        configured: true,
+        maskedKey: maskApiKey(finalKey),
+      }
+    }
+    aiFormKey.value = ''
+    chatMode.value = 'direct'
+
+    if (!andTest) {
+      aiStatusError.value = false
+      aiStatusMsg.value = `已保存直连配置（${aiConfig.value.model}）`
+      notify(`已保存手机直连 AI（${aiConfig.value.model}）`)
+      if (prompt.value === 'ai') prompt.value = ''
+      return
+    }
+
+    aiTesting.value = true
+    const t0 = performance.now()
+    let sample = ''
+    let firstTokenMs = 0
+    let timedOut = false
+    const handle = startDirectAiStream({
+      messages: [{ role: 'user', content: '请只回复“连接正常”四个字' }],
+      maxTokens: 20,
+      onDelta: delta => {
+        if (!firstTokenMs && (delta.content || delta.reasoning)) {
+          firstTokenMs = Math.max(1, Math.round(performance.now() - t0))
+        }
+        if (delta.content) sample += delta.content
+      },
+    })
+    activeTestCancel = handle.cancel
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true
+      handle.cancel()
+    }, 20000)
+    try {
+      await handle.promise
+    } finally {
+      window.clearTimeout(timeoutId)
+      activeTestCancel = null
+    }
+    if (timedOut && !firstTokenMs) {
+      throw new Error('连接测试超时（20 秒无响应），请检查网络或接口地址')
+    }
+    const elapsed = firstTokenMs || Math.max(1, Math.round(performance.now() - t0))
+    const preview = sample.replace(/\s+/g, ' ').trim().slice(0, 24) || '已响应'
+    aiStatusError.value = false
+    aiStatusMsg.value = `连接成功 · 首字延迟 ${elapsed} ms（${preview}）`
+    notify(`AI 直连测试通过（首字 ${elapsed} ms）`)
+  } catch (cause) {
+    aiStatusError.value = true
+    aiStatusMsg.value = cause instanceof Error ? cause.message : String(cause)
+    notify(aiStatusMsg.value)
+  } finally {
+    aiTesting.value = false
+  }
+}
+
+function clearAiSettings() {
+  stopActiveChat(true)
+  activeTestCancel?.()
+  activeTestCancel = null
+  if (native?.setAiConfig) {
+    try {
+      const res = JSON.parse(native.setAiConfig(JSON.stringify({ clear: true }))) as { config?: MobileAiConfig }
+      if (res.config) aiConfig.value = res.config
+    } catch {
+      // ignore
+    }
+  } else {
+    sessionStorage.removeItem(WEB_AI_STORAGE_KEY)
+    webAiKey.value = ''
+    aiConfig.value = {
+      preset: 'deepseek',
+      baseUrl: 'https://api.deepseek.com/v1',
+      model: 'deepseek-chat',
+      configured: false,
+      maskedKey: '',
+    }
+  }
+  syncAiFormFromConfig()
+  aiStatusError.value = false
+  aiStatusMsg.value = '已清除本机保存的 AI API Key'
+  if (canUsePcChat.value) chatMode.value = 'pc'
+  notify('已清除本机 AI 密钥')
+}
+
+function renderChatMarkdown(content: string): string {
+  return DOMPurify.sanitize(renderer.render(content || ''), SANITIZE_OPTS)
+}
+
+function stopActiveChat(silent = false) {
+  if (activeChatCancel) {
+    const cancel = activeChatCancel
+    activeChatCancel = null
+    chatCanStop.value = false
+    cancel()
+  } else {
+    chatCanStop.value = false
+  }
+  for (const msg of chatHistory.value) {
+    if (msg.streaming) {
+      msg.streaming = false
+      if (!msg.content.trim() && !silent) {
+        msg.content = '（已停止回答）'
+      }
+    }
+  }
+  chatAsking.value = false
+  if (!silent) notify('已停止生成')
+}
+
+async function askNoteQuestion(presetQuestion?: string) {
+  const q = (typeof presetQuestion === 'string' ? presetQuestion : chatQuestion.value).trim()
+  const hasNote = Boolean(remoteCurrent.value || current.value)
+  if (!q || !hasNote || chatAsking.value) return
+
+  const usePc = chatMode.value === 'pc' && canUsePcChat.value
+  if (!usePc && !aiConfig.value.configured) {
+    openAiSheet()
+    notify('请先配置手机直连 AI API Key')
+    return
+  }
+
   // 切换笔记会创建新的对话，迟到的回复只属于提问时的那一篇。
   const history = chatHistory.value
-  const historyPayload = history.map(m => ({ role: m.role, content: m.content }))
+  const priorTurns = history
+    .filter(m => !m.error && m.content.trim())
+    .map(m => ({ role: m.role, content: m.content }))
+
   history.push({ role: 'user', content: q })
-  chatQuestion.value = ''
+  if (typeof presetQuestion !== 'string' || chatQuestion.value.trim() === q) {
+    chatQuestion.value = ''
+  }
   chatAsking.value = true
+
+  if (usePc && remoteCurrent.value) {
+    const detail = remoteCurrent.value
+    const pid = pcInfo.value?.chat_provider_id || pcInfo.value?.default_provider_id || 'agy'
+    const mname = pcInfo.value?.chat_model_name || pcInfo.value?.default_model_name || 'agy-default'
+    try {
+      const res = await pcApi<{ answer: string; sources?: Array<{ label?: string; snippet?: string }> }>('POST', '/api/chat/ask', {
+        task_id: detail.id,
+        question: q,
+        history: priorTurns,
+        provider_id: pid,
+        model_name: mname,
+      })
+      history.push({
+        role: 'assistant',
+        content: res.answer || '未获取到回答',
+        sources: res.sources || [],
+      })
+    } catch (cause) {
+      history.push({
+        role: 'assistant',
+        error: true,
+        content: `电脑端问答未完成：${cause instanceof Error ? cause.message : String(cause)}`,
+      })
+    } finally {
+      if (history === chatHistory.value) chatAsking.value = false
+    }
+    return
+  }
+
+  const segments = remoteCurrent.value?.transcript?.segments ?? current.value?.segments
+  const topicName = remoteCurrent.value
+    ? pcGroupName(remoteCurrent.value.group_id)
+    : current.value?.topic
+  const { messages, sources } = buildMobileNoteMessages({
+    title: activeTitle.value,
+    topic: topicName,
+    markdown: reading.value.body,
+    segments,
+    plainMediaText: current.value?.media?.text,
+    history: priorTurns,
+    question: q,
+  })
+
+  history.push({
+    role: 'assistant',
+    content: '',
+    reasoning: '',
+    streaming: true,
+    sources,
+  })
+  const reply = history[history.length - 1]
+  let cancelledByUser = false
+  const handle = startDirectAiStream({
+    messages,
+    onDelta: delta => {
+      if (history !== chatHistory.value) return
+      if (delta.reasoning) reply.reasoning = (reply.reasoning || '') + delta.reasoning
+      if (delta.content) reply.content += delta.content
+    },
+  })
+  chatCanStop.value = true
+  activeChatCancel = () => {
+    cancelledByUser = true
+    handle.cancel()
+  }
+
   try {
-    const res = await pcApi<{ answer: string; sources?: Array<{ label?: string; snippet?: string }> }>('POST', '/api/chat/ask', {
-      task_id: detail.id,
-      question: q,
-      history: historyPayload,
-      provider_id: pid,
-      model_name: mname,
-    })
-    history.push({
-      role: 'assistant',
-      content: res.answer || '未获取到回答',
-      sources: res.sources || [],
-    })
+    await handle.promise
+    if (history === chatHistory.value) {
+      reply.streaming = false
+      if (!reply.content.trim() && !cancelledByUser) {
+        reply.content = reply.reasoning?.trim()
+          ? '（模型仅返回了思考过程，未输出正文）'
+          : '未获取到模型回复，请检查模型名称是否正确。'
+      }
+    }
   } catch (cause) {
-    history.push({
-      role: 'assistant',
-      content: `问答请求未完成：${cause instanceof Error ? cause.message : String(cause)}`,
-    })
+    if (history === chatHistory.value && !cancelledByUser) {
+      reply.streaming = false
+      reply.error = true
+      const msg = cause instanceof Error ? cause.message : String(cause)
+      reply.content = reply.content.trim()
+        ? `${reply.content}\n\n> 连接中断：${msg}`
+        : `直连问答失败：${msg}`
+    }
   } finally {
+    if (activeChatCancel) {
+      activeChatCancel = null
+      chatCanStop.value = false
+    }
     if (history === chatHistory.value) chatAsking.value = false
   }
 }
@@ -1359,12 +1846,16 @@ async function show(id: string, preserveTab = false) {
     if (
       preserveTab &&
       (prevTab === 'mindmap' ||
+        prevTab === 'chat' ||
         (prevTab === 'organized' && Boolean(current.value.segments?.length || current.value.media?.text)))
     ) {
       readerTab.value = prevTab
     } else {
       readerTab.value = 'body'
     }
+    stopActiveChat(true)
+    chatHistory.value = []
+    chatQuestion.value = ''
     collapsedBranches.value = {}
     lightboxSrc.value = ''
     top()
@@ -1904,6 +2395,25 @@ window.mozhouEvent = async (type, data) => {
     return
   }
 
+  if (type === 'ai') {
+    const env = data as NativeAiEnvelope
+    const slot = pendingAiStreams.get(env.id)
+    if (!slot) return
+    if (!env.ok) {
+      pendingAiStreams.delete(env.id)
+      slot.reject(new Error(env.error || 'AI 问答请求失败'))
+      return
+    }
+    if (env.lines) {
+      slot.onLines(env.lines)
+    }
+    if (env.done) {
+      pendingAiStreams.delete(env.id)
+      slot.resolve()
+    }
+    return
+  }
+
   if (type === 'intent') {
     if (data && typeof data === 'object') {
       native?.consumePendingIntent?.()
@@ -1938,6 +2448,7 @@ window.mozhouEvent = async (type, data) => {
 
 
 onMounted(async () => {
+  loadAiConfig()
   try {
     catalog.value = await list()
   } catch (e) {
@@ -1996,6 +2507,9 @@ function checkSync() {
 }
 
 onBeforeUnmount(() => {
+  stopActiveChat(true)
+  activeTestCancel?.()
+  activeTestCancel = null
   tablet.removeEventListener('change', resizeReader)
   document.removeEventListener('visibilitychange', checkSync)
   window.removeEventListener('online', checkSync)
@@ -2168,7 +2682,6 @@ onBeforeUnmount(() => {
               <Clock3 />整理 {{ activeOrganized.length || '' }}
             </button>
             <button
-              v-if="remoteCurrent && pcConnected && !reading.preview"
               :class="{ active: readerTab === 'chat' }"
               @click="readerTab = 'chat'"
             >
@@ -2293,27 +2806,131 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
-          <!-- 子页签 D：直连电脑 ChromaDB 向量问答 -->
+          <!-- 子页签 D：手机直连流式 AI 问答 + 电脑端检索问答 -->
           <div v-else-if="readerTab === 'chat'" class="chat-mobile-box">
-            <div v-if="!chatHistory.length" class="paper p-4 text-[13.5px] text-muted">
-              直接向电脑端这篇笔记的知识索引提问（例如：「核心步骤有哪些？」「有哪些易错点？」）。
-            </div>
-            <div v-for="(msg, mIdx) in chatHistory" :key="mIdx" class="chat-bubble" :class="msg.role">
-              <p class="whitespace-pre-wrap leading-7">{{ msg.content }}</p>
-              <div v-if="msg.sources?.length" class="chat-sources">
-                <span v-for="(src, sIdx) in msg.sources.slice(0, 3)" :key="sIdx">
-                  {{ src.label || `参考 #${sIdx + 1}` }}
-                </span>
+            <div class="chat-mode-bar">
+              <div class="seg-mini" role="group" aria-label="问答模式">
+                <button
+                  type="button"
+                  :class="{ active: chatMode === 'direct' || !canUsePcChat }"
+                  @click="chatMode = 'direct'"
+                >
+                  {{ aiConfig.configured ? `手机直连 · ${aiConfig.model}` : '手机直连' }}
+                </button>
+                <button
+                  v-if="canUsePcChat"
+                  type="button"
+                  :class="{ active: chatMode === 'pc' && canUsePcChat }"
+                  @click="chatMode = 'pc'"
+                >
+                  电脑端 · {{ pcChatModelLabel }}
+                </button>
+              </div>
+              <div class="chat-mode-actions">
+                <button type="button" @click="openAiSheet">
+                  <Settings2 />{{ aiConfig.configured ? '换模型' : '配置 API' }}
+                </button>
+                <button v-if="chatHistory.length && !chatAsking" type="button" @click="chatHistory = []">
+                  <Trash2 />清空
+                </button>
               </div>
             </div>
+
+            <div v-if="(chatMode === 'direct' || !canUsePcChat) && !aiConfig.configured" class="paper p-4 space-y-2.5">
+              <strong class="block text-[14.5px] text-ink">配置手机直连 AI API，流式秒回不绕电脑</strong>
+              <p class="text-[13px] leading-6 text-muted">
+                支持 DeepSeek、美团 LongCat、硅基流动、阿里云百炼（通义千问）、Google Gemini 及任意 OpenAI 兼容接口。手机直接发起流式请求，无需等待电脑中转，离线阅读本机笔记也能随时提问。
+              </p>
+              <button type="button" class="primary" @click="openAiSheet">
+                <Sparkles /><span>配置手机直连 AI API</span>
+              </button>
+              <button
+                v-if="canUsePcChat"
+                type="button"
+                class="sub-btn w-full justify-center"
+                @click="chatMode = 'pc'"
+              >
+                暂用电脑端问答（{{ pcChatModelLabel }}）
+              </button>
+            </div>
+
+            <div v-else-if="!chatHistory.length" class="paper p-4 space-y-2.5">
+              <p class="text-[13.5px] leading-6 text-muted">
+                <template v-if="chatMode === 'direct' || !canUsePcChat">
+                  手机直连 <strong>{{ aiConfig.model }}</strong> 流式秒回，自动结合当前笔记正文与相关时间戳转写。
+                </template>
+                <template v-else>
+                  向电脑端这篇笔记的知识索引提问（当前模型：<strong>{{ pcChatModelLabel }}</strong>）。
+                </template>
+              </p>
+              <div class="chat-quick-chips">
+                <button
+                  v-for="presetQ in CHAT_QUICK_PROMPTS"
+                  :key="presetQ"
+                  type="button"
+                  :disabled="chatAsking"
+                  @click="askNoteQuestion(presetQ)"
+                >
+                  {{ presetQ }}
+                </button>
+              </div>
+            </div>
+
+            <div
+              v-for="(msg, mIdx) in chatHistory"
+              :key="mIdx"
+              class="chat-bubble"
+              :class="[msg.role, { 'is-error': msg.error }]"
+            >
+              <p v-if="msg.role === 'user'" class="whitespace-pre-wrap leading-7">{{ msg.content }}</p>
+              <template v-else>
+                <div v-if="msg.streaming && !msg.content && !msg.reasoning" class="chat-thinking">
+                  <LoaderCircle class="spin" />
+                  <span>正在流式连接 {{ chatMode === 'pc' && canUsePcChat ? pcChatModelLabel : aiConfig.model }}…</span>
+                </div>
+                <details v-if="msg.reasoning" class="chat-reasoning" :open="msg.streaming && !msg.content">
+                  <summary>思考过程{{ msg.streaming && !msg.content ? '（生成中…）' : '' }}</summary>
+                  <div class="whitespace-pre-wrap">{{ msg.reasoning }}</div>
+                </details>
+                <div
+                  v-if="msg.content"
+                  class="article-body chat-md"
+                  v-html="renderChatMarkdown(msg.content)"
+                  @click="onReaderArticleClick"
+                ></div>
+                <div v-if="msg.sources?.length" class="chat-sources">
+                  <span v-for="(src, sIdx) in msg.sources.slice(0, 3)" :key="sIdx">
+                    {{ src.label || `参考 #${sIdx + 1}` }}
+                  </span>
+                </div>
+              </template>
+            </div>
+
             <div class="chat-input-bar paper">
               <input
                 v-model="chatQuestion"
-                placeholder="继续问这篇笔记…"
+                :placeholder="(chatMode === 'direct' || !canUsePcChat) && !aiConfig.configured ? '先点击上方配置直连 API Key…' : '继续问这篇笔记…'"
                 :disabled="chatAsking"
-                @keydown.enter="askRemoteQuestion"
+                aria-label="提问内容"
+                @keydown.enter="askNoteQuestion()"
               />
-              <button type="button" class="send-btn" aria-label="发送问题" :disabled="chatAsking || !chatQuestion.trim()" @click="askRemoteQuestion">
+              <button
+                v-if="chatAsking && chatCanStop"
+                type="button"
+                class="send-btn is-stop"
+                aria-label="停止回答"
+                @click="stopActiveChat()"
+              >
+                <Square />
+              </button>
+              <button
+                v-else
+                type="button"
+                class="send-btn"
+                aria-label="发送问题"
+                :disabled="chatAsking || !chatQuestion.trim()"
+                @click="askNoteQuestion()"
+              >
                 <LoaderCircle v-if="chatAsking" class="spin" />
                 <Send v-else />
               </button>
@@ -2369,10 +2986,10 @@ onBeforeUnmount(() => {
           </div>
         </section>
 
-        <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
+        <!-- 3. 设置页（电脑扫码/一键配对 + 手机直连 AI API + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.4</small>
+            <small>墨舟笔记 · 1.4.5</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2429,6 +3046,91 @@ onBeforeUnmount(() => {
                 </div>
               </div>
             </details>
+          </div>
+
+          <div class="paper settings space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <h2 class="!m-0"><Sparkles />手机直连 AI 问答</h2>
+              <span class="status-tag" :class="aiConfig.configured ? 'is-ok' : ''">
+                {{ aiConfig.configured ? `${aiConfig.model} · 已就绪` : '未配置' }}
+              </span>
+            </div>
+            <p>
+              由手机直接向大模型接口发起流式问答（SSE），首字毫秒级响应，无需绕行电脑中转，离线阅读本机笔记也能随时提问。密钥仅保存在本机沙盒。
+            </p>
+            <div class="ai-config-fields">
+              <label class="ai-field">
+                <span>服务商预设</span>
+                <select v-model="aiFormPreset" aria-label="AI 服务商预设" @change="onSelectAiPreset">
+                  <option v-for="p in MOBILE_AI_PRESETS" :key="p.id" :value="p.id">{{ p.label }}</option>
+                </select>
+              </label>
+              <label class="ai-field">
+                <span>接口地址（Base URL）</span>
+                <input
+                  v-model.trim="aiFormBaseUrl"
+                  type="url"
+                  autocomplete="off"
+                  aria-label="AI 接口地址"
+                  placeholder="https://api.deepseek.com/v1"
+                />
+              </label>
+              <label class="ai-field">
+                <span>模型名称</span>
+                <input
+                  v-model.trim="aiFormModel"
+                  type="text"
+                  autocomplete="off"
+                  aria-label="AI 模型名称"
+                  placeholder="例如 deepseek-chat"
+                />
+              </label>
+              <div v-if="activeAiPreset.models.length > 1" class="ai-model-chips">
+                <button
+                  v-for="m in activeAiPreset.models"
+                  :key="m"
+                  type="button"
+                  :class="{ active: aiFormModel === m }"
+                  @click="aiFormModel = m"
+                >
+                  {{ m }}
+                </button>
+              </div>
+              <label class="ai-field">
+                <span class="flex items-center justify-between">
+                  <em>API Key {{ aiConfig.maskedKey ? `（已存 ${aiConfig.maskedKey}）` : '' }}</em>
+                  <a v-if="activeAiPreset.keyUrl" href="" class="ai-key-link" @click.prevent="openAiKeyPage">获取 Key ↗</a>
+                </span>
+                <div class="ai-key-row">
+                  <input
+                    v-model.trim="aiFormKey"
+                    type="password"
+                    autocomplete="off"
+                    aria-label="AI API Key"
+                    :placeholder="aiConfig.configured ? '留空保持当前已保存的密钥，或粘贴新 Key' : (activeAiPreset.placeholder || 'sk-...')"
+                  />
+                  <button type="button" class="sub-btn" @click="pasteAiKey">
+                    <ClipboardPaste />粘贴
+                  </button>
+                </div>
+              </label>
+              <p v-if="aiStatusMsg" class="ai-status-msg" :class="{ 'is-err': aiStatusError }" role="status">
+                {{ aiStatusMsg }}
+              </p>
+              <div class="pair-btn-row">
+                <button type="button" class="primary !w-auto flex-1" :disabled="aiTesting" @click="saveAiSettings(true)">
+                  <LoaderCircle v-if="aiTesting" class="spin" />
+                  <Check v-else />
+                  <span>{{ aiTesting ? '正在测速…' : '保存并测速' }}</span>
+                </button>
+                <button type="button" class="sub-btn" :disabled="aiTesting" @click="saveAiSettings(false)">
+                  仅保存
+                </button>
+                <button v-if="aiConfig.configured" type="button" class="sub-btn is-danger" :disabled="aiTesting" @click="clearAiSettings">
+                  <Trash2 />清除
+                </button>
+              </div>
+            </div>
           </div>
 
           <div class="paper settings">
@@ -3110,6 +3812,83 @@ onBeforeUnmount(() => {
               <Sparkles v-else />
               <span>{{ rewriteSubmitting ? '正在提交到电脑…' : `开始转换 ${rewriteSelectedCount} 篇笔记` }}</span>
             </button>
+          </template>
+          <template v-else-if="prompt === 'ai'">
+            <h2><Sparkles />手机直连 AI 问答配置</h2>
+            <p>手机直接流式请求大模型 API，首字秒回、不绕电脑，密钥仅保存在本机。</p>
+            <div class="ai-config-fields">
+              <label class="ai-field">
+                <span>服务商预设</span>
+                <select v-model="aiFormPreset" aria-label="AI 服务商预设" @change="onSelectAiPreset">
+                  <option v-for="p in MOBILE_AI_PRESETS" :key="p.id" :value="p.id">{{ p.label }}</option>
+                </select>
+              </label>
+              <label class="ai-field">
+                <span>接口地址（Base URL）</span>
+                <input
+                  v-model.trim="aiFormBaseUrl"
+                  type="url"
+                  autocomplete="off"
+                  aria-label="AI 接口地址"
+                  placeholder="https://api.deepseek.com/v1"
+                />
+              </label>
+              <label class="ai-field">
+                <span>模型名称</span>
+                <input
+                  v-model.trim="aiFormModel"
+                  type="text"
+                  autocomplete="off"
+                  aria-label="AI 模型名称"
+                  placeholder="例如 deepseek-chat"
+                />
+              </label>
+              <div v-if="activeAiPreset.models.length > 1" class="ai-model-chips">
+                <button
+                  v-for="m in activeAiPreset.models"
+                  :key="m"
+                  type="button"
+                  :class="{ active: aiFormModel === m }"
+                  @click="aiFormModel = m"
+                >
+                  {{ m }}
+                </button>
+              </div>
+              <label class="ai-field">
+                <span class="flex items-center justify-between">
+                  <em>API Key {{ aiConfig.maskedKey ? `（已存 ${aiConfig.maskedKey}）` : '' }}</em>
+                  <a v-if="activeAiPreset.keyUrl" href="" class="ai-key-link" @click.prevent="openAiKeyPage">获取 Key ↗</a>
+                </span>
+                <div class="ai-key-row">
+                  <input
+                    v-model.trim="aiFormKey"
+                    type="password"
+                    autocomplete="off"
+                    aria-label="AI API Key"
+                    :placeholder="aiConfig.configured ? '留空保持当前已保存的密钥，或粘贴新 Key' : (activeAiPreset.placeholder || 'sk-...')"
+                  />
+                  <button type="button" class="sub-btn" @click="pasteAiKey">
+                    <ClipboardPaste />粘贴
+                  </button>
+                </div>
+              </label>
+              <p v-if="aiStatusMsg" class="ai-status-msg" :class="{ 'is-err': aiStatusError }" role="status">
+                {{ aiStatusMsg }}
+              </p>
+              <div class="pair-btn-row mt-2">
+                <button type="button" class="primary !mt-0 !w-auto flex-1" :disabled="aiTesting" @click="saveAiSettings(true)">
+                  <LoaderCircle v-if="aiTesting" class="spin" />
+                  <Check v-else />
+                  <span>{{ aiTesting ? '正在测速…' : '保存并测速' }}</span>
+                </button>
+                <button type="button" class="sub-btn" :disabled="aiTesting" @click="saveAiSettings(false)">
+                  保存并使用
+                </button>
+              </div>
+              <button v-if="aiConfig.configured" type="button" class="danger" :disabled="aiTesting" @click="clearAiSettings">
+                清除本机保存的 API Key
+              </button>
+            </div>
           </template>
           <template v-else>
             <h2>放弃未保存的修改？</h2>

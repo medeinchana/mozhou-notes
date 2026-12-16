@@ -1,6 +1,6 @@
-# 墨舟笔记 Android 1.4.4
+# 墨舟笔记 Android 1.4.5
 
-[下载 Android 1.4.4 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.4/Mozhou-Android-1.4.4.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.4)
+[下载 Android 1.4.5 安装包](https://github.com/medeinchana/mozhou-notes/releases/download/android-v1.4.5/Mozhou-Android-1.4.5.apk) · [更新说明和 SHA-256 校验值](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.5)
 
 Android 8.0 及以上的手机和平板共用同一个安装包。电脑负责下载、转写、画面识别和生成，安卓设备负责投递、阅读与编辑。
 
@@ -20,7 +20,7 @@ Windows 1.4.1 安装包支持多版本阅读。只有一版的笔记需要本次
 2. 点击「用中继配对」或「用 Tailscale 配对」。在安卓墨舟的「设置 → 电脑工作台互联」点「扫码连接」，核对地址后确认。扫码只在设备上处理画面，也可以粘贴配对码。远程码 5 分钟内有效，每台设备各用一个。重新生成、关掉配对码或切换连接开关后，旧码失效。配对后可以在电脑单独移除设备。
 3. 如果电脑已配置[两个中继入口](../relay/README.md#给手机增加第二个中继入口)，点「用中继配对」会同时保存两个地址，首选入口连不上会自动尝试另一个。只有一个中继时，已就绪的 Tailscale 直连可作备用。点「用 Tailscale 配对」会优先直连，在线的中继可作备用。入口变更后请重新扫码。原始音视频文件上传、删除电脑任务和向电脑导出 Obsidian 请在可信网络里使用「局域网直连」。发送文件时保持应用在前台，电脑开始处理后即可离开。
 4. 首次配对只读取已有笔记目录。之后完成的笔记默认接收正文和转写，断线或切后台期间错过的内容会在重新连接、打开应用或回到前台时补齐。前台有任务时约每 4 秒检查进度，空闲时约每 12 秒检查变化。可在「设置 → 笔记同步」暂停自动接收或立即同步。
-5. 在「笔记库 → 电脑工作台」选择专题，点「离线保存当前列表」补存历史笔记。也可打开单篇，点「离线缓存」选择配图。断开电脑后在「本机离线」阅读。预览未保存的图片和 AI 问答需要连接电脑。
+5. 在「笔记库 → 电脑工作台」选择专题，点「离线保存当前列表」补存历史笔记。也可打开单篇，点「离线缓存」选择配图。断开电脑后在「本机离线」阅读。在「设置 → 手机直连 AI 问答」或阅读页「AI 问答 → 配置 API」填入 DeepSeek、LongCat、硅基流动、通义千问或 Gemini 的 API Key 后，手机可直接向大模型发起 SSE 流式问答（自动提取当前笔记正文与相关时间戳转写），无需等待电脑中转，离线阅读本机笔记也能随时提问；连接电脑时也可随时切换为「电脑端」知识索引问答。预览未保存的在线配图仍需连接电脑。
 
 手机和平板可以直接粘贴完整分享文案。电脑会按工作台的规则识别第一条链接，包括 B 站短链、网页、图文、音视频直链和 M3U8 流。通过 Tailscale 或中继投递时，请使用电脑可访问的公网 HTTP 或 HTTPS 地址。发送本地文件请使用局域网直连。
 
@@ -67,8 +67,9 @@ Pop-Location
 ```powershell
 $src = 'android/src/cn/mozhou/notes'
 $test = 'output/android-build/transfer-tests'
-javac -encoding UTF-8 -d $test "$src/MultipartUpload.java" "$src/SpeechFiles.java" "$src/LinkTransport.java" android/tests/TransferTest.java android/tests/LinkTransportTest.java
+javac -encoding UTF-8 -d $test "$src/MultipartUpload.java" "$src/SpeechFiles.java" "$src/LinkTransport.java" "$src/AiClient.java" android/tests/TransferTest.java android/tests/LinkTransportTest.java android/tests/AiClientTest.java
 java -cp $test cn.mozhou.notes.TransferTest $test
 java -cp $test cn.mozhou.notes.LinkTransportTest
+java -cp $test cn.mozhou.notes.AiClientTest
 ```
 

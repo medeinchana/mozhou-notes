@@ -17,6 +17,8 @@ export interface CompanionPingInfo {
   groups: Array<{ id: string; name: string; order: number; count?: number }>
   default_provider_id: string
   default_model_name: string
+  chat_provider_id?: string
+  chat_model_name?: string
   visual_ready: boolean
   default_style: string
 }

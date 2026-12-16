@@ -113,6 +113,10 @@ export function extractMobileEpisodeNumber(note: { video_id?: string | null; tit
   const title = note.title || ''
   const pMatch = /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(title)
   if (pMatch) return Number(pMatch[1])
+  const cnMatch = /第\s*0*(\d+)\s*[集课讲节期篇章]/.exec(title)
+  if (cnMatch) return Number(cnMatch[1])
+  const epMatch = /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(title)
+  if (epMatch) return Number(epMatch[1])
   const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(title)
   if (leadMatch) return Number(leadMatch[1])
   return null
@@ -125,6 +129,13 @@ function parseMobileTime(raw?: string | number | null): number {
   return Number.isNaN(ts) ? 0 : ts
 }
 
+function remoteStatusRank(status?: string | null): number {
+  const s = (status || '').toUpperCase()
+  if (!deletable({ status: s })) return 0 // 进行中 / 排队中置顶提醒
+  if (s === 'SUCCESS' || s === 'PREPARED') return 1
+  return 2 // FAILED 排在已完成分集之后
+}
+
 function compareMobileCourseItems(
   a: { id: string; title?: string | null; video_id?: string | null; ts: number },
   b: { id: string; title?: string | null; video_id?: string | null; ts: number },
@@ -134,7 +145,9 @@ function compareMobileCourseItems(
     const epA = extractMobileEpisodeNumber(a)
     const epB = extractMobileEpisodeNumber(b)
     if (epA !== null && epB !== null && epA !== epB) return epA - epB
-    const byTitle = mobileTitleCollator.compare(a.title || '', b.title || '')
+    if (epA !== null && epB === null) return -1
+    if (epA === null && epB !== null) return 1
+    const byTitle = mobileTitleCollator.compare(formatMobileEpisodeTitle(a.title), formatMobileEpisodeTitle(b.title))
     if (byTitle !== 0) return byTitle
     if (a.ts !== b.ts) return a.ts - b.ts
     return a.id.localeCompare(b.id)
@@ -143,6 +156,90 @@ function compareMobileCourseItems(
   const byTitle = mobileTitleCollator.compare(a.title || '', b.title || '')
   if (byTitle !== 0) return byTitle
   return a.id.localeCompare(b.id)
+}
+
+export function sortMobilePcGroups(notes: RemoteNoteSummary[], groups: Folder[]): Folder[] {
+  const latestByGroup = new Map<string, number>()
+  for (const n of notes) {
+    if (!n.group_id) continue
+    const ts = parseMobileTime(n.updated_at || n.created_at)
+    if (ts > (latestByGroup.get(n.group_id) || 0)) latestByGroup.set(n.group_id, ts)
+  }
+  return [...groups].sort((a, b) => {
+    const diff = (latestByGroup.get(b.id) || 0) - (latestByGroup.get(a.id) || 0)
+    if (diff !== 0) return diff
+    return (a.order ?? 0) - (b.order ?? 0)
+  })
+}
+
+export function sortMobilePcLibrary(notes: RemoteNoteSummary[], groups: Folder[]): RemoteNoteSummary[] {
+  const orderedGroups = sortMobilePcGroups(notes, groups)
+  const groupOrder = new Map<string, number>(orderedGroups.map((g, idx) => [g.id, idx]))
+
+  const standalone = notes
+    .filter(n => !n.group_id)
+    .slice()
+    .sort((a, b) => {
+      const aLive = deletable(a) ? 1 : 0
+      const bLive = deletable(b) ? 1 : 0
+      if (aLive !== bLive) return aLive - bLive
+      const tsDiff = parseMobileTime(b.updated_at || b.created_at) - parseMobileTime(a.updated_at || a.created_at)
+      if (tsDiff !== 0) return tsDiff
+      return a.id.localeCompare(b.id)
+    })
+
+  const grouped = notes
+    .filter(n => Boolean(n.group_id))
+    .slice()
+    .sort((a, b) => {
+      const ga = groupOrder.get(a.group_id!) ?? Number.MAX_SAFE_INTEGER
+      const gb = groupOrder.get(b.group_id!) ?? Number.MAX_SAFE_INTEGER
+      if (ga !== gb) return ga - gb
+      if (a.group_id !== b.group_id) return (a.group_id || '').localeCompare(b.group_id || '')
+      const rankDiff = remoteStatusRank(a.status) - remoteStatusRank(b.status)
+      if (rankDiff !== 0) return rankDiff
+      return compareMobileCourseItems(
+        { id: a.id, title: a.title, video_id: a.video_id, ts: parseMobileTime(a.created_at || a.updated_at) },
+        { id: b.id, title: b.title, video_id: b.video_id, ts: parseMobileTime(b.created_at || b.updated_at) },
+        true,
+      )
+    })
+
+  return [...standalone, ...grouped]
+}
+
+export function sortMobileLocalLibrary(notes: Summary[]): Summary[] {
+  const latestByTopic = new Map<string, number>()
+  for (const n of notes) {
+    const t = (n.topic || '').trim()
+    if (!t) continue
+    if (n.updated > (latestByTopic.get(t) || 0)) latestByTopic.set(t, n.updated)
+  }
+
+  const standalone = notes
+    .filter(n => !(n.topic || '').trim())
+    .slice()
+    .sort((a, b) => b.updated - a.updated || a.id.localeCompare(b.id))
+
+  const grouped = notes
+    .filter(n => Boolean((n.topic || '').trim()))
+    .slice()
+    .sort((a, b) => {
+      const ta = (a.topic || '').trim()
+      const tb = (b.topic || '').trim()
+      if (ta !== tb) {
+        const diff = (latestByTopic.get(tb) || 0) - (latestByTopic.get(ta) || 0)
+        if (diff !== 0) return diff
+        return mobileTitleCollator.compare(ta, tb)
+      }
+      return compareMobileCourseItems(
+        { id: a.id, title: a.title, ts: parseMobileTime(a.updated) },
+        { id: b.id, title: b.title, ts: parseMobileTime(b.updated) },
+        true,
+      )
+    })
+
+  return [...standalone, ...grouped]
 }
 
 export interface EpisodeNeighbors<T> {

@@ -48,7 +48,7 @@
 
 ## 手机连接与离线阅读
 
-电脑和移动设备的连接入口都在「设置」里。手机和平板使用同一个 [Android 1.4.2 安装包](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.2)，每台设备各扫一张远程配对码。升级和构建步骤见 [Android 说明](../android/README.md)。
+电脑和移动设备的连接入口都在「设置」里。手机和平板使用同一个 [Android 1.4.3 安装包](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.3)，每台设备各扫一张远程配对码。升级和构建步骤见 [Android 说明](../android/README.md)。
 
 1. **只装墨舟就想外出使用**　先在自己的 Cloudflare 账号里[部署中继](../relay/README.md)。中继显示「电脑端已在线」后，点击「用中继配对」。如果手机在外网连不上，可[增加第二个中继入口](../relay/README.md#给手机增加第二个中继入口)后重新扫码。
 2. **已有 Tailscale**　两端加入同一网络，确认电脑地址可以访问，再点「用 Tailscale 配对」。两路都就绪后再扫码，会把另一条线路一起保存为备用。

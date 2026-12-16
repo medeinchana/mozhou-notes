@@ -13,6 +13,8 @@ import {
   remoteEpisodeContext,
   localEpisodeContext,
   rewriteCandidatesForScope,
+  sortMobilePcLibrary,
+  sortMobileLocalLibrary,
 } from './library.ts'
 import { markdown, readVersion, storedEntry, withPictures } from './notebook.ts'
 import { buildMobileMindmapTree, pairingUri, parsePairingInput } from './companion.ts'
@@ -231,4 +233,44 @@ test('手机端连续阅读：专题按课程集数升序并自动跳过未完�
 
   assert.deepEqual(rewriteCandidatesForScope([...courseRows, ...ungrouped], 'pcb').map(n => n.id), ['ep1', 'ep9', 'ep13'])
   assert.deepEqual(rewriteCandidatesForScope([...courseRows, ...ungrouped], 'ungrouped').map(n => n.id), ['u1', 'u2'])
+})
+
+test('手机端笔记库排序：单条置顶按最新倒序，专题合集按最近活跃文件夹分组且内部严格按 P01->P101 / 第N集 / EP升序', () => {
+  assert.equal(extractMobileEpisodeNumber({ title: '4小时速通四级教程 第3集 | 翻译课' }), 3)
+  assert.equal(extractMobileEpisodeNumber({ title: '高数速通EP22-可降阶方程' }), 22)
+
+  const pcGroups = [
+    { id: 'old_math', name: '高等数学', order: 1, count: 2 },
+    { id: 'new_pcb', name: '嘉立创PCB', order: 2, count: 4 },
+  ]
+  const pcRows = [
+    { id: 'p101', video_id: 'BV1_p101', title: 'PCB课程 p101 101.布线', group_id: 'new_pcb', status: 'SUCCESS', created_at: '2026-12-16T10:00:00Z' },
+    { id: 'p02', video_id: 'BV1_p2', title: 'PCB课程 p02 2.认识工具', group_id: 'new_pcb', status: 'SUCCESS', created_at: '2026-12-16T09:00:00Z' },
+    { id: 'p01', video_id: 'BV1_p1', title: 'PCB课程 p01 1.课程介绍', group_id: 'new_pcb', status: 'SUCCESS', created_at: '2026-12-16T08:00:00Z' },
+    { id: 'p_run', video_id: 'BV1_p102', title: 'PCB课程 p102 正在生成', group_id: 'new_pcb', status: 'SUMMARIZING', created_at: '2026-12-16T10:05:00Z' },
+    { id: 'm20', video_id: 'BV2_p20', title: '高数EP20', group_id: 'old_math', status: 'SUCCESS', created_at: '2026-12-10T10:00:00Z' },
+    { id: 'm01', video_id: 'BV2_p1', title: '高数EP01', group_id: 'old_math', status: 'SUCCESS', created_at: '2026-12-10T08:00:00Z' },
+    { id: 's_old', video_id: 's1', title: '旧单条', group_id: null, status: 'SUCCESS', created_at: '2026-12-11T08:00:00Z' },
+    { id: 's_new', video_id: 's2', title: '新单条', group_id: null, status: 'SUCCESS', created_at: '2026-12-16T11:00:00Z' },
+  ]
+  const orderedPc = sortMobilePcLibrary(pcRows, pcGroups)
+  assert.deepEqual(
+    orderedPc.map(n => n.id),
+    ['s_new', 's_old', 'p_run', 'p01', 'p02', 'p101', 'm01', 'm20'],
+  )
+
+  const localRows = [
+    { id: 'lp10', title: 'PCB p10 10.覆铜', topic: '嘉立创PCB', updated: 5000 },
+    { id: 'lp1', title: 'PCB p01 1.导学', topic: '嘉立创PCB', updated: 4000 },
+    { id: 'lp2', title: 'PCB p02 2.封装', topic: '嘉立创PCB', updated: 4500 },
+    { id: 'lm4', title: '四级 第4集 | 听力', topic: '四级', updated: 2000 },
+    { id: 'lm3', title: '四级 第3集 | 翻译', topic: '四级', updated: 2100 },
+    { id: 'ls1', title: '旧手记', topic: '', updated: 1000 },
+    { id: 'ls2', title: '新手记', topic: '', updated: 6000 },
+  ]
+  const orderedLocal = sortMobileLocalLibrary(localRows)
+  assert.deepEqual(
+    orderedLocal.map(n => n.id),
+    ['ls2', 'ls1', 'lp1', 'lp2', 'lp10', 'lm3', 'lm4'],
+  )
 })

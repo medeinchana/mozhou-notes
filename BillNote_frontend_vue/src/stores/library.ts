@@ -149,13 +149,17 @@ export function sortNotes(notes: NoteSummary[]): NoteSummary[] {
 
 const titleOrder = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
-/** 提取课程分集序号（优先 video_id 的 _pN -> 原始标题中的 pN -> 标题起始数字序号），确保跨篇章如【入门篇】9 与【强化篇】13 仍严格按集数升序。 */
+/** 提取课程分集序号（优先 video_id 的 _pN -> 原始标题中的 pN / EPn / 第n集 -> 标题起始数字序号），确保跨篇章如【入门篇】9 与【强化篇】13 仍严格按集数升序。 */
 export function extractEpisodeNumber(note: Pick<NoteSummary, 'videoId' | 'sourceTitle' | 'title'>): number | null {
   const vidMatch = /(?:^|_)p0*(\d+)$/i.exec((note.videoId || '').trim())
   if (vidMatch) return Number(vidMatch[1])
   const raw = `${note.sourceTitle || ''} ${note.title || ''}`
   const pMatch = /(?:^|[\s_([【])p0*(\d+)(?=$|[\s_)\]】.-])/i.exec(raw)
   if (pMatch) return Number(pMatch[1])
+  const cnMatch = /第\s*0*(\d+)\s*[集课讲节期篇章]/.exec(raw)
+  if (cnMatch) return Number(cnMatch[1])
+  const epMatch = /(?:^|[^a-z])ep0*(\d+)(?=$|\D)/i.exec(raw)
+  if (epMatch) return Number(epMatch[1])
   const leadMatch = /^\s*(?:[【\[][^】\]]+[】\]]\s*)*0*(\d+)(?:\s*[.、\-:：]|\s+)/.exec(note.title || '')
   if (leadMatch) return Number(leadMatch[1])
   return null
@@ -179,7 +183,7 @@ export function sortFolderNotes(notes: NoteSummary[]): NoteSummary[] {
     if (aLive !== bLive) return aLive - bLive
     const byStatus = rank[a.status] - rank[b.status]
     if (byStatus !== 0) return byStatus
-    return titleOrder.compare(a.title, b.title)
+    return compareCourseSequence(a, b)
   })
 }
 

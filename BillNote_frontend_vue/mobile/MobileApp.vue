@@ -91,6 +91,9 @@ import {
   pictureSize,
   remoteEpisodeContext,
   rewriteCandidatesForScope,
+  sortMobileLocalLibrary,
+  sortMobilePcGroups,
+  sortMobilePcLibrary,
   syncAction,
   type EpisodeNeighbors,
 } from './library'
@@ -466,12 +469,16 @@ function pcGroupName(groupId: string | null | undefined): string {
   return pcGroupsMap.value.get(groupId) || ''
 }
 
-// 电脑端列表严格遵守「最新单条视频置顶在前，专题合集在后」
+// 首页与任务页：进行中任务与最新生成优先（保留最新动态视图）
 const orderedPcNotes = computed(() => {
-  const listAll = [...pcNotes.value]
-  const standalone = listAll.filter(n => !n.group_id)
-  const grouped = listAll.filter(n => Boolean(n.group_id))
-  return [...standalone, ...grouped]
+  return [...pcNotes.value].sort((a, b) => {
+    const aLive = deletable(a) ? 1 : 0
+    const bLive = deletable(b) ? 1 : 0
+    if (aLive !== bLive) return aLive - bLive
+    const ta = Date.parse(a.updated_at || a.created_at || '') || 0
+    const tb = Date.parse(b.updated_at || b.created_at || '') || 0
+    return tb - ta
+  })
 })
 
 const pcActiveTasks = computed(() =>
@@ -480,45 +487,55 @@ const pcActiveTasks = computed(() =>
 
 const localTopics = computed(() => {
   const counts = new Map<string, number>()
+  const latest = new Map<string, number>()
   for (const note of catalog.value) {
-    if (note.topic) counts.set(note.topic, (counts.get(note.topic) || 0) + 1)
+    if (!note.topic) continue
+    counts.set(note.topic, (counts.get(note.topic) || 0) + 1)
+    if (note.updated > (latest.get(note.topic) || 0)) latest.set(note.topic, note.updated)
   }
   return Array.from(counts, ([name, count]) => {
     let hash = 0
     for (const char of name) hash = ((hash * 31 + char.charCodeAt(0)) >>> 0)
-    return { id: name, name, count, order: (hash % 128) + 1 }
-  })
+    return { id: name, name, count, order: (hash % 128) + 1, latest: latest.get(name) || 0 }
+  }).sort((a, b) => b.latest - a.latest || a.name.localeCompare(b.name, 'zh-CN'))
 })
 
-const pcTopics = computed(() => pcInfo.value?.groups ?? [])
+const pcTopics = computed(() => sortMobilePcGroups(pcNotes.value, pcInfo.value?.groups ?? []))
 
 const activeTopics = computed(() =>
   librarySource.value === 'pc' && pcConnected.value ? pcTopics.value : localTopics.value,
 )
 
+// 笔记库（电脑工作台）：单条按最新在前，专题合集按文件夹分组且内部严格按 P01 -> P02 -> P03 课程集数升序
+const libraryPcNotes = computed(() => sortMobilePcLibrary(pcNotes.value, pcInfo.value?.groups ?? []))
+
 const filteredPcNotes = computed(() => {
   const q = query.value.trim().toLowerCase()
-  return orderedPcNotes.value.filter(n => {
+  return libraryPcNotes.value.filter(n => {
     const gname = pcGroupName(n.group_id)
     if (topic.value === '__standalone__' && n.group_id) return false
     if (topic.value && topic.value !== '__standalone__' && gname !== topic.value) return false
     if (!q) return true
     return (
       (n.title || '').toLowerCase().includes(q) ||
+      formatMobileEpisodeTitle(n.title).toLowerCase().includes(q) ||
       gname.toLowerCase().includes(q) ||
       (n.platform || '').toLowerCase().includes(q)
     )
   })
 })
 
+const orderedLocalLibrary = computed(() => sortMobileLocalLibrary(catalog.value))
+
 const visibleLocal = computed(() => {
   if (tab.value === 0) return catalog.value.slice(0, 5)
   const q = query.value.trim().toLowerCase()
-  return catalog.value.filter(
+  const sourceRows = tab.value === 1 ? orderedLocalLibrary.value : catalog.value
+  return sourceRows.filter(
     n =>
       (!topic.value || n.topic === topic.value) &&
       (tab.value !== 2 || ['视频', '音频'].includes(n.source)) &&
-      [n.title, n.topic, n.excerpt].some(s => s.toLowerCase().includes(q)),
+      [n.title, formatMobileEpisodeTitle(n.title), n.topic, n.excerpt].some(s => s.toLowerCase().includes(q)),
   )
 })
 
@@ -2237,7 +2254,7 @@ onBeforeUnmount(() => {
         <!-- 3. 设置页（电脑扫码/一键配对 + 本机离线备份） -->
         <section v-else-if="tab === 3" class="preferences">
           <div class="paint">
-            <small>墨舟笔记 · 1.4.2</small>
+            <small>墨舟笔记 · 1.4.3</small>
             <h1>多端互联与设置</h1>
           </div>
 
@@ -2461,7 +2478,7 @@ onBeforeUnmount(() => {
               >
                 <span class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ rn.title }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '最新单条' }} ·
                     <em class="not-italic text-accent">{{ remoteStatusLabel(rn.status) }}</em>
@@ -2621,7 +2638,7 @@ onBeforeUnmount(() => {
                 <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(rn.id)" /><Square v-else /></span>
                 <span v-else class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ rn.title }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
                   <small>
                     {{ platformName(rn.platform) }} · {{ pcGroupName(rn.group_id) || '单条视频' }}
                     <VersionCount :count="rn.version_count" />
@@ -2655,7 +2672,7 @@ onBeforeUnmount(() => {
                 <span v-if="selecting" class="mark"><SquareCheck v-if="selected.has(n.id)" /><Square v-else /></span>
                 <span v-else class="entry-mark"><Film v-if="['视频', '音频'].includes(n.source)" /><FileText v-else /></span>
                 <span>
-                  <strong>{{ n.title }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(n.title) }}</strong>
                   <small>{{ n.topic || n.source }} · {{ new Date(n.updated).toLocaleDateString('zh-CN') }}
                     <VersionCount :count="n.version_count" />
                   </small>
@@ -2714,7 +2731,7 @@ onBeforeUnmount(() => {
               >
                 <span class="entry-mark"><Film /></span>
                 <span class="min-w-0 flex-1">
-                  <strong>{{ rn.title }}</strong>
+                  <strong>{{ formatMobileEpisodeTitle(rn.title) }}</strong>
                   <small>{{ platformName(rn.platform) }} · {{ remoteStatusLabel(rn.status) }}
                     <VersionCount :count="rn.version_count" />
                   </small>

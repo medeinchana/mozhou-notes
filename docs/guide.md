@@ -51,7 +51,7 @@
 电脑和移动设备的连接入口都在「设置」里。手机和平板使用同一个 [Android 1.4.6 安装包](https://github.com/medeinchana/mozhou-notes/releases/tag/android-v1.4.6)，每台设备各扫一张远程配对码。升级和构建步骤见 [Android 说明](../android/README.md)。
 
 1. **只装墨舟就想外出使用**　先在自己的 Cloudflare 账号里[部署中继](../relay/README.md)。中继显示「电脑端已在线」后，点击「用中继配对」。如果手机在外网连不上，可[增加第二个中继入口](../relay/README.md#给手机增加第二个中继入口)后重新扫码。
-2. **已有 Tailscale**　两端加入同一网络，确认电脑地址可以访问，再点「用 Tailscale 配对」。两路都就绪后再扫码，会把另一条线路一起保存为备用。
+2. **使用 Tailscale 远程直连（推荐）**　在电脑与手机分别安装 [Tailscale（全平台官网下载）](https://tailscale.com/download)（安卓直装包见 [GitHub Releases](https://github.com/tailscale/tailscale-android/releases)），登录同一账号加入同一网络，确认电脑地址可以访问后再点「用 Tailscale 配对」。两路都就绪后再扫码，会把另一条线路一起保存为备用。
 3. **要上传本机音视频**　使用可信 Wi-Fi 或热点，在电脑上开启「局域网直连」。文件会传给电脑处理。传输期间保持安卓应用在前台。
 
 粘贴带标题的分享文案时，墨舟会取其中第一条链接。若电脑能打开 B 站短链，手机却提示「远程投递仅支持学习平台和图文链接」，请更新电脑工作台并重启后端，再重新投递。远程投递请使用公网链接，电脑需要能解析并访问目标网站。

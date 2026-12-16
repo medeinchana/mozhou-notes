@@ -1416,14 +1416,17 @@ async function pasteAiKey() {
   aiStatusMsg.value = ''
 }
 
-function openAiKeyPage() {
-  const url = activeAiPreset.value.keyUrl
+function openExternalUrl(url: string) {
   if (!url) return
   if (native?.openExternal) {
     native.openExternal(url)
   } else {
     window.open(url, '_blank', 'noopener,noreferrer')
   }
+}
+
+function openAiKeyPage() {
+  openExternalUrl(activeAiPreset.value.keyUrl || '')
 }
 
 function openAiSheet() {
@@ -3007,7 +3010,12 @@ onBeforeUnmount(() => {
               在电脑「设置 → 多端互联」生成配对码，扫码或粘贴到这里。新笔记可自动接收，历史笔记按需保存。
             </p>
             <p v-if="secureLink">当前已配对远程连接。{{ hasOtherRoute ? '网络变化时会自动尝试另一条通道。' : '' }}发送本机音视频和删除电脑笔记请用局域网。</p>
-            <p v-else>外出时可用墨舟中继，无需安装其他应用。使用 Tailscale 时，两端需加入同一个网络。</p>
+            <p v-else>
+              外出时可用墨舟中继，无需安装其他应用。使用 Tailscale 时，两端需加入同一个网络：
+              <a href="https://tailscale.com/download" class="ai-key-link" @click.prevent="openExternalUrl('https://tailscale.com/download')">官网下载 Tailscale ↗</a>
+              ·
+              <a href="https://github.com/tailscale/tailscale-android/releases" class="ai-key-link" @click.prevent="openExternalUrl('https://github.com/tailscale/tailscale-android/releases')">安卓直装 APK ↗</a>
+            </p>
 
             <div class="pair-fields">
               <input
@@ -3621,6 +3629,12 @@ onBeforeUnmount(() => {
             <h2><Wifi />连接电脑工作台</h2>
             <p>
               在电脑「设置 → 多端互联」选择墨舟中继、Tailscale 或局域网。手机和平板各用一张远程配对码。{{ receiveNew ? '连接后自动接收新笔记文字，已有笔记按需保存。' : '自动接收已关闭，可在设置手动同步。' }}
+            </p>
+            <p class="!mt-0">
+              还没装 Tailscale？
+              <a href="https://tailscale.com/download" class="ai-key-link" @click.prevent="openExternalUrl('https://tailscale.com/download')">官网下载（Windows / 手机）↗</a>
+              ·
+              <a href="https://github.com/tailscale/tailscale-android/releases" class="ai-key-link" @click.prevent="openExternalUrl('https://github.com/tailscale/tailscale-android/releases')">安卓 APK ↗</a>
             </p>
             <p v-if="pairTarget" class="break-all">请确认这是你的电脑或中继地址<br /><strong>{{ pairTarget }}</strong></p>
             <p v-if="pairError" class="pair-error" role="alert">{{ pairError }}</p>

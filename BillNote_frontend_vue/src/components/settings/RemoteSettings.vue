@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import DOMPurify from 'dompurify'
-import { Cloud, Copy, Network, QrCode, ShieldCheck, Smartphone, X } from 'lucide-vue-next'
+import { Cloud, Copy, ExternalLink, Network, QrCode, ShieldCheck, Smartphone, X } from 'lucide-vue-next'
 import { api, type ApiRemoteInvite, type ApiRemoteStatus, type RemoteRoute } from '@/services/api'
 import { copyTextToClipboard } from '@/utils/markdown'
 
@@ -176,6 +176,26 @@ defineExpose({ refresh })
             </button>
           </div>
           <p class="flex-1 text-[12.5px] leading-relaxed text-muted">{{ item.hint }}</p>
+          <div v-if="item.key === 'tailscale'" class="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
+            <a
+              href="https://tailscale.com/download"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 font-medium text-accent hover:underline"
+            >
+              官网下载 Tailscale
+              <ExternalLink :size="12" aria-hidden="true" />
+            </a>
+            <a
+              href="https://github.com/tailscale/tailscale-android/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="inline-flex items-center gap-1 text-muted hover:text-accent hover:underline"
+            >
+              安卓直装 APK
+              <ExternalLink :size="12" aria-hidden="true" />
+            </a>
+          </div>
           <button type="button" :disabled="saving || !item.ready" @click="pair(item.key)"
             class="inline-flex h-9 items-center justify-center gap-2 rounded-lg border text-[13px] font-semibold disabled:opacity-45"
             :class="item.key === 'relay' && item.ready ? 'border-accent bg-accent text-white hover:bg-accent-hover' : 'border-line text-ink-2 enabled:hover:border-accent enabled:hover:text-accent'">

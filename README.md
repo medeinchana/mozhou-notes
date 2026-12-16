@@ -129,7 +129,7 @@ npm.cmd --prefix BillNote_frontend_vue ci
 | 连接方式 | 适合什么时候用 | 准备工作 |
 | --- | --- | --- |
 | 墨舟中继 | 出门后用移动网络连接电脑，希望手机只装墨舟 | 在自己的 Cloudflare 账号下部署中继 |
-| Tailscale 直连 | 已经用 Tailscale 连接电脑和移动设备 | 两端加入同一网络，确保能访问电脑的墨舟端口 |
+| Tailscale 直连 | 外出直连家里电脑、无需自建中继（推荐） | 电脑与手机分别安装 [Tailscale（全平台官方下载）](https://tailscale.com/download)（安卓也可直接下载 [官方 APK](https://github.com/tailscale/tailscale-android/releases)）并登录同一账号加入同一网络 |
 | 局域网直连 | 在同一 Wi-Fi 下发送本地音视频文件 | 电脑开启局域网连接并允许受信任的设备访问 |
 
 在电脑「设置 → 多端互联」生成配对码，再到安卓「设置 → 电脑工作台互联」扫码。**每台设备各用一个远程配对码，5 分钟内有效。** 外出时可选「用中继配对」。配置[第二个中继入口](relay/README.md#给手机增加第二个中继入口)后，新码会带上两个地址，手机连接失败时自动尝试另一个。
